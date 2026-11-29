@@ -87,11 +87,12 @@ type TeleClient struct {
 	cancelFunc context.CancelFunc
 
 	// Automatic UI State
-	priority int
-	actions  []Action
-	handlers map[string]func(string) error // label -> callback
-	cmdChan  chan *grpc_client.BotCommand
-	closed   bool
+	priority   int
+	actions    []Action
+	handlers   map[string]func(string) error // payload (label or path) -> callback
+	onPowerOff func() error
+	cmdChan    chan *grpc_client.BotCommand
+	closed     bool
 
 	// Optional Security & Transport Policy
 	authToken  string
@@ -124,6 +125,14 @@ func (tc *TeleClient) SetPriority(priority int) *TeleClient {
 	tc.mu.Lock()
 	defer tc.mu.Unlock()
 	tc.priority = priority
+	return tc
+}
+
+// SetOnPowerOff registers a callback invoked when tele-remote broadcasts an emergency POWER_OFF command.
+func (tc *TeleClient) SetOnPowerOff(fn func() error) *TeleClient {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	tc.onPowerOff = fn
 	return tc
 }
 
@@ -238,7 +247,7 @@ func (tc *TeleClient) AddAction(a Action) {
 	tc.mu.Lock()
 	defer tc.mu.Unlock()
 	tc.actions = append(tc.actions, a)
-	tc.registerHandlersRecursive(a)
+	tc.rebuildHandlersLocked()
 }
 
 // UpdateActions replaces all current actions and handlers
@@ -246,18 +255,46 @@ func (tc *TeleClient) UpdateActions(actions []Action) {
 	tc.mu.Lock()
 	defer tc.mu.Unlock()
 	tc.actions = actions
-	tc.handlers = make(map[string]func(string) error)
+	tc.rebuildHandlersLocked()
+}
+
+func countLeafLabels(actions []Action, counts map[string]int) {
 	for _, a := range actions {
-		tc.registerHandlersRecursive(a)
+		if len(a.SubMenu) == 0 && a.Callback != nil {
+			counts[a.Label]++
+		}
+		if len(a.SubMenu) > 0 {
+			countLeafLabels(a.SubMenu, counts)
+		}
 	}
 }
 
-func (tc *TeleClient) registerHandlersRecursive(a Action) {
-	if a.Callback != nil {
-		tc.handlers[a.Label] = a.Callback
+func joinActionPath(prefix, label string) string {
+	if prefix == "" {
+		return label
+	}
+	return prefix + "/" + label
+}
+
+func (tc *TeleClient) rebuildHandlersLocked() {
+	tc.handlers = make(map[string]func(string) error)
+	counts := make(map[string]int)
+	countLeafLabels(tc.actions, counts)
+	for _, a := range tc.actions {
+		tc.registerHandlersRecursive(a, "", counts)
+	}
+}
+
+func (tc *TeleClient) registerHandlersRecursive(a Action, prefix string, counts map[string]int) {
+	fullPath := joinActionPath(prefix, a.Label)
+	if len(a.SubMenu) == 0 && a.Callback != nil {
+		tc.handlers[fullPath] = a.Callback
+		if counts[a.Label] <= 1 {
+			tc.handlers[a.Label] = a.Callback
+		}
 	}
 	for _, sub := range a.SubMenu {
-		tc.registerHandlersRecursive(sub)
+		tc.registerHandlersRecursive(sub, fullPath, counts)
 	}
 }
 
@@ -272,9 +309,12 @@ func (tc *TeleClient) GenerateMenuJSON() string {
 	tc.mu.RLock()
 	defer tc.mu.RUnlock()
 
+	counts := make(map[string]int)
+	countLeafLabels(tc.actions, counts)
+
 	rows := make([]rowDef, 0, len(tc.actions))
 	for _, a := range tc.actions {
-		btn := tc.convertActionToBtn(a)
+		btn := tc.convertActionToBtn(a, "", counts)
 		row := rowDef{Buttons: []btnDef{btn}}
 		if a.Order > 0 {
 			row.Order = a.Order
@@ -294,7 +334,8 @@ func (tc *TeleClient) GenerateMenuJSON() string {
 	return string(data)
 }
 
-func (tc *TeleClient) convertActionToBtn(a Action) btnDef {
+func (tc *TeleClient) convertActionToBtn(a Action, prefix string, counts map[string]int) btnDef {
+	fullPath := joinActionPath(prefix, a.Label)
 	btn := btnDef{
 		Label:       a.Label,
 		InputPrompt: a.InputPrompt,
@@ -307,7 +348,7 @@ func (tc *TeleClient) convertActionToBtn(a Action) btnDef {
 		// Recursive Menu Generation - one button per row
 		subRows := make([]rowDef, 0, len(a.SubMenu))
 		for _, subA := range a.SubMenu {
-			subBtn := tc.convertActionToBtn(subA)
+			subBtn := tc.convertActionToBtn(subA, fullPath, counts)
 			subRow := rowDef{Buttons: []btnDef{subBtn}}
 			if subA.Order > 0 {
 				subRow.Order = subA.Order
@@ -316,9 +357,13 @@ func (tc *TeleClient) convertActionToBtn(a Action) btnDef {
 		}
 		btn.Menu = subRows
 	} else {
-		// Command Leaf
+		// Command Leaf: disambiguate colliding leaf labels across submenus via path-qualified payload
 		btn.CmdType = 99
-		btn.Payload = a.Label // Unique routing key
+		if counts[a.Label] > 1 {
+			btn.Payload = fullPath
+		} else {
+			btn.Payload = a.Label
+		}
 	}
 
 	return btn
@@ -474,7 +519,11 @@ func (tc *TeleClient) connectionManager() {
 
 			if cmd.CommandType == grpc_client.BotCommand_REFRESH_MENU {
 				tc.logger.Info("TeleClient received REFRESH_MENU request")
-				tc.sendRegistration(stream)
+				select {
+				case tc.cmdChan <- cmd:
+				default:
+					tc.sendRegistration(stream)
+				}
 				continue
 			}
 
@@ -537,17 +586,50 @@ func (tc *TeleClient) sendRegistration(stream grpc_client.TeleRemoteService_Conn
 
 func (tc *TeleClient) commandDispatcher() {
 	for cmd := range tc.cmdChan {
+		if cmd == nil {
+			continue
+		}
+
+		if cmd.CommandType == grpc_client.BotCommand_REFRESH_MENU {
+			tc.mu.RLock()
+			stream := tc.stream
+			tc.mu.RUnlock()
+			if stream != nil {
+				tc.sendRegistration(stream)
+			}
+			continue
+		}
+
+		if cmd.CommandType == grpc_client.BotCommand_POWER_OFF {
+			tc.mu.RLock()
+			powerOffFn := tc.onPowerOff
+			if powerOffFn == nil {
+				if h, ok := tc.handlers["__POWER_OFF__"]; ok && h != nil {
+					powerOffFn = func() error { return h(cmd.Input) }
+				}
+			}
+			tc.mu.RUnlock()
+
+			tc.logger.Info("TeleClient received POWER_OFF emergency command")
+			if powerOffFn != nil {
+				if err := powerOffFn(); err != nil {
+					tc.logger.Error("Tele-Remote POWER_OFF handler failed: %v", err)
+					_ = tc.SendTelemetry(fmt.Sprintf("❌ [%s] Power-off failed: %v", tc.componentName, err))
+				}
+			}
+			continue
+		}
+
 		tc.mu.RLock()
 		handler, ok := tc.handlers[cmd.CustomPayload]
 		tc.mu.RUnlock()
 
 		if ok && handler != nil {
 			tc.logger.Info("Executing automatic Tele-Remote command: %s (Input: %s)", cmd.CustomPayload, cmd.Input)
-			go func(c *grpc_client.BotCommand) {
-				if err := handler(c.Input); err != nil {
-					tc.logger.Error("Tele-Remote command handler failed: %v", err)
-				}
-			}(cmd)
+			if err := handler(cmd.Input); err != nil {
+				tc.logger.Error("Tele-Remote command handler failed: %v", err)
+				_ = tc.SendTelemetry(fmt.Sprintf("❌ [%s] Command '%s' failed: %v", tc.componentName, cmd.CustomPayload, err))
+			}
 		} else {
 			tc.logger.Warning("No handler registered for command payload: %s", cmd.CustomPayload)
 		}

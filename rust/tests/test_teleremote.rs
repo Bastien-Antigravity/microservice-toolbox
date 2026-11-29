@@ -366,6 +366,59 @@ async fn test_menu_priority_and_action_order() {
     assert_eq!(env_rows[0]["order"], 2);
 }
 
+#[tokio::test]
+async fn test_duplicate_leaf_labels_disambiguated_by_path() {
+    let client = TeleClient::new("ConfigServer", "127.0.0.1", 1863, None);
+    let log_called = Arc::new(AtomicBool::new(false));
+    let web_called = Arc::new(AtomicBool::new(false));
+
+    let log_c = log_called.clone();
+    let web_c = web_called.clone();
+
+    let sec_a = Action::new("📁 log_server").with_sub_menu(vec![
+        Action::new("✏️ Edit ip").with_callback(move |_| {
+            let flag = log_c.clone();
+            Box::pin(async move {
+                flag.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+        }),
+    ]);
+    let sec_b = Action::new("📁 web_interface").with_sub_menu(vec![
+        Action::new("✏️ Edit ip").with_callback(move |_| {
+            let flag = web_c.clone();
+            Box::pin(async move {
+                flag.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+        }),
+    ]);
+
+    client.update_actions(vec![sec_a, sec_b]).await;
+    let menu_json = client.generate_menu_json().await;
+    let rows: serde_json::Value = serde_json::from_str(&menu_json).unwrap();
+    let payload_a = rows[0]["buttons"][0]["menu"][0]["buttons"][0]["payload"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let payload_b = rows[1]["buttons"][0]["menu"][0]["buttons"][0]["payload"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(payload_a, "📁 log_server/✏️ Edit ip");
+    assert_eq!(payload_b, "📁 web_interface/✏️ Edit ip");
+
+    let handlers = client.handlers().read().await;
+    let ha = handlers.get(&payload_a).unwrap().clone();
+    let hb = handlers.get(&payload_b).unwrap().clone();
+    drop(handlers);
+
+    ha("10.0.0.1".to_string()).await.unwrap();
+    hb("10.0.0.2".to_string()).await.unwrap();
+    assert!(log_called.load(Ordering::SeqCst));
+    assert!(web_called.load(Ordering::SeqCst));
+}
+
 #[test]
 fn test_configure_from_app_config() {
     let yaml_str = r#"

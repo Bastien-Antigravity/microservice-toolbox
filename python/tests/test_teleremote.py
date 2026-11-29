@@ -363,6 +363,45 @@ def test_generate_menu_json_priority_and_order():
     assert isinstance(json.loads(client.generate_menu_json()), list)
 
 
+def test_duplicate_leaf_labels_disambiguated_by_path():
+    client = TeleClient("ConfigServer", "127.0.0.1", 1863)
+    results = {}
+
+    client.update_actions(
+        [
+            Action(
+                label="📁 log_server",
+                sub_menu=[
+                    Action(
+                        label="✏️ Edit ip",
+                        input_prompt="Enter IP:",
+                        callback=lambda val: results.__setitem__("log", val),
+                    )
+                ],
+            ),
+            Action(
+                label="📁 web_interface",
+                sub_menu=[
+                    Action(
+                        label="✏️ Edit ip",
+                        input_prompt="Enter IP:",
+                        callback=lambda val: results.__setitem__("web", val),
+                    )
+                ],
+            ),
+        ]
+    )
+
+    rows = json.loads(client.generate_menu_json())
+    payload_log = rows[0]["buttons"][0]["menu"][0]["buttons"][0]["payload"]
+    payload_web = rows[1]["buttons"][0]["menu"][0]["buttons"][0]["payload"]
+    assert payload_log == "📁 log_server/✏️ Edit ip"
+    assert payload_web == "📁 web_interface/✏️ Edit ip"
+    client._handlers[payload_log]("10.0.0.1")
+    client._handlers[payload_web]("10.0.0.2")
+    assert results == {"log": "10.0.0.1", "web": "10.0.0.2"}
+
+
 def test_configure_from_app_config_and_live_reload(tmp_path):
     client = TeleClient("ConfigApp", "10.0.0.5", 1863)
 
