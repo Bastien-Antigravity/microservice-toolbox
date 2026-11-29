@@ -27,7 +27,6 @@ from asyncio import (
     Queue as asyncioQueue,
     QueueFull as asyncioQueueFull,
     Task as asyncioTask,
-    create_task as asyncioCreateTask,
     get_event_loop as asyncioGetEventLoop,
     iscoroutinefunction as asyncioIscoroutinefunction,
     sleep as asyncioSleep,
@@ -102,6 +101,7 @@ class TeleClient:
 
         self._actions: typeList[Action] = []
         self._handlers: typeDict[str, typeCallable[[str], typeAny]] = {}
+        self._on_power_off: typeOptional[typeCallable[[], typeAny]] = None
 
         self._conn: typeOptional[grpcAio.Channel] = None
         self._stream: typeOptional[grpcAio.StreamStreamCall] = None
@@ -124,6 +124,13 @@ class TeleClient:
     def set_priority(self, priority: int) -> "TeleClient":
         """Configures the OpenMFE menu priority for this component."""
         self._priority = priority
+        return self
+
+    # -------------------------------------------------------------------------------------------
+
+    def set_on_power_off(self, callback: typeCallable[[], typeAny]) -> "TeleClient":
+        """Registers a callback invoked when tele-remote broadcasts an emergency POWER_OFF command."""
+        self._on_power_off = callback
         return self
 
     # -------------------------------------------------------------------------------------------
@@ -213,24 +220,52 @@ class TeleClient:
     def add_action(self, action: Action) -> None:
         """Registers a new action or sub-menu tree."""
         self._actions.append(action)
-        self._register_handlers_recursive(action)
+        self._rebuild_handlers()
 
     # -------------------------------------------------------------------------------------------
 
     def update_actions(self, actions: typeList[Action]) -> None:
         """Replaces all current actions and handlers."""
         self._actions = list(actions)
-        self._handlers.clear()
-        for action in self._actions:
-            self._register_handlers_recursive(action)
+        self._rebuild_handlers()
 
     # -------------------------------------------------------------------------------------------
 
-    def _register_handlers_recursive(self, action: Action) -> None:
-        if action.callback is not None:
-            self._handlers[action.label] = action.callback
+    @staticmethod
+    def _count_leaf_labels(actions: typeList[Action], counts: typeDict[str, int]) -> None:
+        for action in actions:
+            if not action.sub_menu and action.callback is not None:
+                counts[action.label] = counts.get(action.label, 0) + 1
+            if action.sub_menu:
+                TeleClient._count_leaf_labels(action.sub_menu, counts)
+
+    # -------------------------------------------------------------------------------------------
+
+    @staticmethod
+    def _join_action_path(prefix: str, label: str) -> str:
+        return f"{prefix}/{label}" if prefix else label
+
+    # -------------------------------------------------------------------------------------------
+
+    def _rebuild_handlers(self) -> None:
+        self._handlers.clear()
+        counts: typeDict[str, int] = {}
+        self._count_leaf_labels(self._actions, counts)
+        for action in self._actions:
+            self._register_handlers_recursive(action, "", counts)
+
+    # -------------------------------------------------------------------------------------------
+
+    def _register_handlers_recursive(
+        self, action: Action, prefix: str, counts: typeDict[str, int]
+    ) -> None:
+        full_path = self._join_action_path(prefix, action.label)
+        if not action.sub_menu and action.callback is not None:
+            self._handlers[full_path] = action.callback
+            if counts.get(action.label, 0) <= 1:
+                self._handlers[action.label] = action.callback
         for sub in action.sub_menu:
-            self._register_handlers_recursive(sub)
+            self._register_handlers_recursive(sub, full_path, counts)
 
     # -------------------------------------------------------------------------------------------
 
@@ -244,9 +279,11 @@ class TeleClient:
 
     def generate_menu_json(self) -> str:
         """Returns the structured JSON representation of the action tree."""
+        counts: typeDict[str, int] = {}
+        self._count_leaf_labels(self._actions, counts)
         rows = []
         for action in self._actions:
-            btn = self._convert_action_to_btn(action)
+            btn = self._convert_action_to_btn(action, "", counts)
             row: typeDict[str, typeAny] = {"buttons": [btn]}
             if action.order > 0:
                 row["order"] = action.order
@@ -259,7 +296,10 @@ class TeleClient:
 
     # -------------------------------------------------------------------------------------------
 
-    def _convert_action_to_btn(self, action: Action) -> typeDict[str, typeAny]:
+    def _convert_action_to_btn(
+        self, action: Action, prefix: str = "", counts: typeOptional[typeDict[str, int]] = None
+    ) -> typeDict[str, typeAny]:
+        full_path = self._join_action_path(prefix, action.label)
         btn: typeDict[str, typeAny] = {
             "label": action.label,
         }
@@ -270,7 +310,7 @@ class TeleClient:
         if action.sub_menu or action.callback is None:
             sub_rows = []
             for sub in action.sub_menu:
-                sub_btn = self._convert_action_to_btn(sub)
+                sub_btn = self._convert_action_to_btn(sub, full_path, counts)
                 sub_row: typeDict[str, typeAny] = {"buttons": [sub_btn]}
                 if sub.order > 0:
                     sub_row["order"] = sub.order
@@ -278,7 +318,10 @@ class TeleClient:
             btn["menu"] = sub_rows
         else:
             btn["cmd_type"] = 99
-            btn["payload"] = action.label
+            if counts and counts.get(action.label, 0) > 1:
+                btn["payload"] = full_path
+            else:
+                btn["payload"] = action.label
         return btn
 
     # -------------------------------------------------------------------------------------------
@@ -387,7 +430,10 @@ class TeleClient:
                         )
                     if cmd.command_type == teleremote_pb2.BotCommand.REFRESH_MENU:
                         self.logger.info("TeleClient received REFRESH_MENU request")
-                        await self._send_registration(stream)
+                        try:
+                            self._cmd_chan.put_nowait(cmd)
+                        except asyncioQueueFull:
+                            await self._send_registration(stream)
                         continue
 
                     if self._closed:
@@ -440,12 +486,31 @@ class TeleClient:
         while not self._closed:
             try:
                 cmd = await self._cmd_chan.get()
+                if cmd.command_type == teleremote_pb2.BotCommand.REFRESH_MENU:
+                    if self._stream is not None and not self._closed:
+                        await self._send_registration(self._stream)
+                    self._cmd_chan.task_done()
+                    continue
+
+                if cmd.command_type == teleremote_pb2.BotCommand.POWER_OFF:
+                    self.logger.info("TeleClient received POWER_OFF emergency command")
+                    if self._on_power_off is not None:
+                        try:
+                            if asyncioIscoroutinefunction(self._on_power_off):
+                                await self._on_power_off()
+                            else:
+                                self._on_power_off()
+                        except Exception as exc:
+                            self.logger.error(f"Tele-Remote POWER_OFF handler failed: {exc}")
+                    self._cmd_chan.task_done()
+                    continue
+
                 handler = self._handlers.get(cmd.custom_payload)
                 if handler:
                     self.logger.info(
                         f"Executing automatic Tele-Remote command: {cmd.custom_payload} (Input: {cmd.input})"
                     )
-                    asyncioCreateTask(self._run_handler(handler, cmd))
+                    await self._run_handler(handler, cmd)
                 else:
                     self.logger.warning(f"No handler registered for command payload: {cmd.custom_payload}")
                 self._cmd_chan.task_done()
@@ -464,6 +529,11 @@ class TeleClient:
                 handler(cmd.input)
         except Exception as e:
             self.logger.error(f"Tele-Remote command handler failed: {e}")
+            if self._stream is not None and not self._closed:
+                try:
+                    await self.send_telemetry(f"❌ [{self.component_name}] Command '{cmd.custom_payload}' failed: {e}")
+                except Exception:
+                    pass
 
     # -------------------------------------------------------------------------------------------
 

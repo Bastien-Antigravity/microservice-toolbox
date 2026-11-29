@@ -26,6 +26,7 @@ use crate::config::loader::AppConfig;
 use crate::config::LocalTLSConfig;
 use crate::network::tls::{build_client_endpoint, normalize_tls_mode};
 use crate::utils::logger::{ensure_safe_logger, Logger};
+use crate::wiretap::{is_enabled as wiretap_is_enabled, record_event, record_event_with_conn_delta};
 
 use super::proto::{
     bot_command::CommandType,
@@ -325,31 +326,64 @@ impl TeleClient {
     /// Registers a new action or submenu tree.
     pub async fn add_action(&self, action: Action) {
         let mut actions = self.actions.write().await;
-        actions.push(action.clone());
+        actions.push(action);
         let mut handlers = self.handlers.write().await;
-        Self::register_handlers_recursive(&action, &mut handlers);
+        Self::rebuild_handlers(&actions, &mut handlers);
     }
 
     /// Replaces all current actions and handlers.
     pub async fn update_actions(&self, new_actions: Vec<Action>) {
         let mut actions = self.actions.write().await;
-        *actions = new_actions.clone();
+        *actions = new_actions;
         let mut handlers = self.handlers.write().await;
-        handlers.clear();
-        for action in &new_actions {
-            Self::register_handlers_recursive(action, &mut handlers);
-        }
+        Self::rebuild_handlers(&actions, &mut handlers);
     }
 
     fn register_handlers_recursive(
         action: &Action,
+        prefix: &str,
+        counts: &HashMap<String, usize>,
         handlers: &mut HashMap<String, ActionCallback>,
     ) {
-        if let Some(ref cb) = action.callback {
-            handlers.insert(action.label.clone(), cb.clone());
+        let full_path = Self::join_action_path(prefix, &action.label);
+        if action.sub_menu.is_empty() {
+            if let Some(ref cb) = action.callback {
+                handlers.insert(full_path.clone(), cb.clone());
+                if counts.get(&action.label).copied().unwrap_or(0) <= 1 {
+                    handlers.insert(action.label.clone(), cb.clone());
+                }
+            }
         }
         for sub in &action.sub_menu {
-            Self::register_handlers_recursive(sub, handlers);
+            Self::register_handlers_recursive(sub, &full_path, counts, handlers);
+        }
+    }
+
+    fn count_leaf_labels(actions: &[Action], counts: &mut HashMap<String, usize>) {
+        for action in actions {
+            if action.sub_menu.is_empty() && action.callback.is_some() {
+                *counts.entry(action.label.clone()).or_insert(0) += 1;
+            }
+            if !action.sub_menu.is_empty() {
+                Self::count_leaf_labels(&action.sub_menu, counts);
+            }
+        }
+    }
+
+    fn join_action_path(prefix: &str, label: &str) -> String {
+        if prefix.is_empty() {
+            label.to_string()
+        } else {
+            format!("{}/{}", prefix, label)
+        }
+    }
+
+    fn rebuild_handlers(actions: &[Action], handlers: &mut HashMap<String, ActionCallback>) {
+        handlers.clear();
+        let mut counts = HashMap::new();
+        Self::count_leaf_labels(actions, &mut counts);
+        for action in actions {
+            Self::register_handlers_recursive(action, "", &counts, handlers);
         }
     }
 
@@ -363,9 +397,11 @@ impl TeleClient {
     }
 
     fn build_menu_json(actions: &[Action], priority: i32) -> String {
+        let mut counts = HashMap::new();
+        Self::count_leaf_labels(actions, &mut counts);
         let mut rows = Vec::with_capacity(actions.len());
         for action in actions {
-            let btn = Self::convert_action_to_btn(action);
+            let btn = Self::convert_action_to_btn(action, "", &counts);
             rows.push(RowDef {
                 order: if action.order > 0 { Some(action.order) } else { None },
                 buttons: vec![btn],
@@ -378,7 +414,12 @@ impl TeleClient {
         }
     }
 
-    fn convert_action_to_btn(action: &Action) -> BtnDef {
+    fn convert_action_to_btn(
+        action: &Action,
+        prefix: &str,
+        counts: &HashMap<String, usize>,
+    ) -> BtnDef {
+        let full_path = Self::join_action_path(prefix, &action.label);
         let mut btn = BtnDef {
             label: action.label.clone(),
             order: if action.order > 0 { Some(action.order) } else { None },
@@ -395,7 +436,7 @@ impl TeleClient {
         if !action.sub_menu.is_empty() || action.callback.is_none() {
             let mut sub_rows = Vec::with_capacity(action.sub_menu.len());
             for sub_a in &action.sub_menu {
-                let sub_btn = Self::convert_action_to_btn(sub_a);
+                let sub_btn = Self::convert_action_to_btn(sub_a, &full_path, counts);
                 sub_rows.push(RowDef {
                     order: if sub_a.order > 0 { Some(sub_a.order) } else { None },
                     buttons: vec![sub_btn],
@@ -404,7 +445,11 @@ impl TeleClient {
             btn.menu = Some(sub_rows);
         } else {
             btn.cmd_type = Some(99);
-            btn.payload = Some(action.label.clone());
+            if counts.get(&action.label).copied().unwrap_or(0) > 1 {
+                btn.payload = Some(full_path);
+            } else {
+                btn.payload = Some(action.label.clone());
+            }
         }
 
         btn
@@ -417,13 +462,30 @@ impl TeleClient {
         let tx_opt = self.tx_outbound.lock().await;
         if let Some(ref tx) = *tx_opt {
             let menu = self.generate_menu_json().await;
+            let menu_len = menu.len() as u64;
             let msg = ComponentMessage {
                 component_name: self.component_name.clone(),
                 host: "127.0.0.1".to_string(),
                 port: self.target_port as i32,
                 payload: Some(Payload::Registration(Registration { menu_json: menu })),
             };
-            let _ = tx.send(msg).await;
+            let send_err = tx.send(msg).await.is_err();
+            if wiretap_is_enabled() {
+                record_event(
+                    &self.component_name,
+                    "tele_remote",
+                    "GRPC",
+                    "HTTP/2 Protobuf (Stream)",
+                    "teleremote:registration",
+                    "registration",
+                    "outbound",
+                    Some("menu_sync"),
+                    menu_len,
+                    0.0,
+                    send_err,
+                    false,
+                );
+            }
         }
     }
 
@@ -437,7 +499,24 @@ impl TeleClient {
                 port: self.target_port as i32,
                 payload: Some(Payload::Telemetry(msg.to_string())),
             };
-            tx.send(payload).await.map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            let res = tx.send(payload).await;
+            if wiretap_is_enabled() {
+                record_event(
+                    &self.component_name,
+                    "tele_remote",
+                    "GRPC",
+                    "HTTP/2 Protobuf (Stream)",
+                    "teleremote:telemetry",
+                    "telemetry",
+                    "outbound",
+                    Some(msg),
+                    msg.len() as u64,
+                    0.0,
+                    res.is_err(),
+                    false,
+                );
+            }
+            res.map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
             Ok(())
         } else {
             Err("not connected to tele-remote".into())
@@ -508,6 +587,7 @@ impl TeleClient {
                     Self::build_menu_json(&acts, current_priority)
                 };
 
+                let initial_menu_len = menu_json.len() as u64;
                 let initial_reg = ComponentMessage {
                     component_name: component_name.clone(),
                     host: "127.0.0.1".to_string(),
@@ -550,12 +630,46 @@ impl TeleClient {
                             let mut tx_lock = tx_outbound_mutex.lock().await;
                             *tx_lock = Some(tx.clone());
                         }
+                        if wiretap_is_enabled() {
+                            record_event_with_conn_delta(
+                                &component_name,
+                                "tele_remote",
+                                "GRPC",
+                                "HTTP/2 Protobuf (Stream)",
+                                "teleremote:registration",
+                                "registration",
+                                "outbound",
+                                Some("menu_sync"),
+                                initial_menu_len,
+                                0.0,
+                                false,
+                                false,
+                                1,
+                            );
+                        }
                         logger.info("TeleClient successfully registered with tele-remote");
 
                         let mut in_stream = response.into_inner();
                         while let Ok(Some(cmd)) = in_stream.message().await {
                             if closed.load(Ordering::Relaxed) {
                                 break;
+                            }
+
+                            if wiretap_is_enabled() {
+                                record_event(
+                                    "tele_remote",
+                                    &component_name,
+                                    "GRPC",
+                                    "HTTP/2 Protobuf (Stream)",
+                                    "teleremote:command",
+                                    "command",
+                                    "inbound",
+                                    Some(&cmd.custom_payload),
+                                    (cmd.custom_payload.len() + cmd.input.len()) as u64,
+                                    0.0,
+                                    false,
+                                    false,
+                                );
                             }
 
                             if cmd.command_type == CommandType::RefreshMenu as i32 {
@@ -575,6 +689,20 @@ impl TeleClient {
                                 continue;
                             }
 
+                            if cmd.command_type == CommandType::PowerOff as i32 {
+                                logger.info("TeleClient received POWER_OFF emergency command");
+                                let handler_opt = {
+                                    let h_map = handlers.read().await;
+                                    h_map.get("__POWER_OFF__").cloned()
+                                };
+                                if let Some(handler) = handler_opt {
+                                    if let Err(e) = handler(cmd.input).await {
+                                        logger.error(&format!("Tele-Remote POWER_OFF handler failed: {:?}", e));
+                                    }
+                                }
+                                continue;
+                            }
+
                             let handler_opt = {
                                 let h_map = handlers.read().await;
                                 h_map.get(&cmd.custom_payload).cloned()
@@ -585,12 +713,9 @@ impl TeleClient {
                                     "Executing automatic Tele-Remote command: {} (Input: {})",
                                     cmd.custom_payload, cmd.input
                                 ));
-                                let log = logger.clone();
-                                tokio::spawn(async move {
-                                    if let Err(e) = handler(cmd.input).await {
-                                        log.error(&format!("Tele-Remote command handler failed: {:?}", e));
-                                    }
-                                });
+                                if let Err(e) = handler(cmd.input).await {
+                                    logger.error(&format!("Tele-Remote command handler failed: {:?}", e));
+                                }
                             } else {
                                 logger.warning(&format!(
                                     "No handler registered for command payload: {}",

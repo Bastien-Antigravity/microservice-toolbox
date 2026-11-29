@@ -314,3 +314,60 @@ func TestTeleClient_SettersAndTLSPolicy(t *testing.T) {
 	assert.Equal(t, "auto", client.tlsMode)
 	client.mu.RUnlock()
 }
+
+func TestTeleClient_DuplicateLeafLabelsDisambiguatedByPath(t *testing.T) {
+	client := NewTeleClient("ConfigServer", "127.0.0.1", 1863, nil)
+
+	var editedSectionA, editedSectionB string
+	client.UpdateActions([]Action{
+		{
+			Label: "📁 log_server",
+			SubMenu: []Action{
+				{
+					Label:       "✏️ Edit ip",
+					InputPrompt: "Enter IP for log_server:",
+					Callback: func(input string) error {
+						editedSectionA = input
+						return nil
+					},
+				},
+			},
+		},
+		{
+			Label: "📁 web_interface",
+			SubMenu: []Action{
+				{
+					Label:       "✏️ Edit ip",
+					InputPrompt: "Enter IP for web_interface:",
+					Callback: func(input string) error {
+						editedSectionB = input
+						return nil
+					},
+				},
+			},
+		},
+	})
+
+	menuJSON := client.GenerateMenuJSON()
+	var rows []rowDef
+	require.NoError(t, json.Unmarshal([]byte(menuJSON), &rows))
+	require.Len(t, rows, 2)
+
+	payloadA := rows[0].Buttons[0].Menu[0].Buttons[0].Payload
+	payloadB := rows[1].Buttons[0].Menu[0].Buttons[0].Payload
+	assert.Equal(t, "📁 log_server/✏️ Edit ip", payloadA)
+	assert.Equal(t, "📁 web_interface/✏️ Edit ip", payloadB)
+	assert.NotEqual(t, payloadA, payloadB)
+
+	client.mu.RLock()
+	handlerA := client.handlers[payloadA]
+	handlerB := client.handlers[payloadB]
+	client.mu.RUnlock()
+
+	require.NotNil(t, handlerA)
+	require.NotNil(t, handlerB)
+	require.NoError(t, handlerA("10.0.0.1"))
+	require.NoError(t, handlerB("10.0.0.2"))
+	assert.Equal(t, "10.0.0.1", editedSectionA)
+	assert.Equal(t, "10.0.0.2", editedSectionB)
+}
