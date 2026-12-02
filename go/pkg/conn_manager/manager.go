@@ -84,7 +84,7 @@ func NewNetworkManager(ac *config.AppConfig, l logger.Logger) *NetworkManager {
 		MaxDelay:       5 * time.Second,
 		ConnectTimeout: 2 * time.Second,
 		Backoff:        2.0,
-		Jitter:         0.0,
+		Jitter:         0.2,
 		Logger:         logger.EnsureSafeLogger(l),
 		AppConfig:      ac,
 	}
@@ -177,10 +177,22 @@ func (nm *NetworkManager) GetNextDelay(attempt int) time.Duration {
 // EstablishConnection attempts a single connection using the immutable Endpoint pointer.
 // Zero temporary variables, zero defensive nil-checks, and zero string formatting overhead.
 func (nm *NetworkManager) EstablishConnection(ep *Endpoint) (io.WriteCloser, error) {
+	if ep == nil {
+		return nil, ErrNoConnection
+	}
 	if nm.Dialer != nil {
 		return nm.Dialer(ep)
 	}
-	return safesocket.Create(ep.Profile, ep.Address, ep.PublicIP, "client", true)
+	return safesocket.CreateWithConfig(
+		ep.Profile,
+		ep.Address,
+		safesocket.SocketConfig{
+			PublicIP:         ep.PublicIP,
+			HandshakeTimeout: nm.ConnectTimeout,
+		},
+		"client",
+		true,
+	)
 }
 
 // EstablishConnectionRaw attempts a single connection from string pointers (backwards compatibility).
@@ -201,18 +213,28 @@ func (nm *NetworkManager) EstablishConnectionRaw(ip, port, publicIP *string, pro
 // -----------------------------------------------------------------------------
 // ConnectWithRetryEndpoint attempts to connect using an immutable Endpoint pointer.
 func (nm *NetworkManager) ConnectWithRetryEndpoint(ep *Endpoint) (*ManagedConnection, error) {
+	if ep == nil {
+		return nil, ErrNoConnection
+	}
 	mc := NewManagedConnection(nm, ep)
 
 	var lastErr error
 	for i := 0; (nm.MaxRetries == -1) || (i < nm.MaxRetries); i++ {
 		attempt := i + 1
 		currentEP := mc.currentEndpoint()
+		if currentEP == nil {
+			return nil, ErrNoConnection
+		}
 		conn, err := nm.EstablishConnection(currentEP)
 		if err == nil {
 			mc.currentConn.Store(&conn)
 			return mc, nil
 		}
 		lastErr = err
+
+		if attempt%3 == 0 {
+			mc.syncAppConfig()
+		}
 
 		delay := nm.GetNextDelay(i)
 		nm.Logger.Warning("ManagedConnection: Initial connection to %s failed: %v. Retrying in %v...", currentEP.Address, err, delay)
@@ -247,18 +269,22 @@ func (nm *NetworkManager) ConnectWithRetry(ip, port, publicIP *string, profile s
 }
 
 // -----------------------------------------------------------------------------
-// ConnectBlockingEndpoint indefinitely retries connection until successful and returns ManagedConnection.
+// ConnectBlockingEndpoint retries connection according to NetworkManager policy (indefinitely when MaxRetries == -1) and returns ManagedConnection.
 func (nm *NetworkManager) ConnectBlockingEndpoint(ep *Endpoint) *ManagedConnection {
 	mc := NewManagedConnection(nm, ep)
 	if err := mc.reconnect(); err != nil {
+		addr := ""
+		if ep != nil {
+			addr = ep.Address
+		}
 		if nm.OnError != nil {
-			nm.OnError(1, err, "NetworkManager", fmt.Sprintf("Failed to connect to %s", ep.Address))
+			nm.OnError(1, err, "NetworkManager", fmt.Sprintf("Failed to connect to %s", addr))
 		}
 	}
 	return mc
 }
 
-// ConnectBlocking indefinitely retries connection from raw parameters (backwards compatibility).
+// ConnectBlocking retries connection from raw parameters (backwards compatibility).
 func (nm *NetworkManager) ConnectBlocking(ip, port, publicIP *string, profile string) *ManagedConnection {
 	var sIP, sPort, sPub string
 	if ip != nil {
@@ -273,16 +299,13 @@ func (nm *NetworkManager) ConnectBlocking(ip, port, publicIP *string, profile st
 	return nm.ConnectBlockingEndpoint(NewEndpoint(sIP, sPort, sPub, profile))
 }
 
-// ConnectNonBlockingEndpoint immediately returns a ManagedConnection and attempts to connect in background.
+// ConnectNonBlockingEndpoint attempts one fast initial dial (succeeding immediately when the peer
+// is already online) and, if unreachable, hands off retries to a deduplicated background worker.
 func (nm *NetworkManager) ConnectNonBlockingEndpoint(ep *Endpoint) *ManagedConnection {
 	mc := NewManagedConnection(nm, ep)
-	go func() {
-		if err := mc.reconnect(); err != nil {
-			if nm.OnError != nil {
-				nm.OnError(1, err, "NetworkManager", fmt.Sprintf("Failed to connect to %s in background", ep.Address))
-			}
-		}
-	}()
+	if _, err := mc.dialOnce(); err != nil {
+		mc.triggerBackgroundReconnect()
+	}
 	return mc
 }
 
@@ -378,9 +401,9 @@ func (nm *NetworkManager) ConnectCapability(capability string, mode ConnectionMo
 
 	switch mode {
 	case ModeNonBlocking:
-		go func() {
-			_ = mc.reconnect()
-		}()
+		if _, err := mc.dialOnce(); err != nil {
+			mc.triggerBackgroundReconnect()
+		}
 		return mc, nil
 	default:
 		if err := mc.reconnect(); err != nil {
@@ -405,5 +428,5 @@ func NewStandardStrategy(l logger.Logger) *NetworkManager {
 
 // NewPerformanceStrategy creates a manager for high-performance services with background reconnection.
 func NewPerformanceStrategy(l logger.Logger) *NetworkManager {
-	return NewNetworkManager(nil, l).WithPolicy(-1, 100, 2000, 1000, 1.2, 0.0)
+	return NewNetworkManager(nil, l).WithPolicy(-1, 100, 2000, 1000, 1.2, 0.1)
 }

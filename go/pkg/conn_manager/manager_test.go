@@ -13,6 +13,7 @@
 package conn_manager
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -553,5 +554,138 @@ func TestManagedConnection_PartialWrite_DoesNotReplayCorruptedFrame(t *testing.T
 	}
 	if len(freshConn.writes) != 1 || string(freshConn.writes[0]) != "frame-002" {
 		t.Fatalf("Expected only 'frame-002' on fresh stream, got %q", freshConn.writes)
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+func TestNewEndpoint_IPv6AndSHMFormatting(t *testing.T) {
+	ep4 := NewEndpoint("127.0.0.1", "7070", "", "tcp")
+	if ep4.Address != "127.0.0.1:7070" {
+		t.Fatalf("expected IPv4 127.0.0.1:7070, got %s", ep4.Address)
+	}
+
+	ep6 := NewEndpoint("::1", "7070", "", "tcp")
+	if ep6.Address != "[::1]:7070" {
+		t.Fatalf("expected bracketed IPv6 [::1]:7070, got %s", ep6.Address)
+	}
+
+	ep6Bracketed := NewEndpoint("[::1]", "7070", "", "tcp")
+	if ep6Bracketed.Address != "[::1]:7070" {
+		t.Fatalf("expected bracketed IPv6 [::1]:7070, got %s", ep6Bracketed.Address)
+	}
+
+	epSHM := NewEndpoint("/tmp/bastien_test.shm", "", "", "shm")
+	if epSHM.Address != "/tmp/bastien_test.shm" {
+		t.Fatalf("expected portless SHM path preserved verbatim, got %s", epSHM.Address)
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+func TestNetworkManager_DefaultJitterAndNilEndpointSafety(t *testing.T) {
+	nm := NewNetworkManager(nil, nil)
+	if nm.Jitter != 0.2 {
+		t.Fatalf("expected default NetworkManager Jitter 0.2, got %v", nm.Jitter)
+	}
+	perf := NewPerformanceStrategy(nil)
+	if perf.Jitter != 0.1 {
+		t.Fatalf("expected PerformanceStrategy Jitter 0.1, got %v", perf.Jitter)
+	}
+	if _, err := nm.EstablishConnection(nil); !errors.Is(err, ErrNoConnection) {
+		t.Fatalf("expected ErrNoConnection for nil Endpoint in EstablishConnection, got %v", err)
+	}
+	if _, err := nm.ConnectWithRetryEndpoint(nil); !errors.Is(err, ErrNoConnection) {
+		t.Fatalf("expected ErrNoConnection for nil Endpoint in ConnectWithRetryEndpoint, got %v", err)
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+type syncRecordingWriteCloser struct {
+	mu     sync.Mutex
+	writes []string
+	closed atomic.Bool
+}
+
+func (sr *syncRecordingWriteCloser) Write(p []byte) (int, error) {
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	sr.writes = append(sr.writes, string(p))
+	return len(p), nil
+}
+
+func (sr *syncRecordingWriteCloser) Close() error {
+	sr.closed.Store(true)
+	return nil
+}
+
+func TestManagedConnection_InfiniteRetriesWriteDoesNotBlockCallerAndRecoversInBackground(t *testing.T) {
+	nm := NewNetworkManager(nil, nil)
+	nm.MaxRetries = -1
+	nm.BaseDelay = 10 * time.Millisecond
+	nm.MaxDelay = 20 * time.Millisecond
+	nm.Jitter = 0.0
+
+	var peerHealthy atomic.Bool
+	var dialAttempts atomic.Int32
+	healthyConn := &syncRecordingWriteCloser{}
+
+	nm.Dialer = func(ep *Endpoint) (io.WriteCloser, error) {
+		dialAttempts.Add(1)
+		if !peerHealthy.Load() {
+			return nil, errors.New("peer unreachable")
+		}
+		return healthyConn, nil
+	}
+
+	ep := NewEndpoint("127.0.0.1", "9099", "", "tcp")
+	mc := NewManagedConnection(nm, ep)
+	defer func() { _ = mc.Close() }()
+
+	// 20 concurrent Write calls during outage must fail fast (< 50ms total) and deduplicate background reconnect
+	start := time.Now()
+	var wg sync.WaitGroup
+	var errCount atomic.Int32
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := mc.Write([]byte("during-outage")); err != nil {
+				errCount.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+
+	if errCount.Load() != 20 {
+		t.Fatalf("expected all 20 writes during outage to return error without hanging, got %d errors", errCount.Load())
+	}
+	if elapsed > 100*time.Millisecond {
+		t.Fatalf("expected non-blocking fast-fail Write under MaxRetries=-1, took %v", elapsed)
+	}
+
+	// Recover peer and await background reconnect
+	peerHealthy.Store(true)
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		if ptr := mc.currentConn.Load(); ptr != nil && *ptr != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if ptr := mc.currentConn.Load(); ptr == nil || *ptr == nil {
+		t.Fatalf("expected background reconnect to restore connection after peer recovery (dials=%d)", dialAttempts.Load())
+	}
+
+	n, wErr := mc.Write([]byte("after-recovery"))
+	if wErr != nil || n != len("after-recovery") {
+		t.Fatalf("expected Write to succeed after recovery, got n=%d err=%v", n, wErr)
+	}
+	healthyConn.mu.Lock()
+	defer healthyConn.mu.Unlock()
+	if len(healthyConn.writes) != 1 || healthyConn.writes[0] != "after-recovery" {
+		t.Fatalf("expected 'after-recovery' delivered cleanly, got %v", healthyConn.writes)
 	}
 }
