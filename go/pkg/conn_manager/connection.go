@@ -13,9 +13,11 @@
 package conn_manager
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,31 +33,37 @@ type Endpoint struct {
 	Port     string
 	PublicIP string
 	Profile  string
-	Address  string // pre-formatted "IP:Port"
+	Address  string // pre-formatted "IP:Port" or "[IPv6]:Port" or SHM path
 }
 
 // NewEndpoint builds an immutable Endpoint on the cold path.
 func NewEndpoint(ip, port, publicIP, profile string) *Endpoint {
+	addr := ip
+	if port != "" {
+		addr = net.JoinHostPort(strings.Trim(ip, "[]"), port)
+	}
 	return &Endpoint{
 		IP:       ip,
 		Port:     port,
 		PublicIP: publicIP,
 		Profile:  profile,
-		Address:  ip + ":" + port,
+		Address:  addr,
 	}
 }
 
 // -----------------------------------------------------------------------------
 // ManagedConnection wraps a connection and handles automatic reconnection lock-free.
 type ManagedConnection struct {
-	endpoint    atomic.Pointer[Endpoint]
-	currentConn atomic.Pointer[io.WriteCloser]
-	nm          *NetworkManager
-	appConfig   *config.AppConfig
-	capability  string
-	reconnectMu sync.Mutex
-	closeOnce   sync.Once
-	closing     chan struct{}
+	endpoint       atomic.Pointer[Endpoint]
+	currentConn    atomic.Pointer[io.WriteCloser]
+	nm             *NetworkManager
+	appConfig      *config.AppConfig
+	capability     string
+	dialMu         sync.Mutex
+	loopMu         sync.Mutex
+	reconnectingBg atomic.Bool
+	closeOnce      sync.Once
+	closing        chan struct{}
 }
 
 // NewManagedConnection creates a new connection wrapper with an immutable Endpoint pointer.
@@ -134,8 +142,18 @@ func (mc *ManagedConnection) currentEndpoint() *Endpoint {
 func (mc *ManagedConnection) Write(p []byte) (n int, err error) {
 	connPtr := mc.currentConn.Load()
 	if connPtr == nil || *connPtr == nil {
-		if err := mc.reconnect(); err != nil {
-			return 0, err
+		if mc.nm != nil && mc.nm.MaxRetries == -1 {
+			if mc.reconnectingBg.Load() {
+				return 0, fmt.Errorf("%w: background reconnect in progress", ErrNoConnection)
+			}
+			if _, dErr := mc.dialOnce(); dErr != nil {
+				mc.triggerBackgroundReconnect()
+				return 0, fmt.Errorf("%w: %v", ErrNoConnection, dErr)
+			}
+		} else {
+			if err := mc.reconnect(); err != nil {
+				return 0, err
+			}
 		}
 		connPtr = mc.currentConn.Load()
 		if connPtr == nil || *connPtr == nil {
@@ -151,21 +169,34 @@ func (mc *ManagedConnection) Write(p []byte) (n int, err error) {
 	// Partial-write guard: if n > 0 bytes already left the process before failing,
 	// re-sending full buffer p would corrupt framed protocols. Close & invalidate only.
 	if n > 0 {
-		mc.nm.Logger.Error("ManagedConnection: Partial write (%d/%d bytes) failed (%v). Closing corrupted stream without replay.", n, len(p), err)
+		if mc.nm != nil && mc.nm.Logger != nil {
+			mc.nm.Logger.Error("ManagedConnection: Partial write (%d/%d bytes) failed (%v). Closing corrupted stream without replay.", n, len(p), err)
+		}
 		if mc.currentConn.CompareAndSwap(connPtr, nil) && *connPtr != nil {
 			_ = (*connPtr).Close()
 		}
 		return n, fmt.Errorf("%w: partial write (%d/%d bytes) cannot safely auto-retry: %v", ErrWriteFailed, n, len(p), err)
 	}
 
-	// Hot-path recovery (n == 0): atomically clear only the failed socket, reconnect, and retry once
-	mc.nm.Logger.Warning("ManagedConnection: Write failed (%v). Reconnecting...", err)
+	// Hot-path recovery (n == 0): atomically clear failed socket, then fast-retry once or schedule background reconnect
+	if mc.nm != nil && mc.nm.Logger != nil {
+		mc.nm.Logger.Warning("ManagedConnection: Write failed (%v). Reconnecting...", err)
+	}
 	if mc.currentConn.CompareAndSwap(connPtr, nil) && *connPtr != nil {
 		_ = (*connPtr).Close()
 	}
-	if rErr := mc.reconnect(); rErr != nil {
-		return 0, fmt.Errorf("%w: base write error: %v; reconnect error: %v", ErrWriteFailed, err, rErr)
+
+	if mc.nm != nil && mc.nm.MaxRetries == -1 {
+		if _, dErr := mc.dialOnce(); dErr != nil {
+			mc.triggerBackgroundReconnect()
+			return 0, fmt.Errorf("%w: base write error: %v; fast reconnect error: %v", ErrWriteFailed, err, dErr)
+		}
+	} else {
+		if rErr := mc.reconnect(); rErr != nil {
+			return 0, fmt.Errorf("%w: base write error: %v; reconnect error: %v", ErrWriteFailed, err, rErr)
+		}
 	}
+
 	connPtr = mc.currentConn.Load()
 	if connPtr != nil && *connPtr != nil {
 		return (*connPtr).Write(p)
@@ -204,48 +235,107 @@ func (mc *ManagedConnection) Close() error {
 
 // -----------------------------------------------------------------------------
 
-func (mc *ManagedConnection) reconnect() error {
-	mc.reconnectMu.Lock()
-	defer mc.reconnectMu.Unlock()
-
-	// Double-check if another goroutine already restored the connection
-	if connPtr := mc.currentConn.Load(); connPtr != nil && *connPtr != nil {
-		return nil
+func (mc *ManagedConnection) syncAppConfig() {
+	if mc.appConfig != nil && mc.appConfig.Config != nil {
+		if err := mc.appConfig.Config.Sync(); err != nil && mc.nm != nil && mc.nm.Logger != nil {
+			mc.nm.Logger.Debug("ManagedConnection: 3-strike AppConfig sync notice: %v", err)
+		}
 	}
+}
+
+func (mc *ManagedConnection) dialOnce() (*Endpoint, error) {
+	mc.dialMu.Lock()
+	defer mc.dialMu.Unlock()
+
+	if connPtr := mc.currentConn.Load(); connPtr != nil && *connPtr != nil {
+		return mc.endpoint.Load(), nil
+	}
+	if mc.isClosing() {
+		return nil, fmt.Errorf("connection closed")
+	}
+
+	ep := mc.currentEndpoint()
+	if ep == nil {
+		return nil, ErrNoConnection
+	}
+	if mc.nm == nil {
+		return ep, ErrNoConnection
+	}
+
+	conn, err := mc.nm.EstablishConnection(ep)
+	if err != nil {
+		return ep, err
+	}
+
+	if mc.isClosing() {
+		_ = conn.Close()
+		return nil, fmt.Errorf("connection closed")
+	}
+	mc.nm.Logger.Info("ManagedConnection: Reconnected to %s", ep.Address)
+	old := mc.currentConn.Swap(&conn)
+	if old != nil && *old != nil {
+		_ = (*old).Close()
+	}
+	if mc.isClosing() {
+		if swapped := mc.currentConn.Swap(nil); swapped != nil && *swapped != nil {
+			_ = (*swapped).Close()
+		}
+		return nil, fmt.Errorf("connection closed")
+	}
+	return ep, nil
+}
+
+func (mc *ManagedConnection) triggerBackgroundReconnect() {
+	if mc.isClosing() {
+		return
+	}
+	if mc.reconnectingBg.CompareAndSwap(false, true) {
+		go func() {
+			defer mc.reconnectingBg.Store(false)
+			_ = mc.reconnectWithLimit(-1)
+		}()
+	}
+}
+
+func (mc *ManagedConnection) reconnect() error {
+	if mc.nm == nil {
+		return ErrNoConnection
+	}
+	return mc.reconnectWithLimit(mc.nm.MaxRetries)
+}
+
+func (mc *ManagedConnection) reconnectWithLimit(maxRetries int) error {
+	if mc.nm == nil {
+		return ErrNoConnection
+	}
+
+	mc.loopMu.Lock()
+	defer mc.loopMu.Unlock()
 
 	nm := mc.nm
 	var lastErr error
 
-	for i := 0; (nm.MaxRetries == -1) || (i < nm.MaxRetries); i++ {
+	for i := 0; (maxRetries == -1) || (i < maxRetries); i++ {
 		if mc.isClosing() {
 			return fmt.Errorf("connection closed")
 		}
 
 		attempt := i + 1
-		ep := mc.currentEndpoint()
-		conn, err := nm.EstablishConnection(ep)
+		ep, err := mc.dialOnce()
 		if err == nil {
-			if mc.isClosing() {
-				_ = conn.Close()
-				return fmt.Errorf("connection closed")
-			}
-			nm.Logger.Info("ManagedConnection: Reconnected to %s", ep.Address)
-			old := mc.currentConn.Swap(&conn)
-			if old != nil && *old != nil {
-				_ = (*old).Close()
-			}
-			if mc.isClosing() {
-				if swapped := mc.currentConn.Swap(nil); swapped != nil && *swapped != nil {
-					_ = (*swapped).Close()
-				}
-				return fmt.Errorf("connection closed")
-			}
 			return nil
+		}
+		if mc.isClosing() || (ep == nil && errors.Is(err, ErrNoConnection)) {
+			return err
 		}
 		lastErr = err
 
 		if nm.OnError != nil {
 			nm.OnError(attempt, err, "NetworkManager", fmt.Sprintf("Failed to recover connection to %s", ep.Address))
+		}
+
+		if attempt%3 == 0 {
+			mc.syncAppConfig()
 		}
 
 		delay := nm.GetNextDelay(i)
@@ -258,6 +348,9 @@ func (mc *ManagedConnection) reconnect() error {
 		}
 	}
 
-	ep := mc.currentEndpoint()
-	return fmt.Errorf("%w: reached max retries %d for %s (last error: %v)", ErrMaxRetriesReached, nm.MaxRetries, ep.Address, lastErr)
+	addr := ""
+	if ep := mc.currentEndpoint(); ep != nil {
+		addr = ep.Address
+	}
+	return fmt.Errorf("%w: reached max retries %d for %s (last error: %v)", ErrMaxRetriesReached, maxRetries, addr, lastErr)
 }
