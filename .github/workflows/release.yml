@@ -42,7 +42,7 @@ jobs:
           echo "Release version verified: $VERSION (tag: $GITHUB_REF_NAME)"
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: '1.25'
 
