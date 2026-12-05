@@ -26,16 +26,21 @@ import (
 func Connect(cfg *NatsConfig, l logger.Logger) (*nats.Conn, error) {
 	log := logger.EnsureSafeLogger(l)
 
-	if len(cfg.Servers) == 0 {
+	if cfg == nil || len(cfg.Servers) == 0 {
 		return nil, fmt.Errorf("no nats servers configured")
 	}
 
+	connectTimeout, reconnectWait, reconnectJitter, flushTimeout, pingInterval, maxReconnects, maxPingsOut := cfg.EffectiveSettings()
+
 	opts := []nats.Option{
 		nats.Name(cfg.ClientID),
-		nats.Timeout(cfg.ConnectTimeout),
-		nats.ReconnectWait(cfg.ReconnectWait),
-		nats.MaxReconnects(cfg.MaxReconnects),
-		nats.FlusherTimeout(cfg.FlushTimeout),
+		nats.Timeout(connectTimeout),
+		nats.ReconnectWait(reconnectWait),
+		nats.ReconnectJitter(reconnectJitter, reconnectJitter*4),
+		nats.MaxReconnects(maxReconnects),
+		nats.FlusherTimeout(flushTimeout),
+		nats.PingInterval(pingInterval),
+		nats.MaxPingsOutstanding(maxPingsOut),
 		nats.RetryOnFailedConnect(true),
 
 		// Standardized Connection Event Handlers

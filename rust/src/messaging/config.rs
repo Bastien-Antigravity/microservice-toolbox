@@ -28,7 +28,8 @@ pub struct JetStreamConfig {
     pub ack_wait_secs: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct NatsConfig {
     pub servers: Vec<String>,
     pub subject: String,
@@ -37,7 +38,10 @@ pub struct NatsConfig {
     pub connect_timeout_secs: u64,
     pub reconnect_wait_secs: u64,
     pub max_reconnects: usize,
+    pub disable_reconnect: bool,
     pub flush_timeout_secs: u64,
+    pub ping_interval_secs: u64,
+    pub ping_max: usize,
     pub subject_prefix: String,
     pub jetstream: Option<JetStreamConfig>,
     pub tls: Option<TlsConfig>,

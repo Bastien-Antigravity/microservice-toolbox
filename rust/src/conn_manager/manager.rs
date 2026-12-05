@@ -280,7 +280,7 @@ impl NetworkManager {
             max_delay: Duration::from_millis(5000),
             connect_timeout: Duration::from_millis(2000),
             backoff: 2.0,
-            jitter: 0.0,
+            jitter: 0.2,
             on_error: OptionalHandler(None),
             logger: ensure_safe_logger(logger),
             app_config: Some(ac),
@@ -302,7 +302,7 @@ impl NetworkManager {
     /// NewPerformanceStrategy creates a manager for high-performance services:
     /// Short timeouts, low delay, background reconnection.
     pub fn new_performance(logger: Option<Arc<dyn Logger>>) -> Arc<Self> {
-        new_network_manager_with_all(-1, 100, 2000, 1000, 1.2, 0.0, None, logger)
+        new_network_manager_with_all(-1, 100, 2000, 1000, 1.2, 0.1, None, logger)
     }
 }
 

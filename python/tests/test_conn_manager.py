@@ -292,5 +292,47 @@ def test_realworld_dynamic_failover():
     assert mc.get_endpoint() == ("127.0.0.1", "9002")
 
 
+def test_infinite_retry_write_fast_fails_and_recovers_in_background():
+    from microservice_toolbox.conn_manager.connection import Endpoint
+    from microservice_toolbox.conn_manager.errors import NoConnectionError
+    from microservice_toolbox.conn_manager.manager import new_critical_strategy
+
+    ep_v6 = Endpoint("::1", "9020")
+    assert ep_v6.address == "[::1]:9020"
+    ep_shm = Endpoint("/tmp/log.shm", "")
+    assert ep_shm.address == "/tmp/log.shm"
+
+    nm = new_critical_strategy()
+    nm.base_delay = 0.02
+    nm.max_delay = 0.05
+
+    online = False
+    mock_conn = MagicMock()
+    mock_conn.send.return_value = 5
+
+    def dial(*_args, **_kwargs):
+        if not online:
+            raise ConnectionRefusedError("peer offline")
+        return mock_conn
+
+    nm.establish_connection = MagicMock(side_effect=dial)
+    mc = nm.connect_non_blocking("127.0.0.1", "9020", "", "tcp-hello")
+
+    start = time.monotonic()
+    with pytest.raises(NoConnectionError):
+        mc.write(b"hello")
+    assert (time.monotonic() - start) < 0.2
+
+    online = True
+    deadline = time.monotonic() + 1.0
+    while mc.current_conn is None and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+    assert mc.current_conn is mock_conn
+    assert mc.write(b"hello") == 5
+    mc.close()
+
+
+
 
 

@@ -37,8 +37,21 @@ struct Endpoint {
     std::string address;
 
     Endpoint(std::string i, std::string p, std::string pub = "", std::string prof = "")
-        : ip(std::move(i)), port(std::move(p)), public_ip(std::move(pub)), profile(std::move(prof)),
-          address(ip + ":" + port) {}
+        : ip(std::move(i)), port(std::move(p)), public_ip(std::move(pub)), profile(std::move(prof)) {
+        if (port.empty()) {
+            address = ip;
+        } else {
+            std::string trimmed = ip;
+            if (!trimmed.empty() && trimmed.front() == '[' && trimmed.back() == ']') {
+                trimmed = trimmed.substr(1, trimmed.size() - 2);
+            }
+            if (trimmed.find(':') != std::string::npos) {
+                address = "[" + trimmed + "]:" + port;
+            } else {
+                address = trimmed + ":" + port;
+            }
+        }
+    }
 };
 
 using OnErrorHandler = std::function<void(int attempt, const std::string& error, const std::string& source, const std::string& msg)>;
@@ -106,7 +119,7 @@ public:
 
     // Unified Factory Method combining AppConfig and Logger in one function with pointers
     static std::shared_ptr<NetworkManager> New(std::shared_ptr<config::AppConfig> ac = nullptr, std::shared_ptr<utils::Logger> logger = nullptr) {
-        return std::make_shared<NetworkManager>(5, 200, 5000, 2000, 2.0, 0.0, logger, ac);
+        return std::make_shared<NetworkManager>(5, 200, 5000, 2000, 2.0, 0.2, logger, ac);
     }
 
     // Static Factory Methods for Strategies
@@ -123,7 +136,7 @@ public:
     }
 
     static std::shared_ptr<NetworkManager> NewPerformance(std::shared_ptr<utils::Logger> logger = nullptr) {
-        return std::make_shared<NetworkManager>(-1, 100, 2000, 1000, 1.2, 0.0, logger);
+        return std::make_shared<NetworkManager>(-1, 100, 2000, 1000, 1.2, 0.1, logger);
     }
 };
 

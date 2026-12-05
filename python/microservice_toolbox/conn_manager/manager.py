@@ -74,7 +74,7 @@ class NetworkManager:
         max_delay_ms: int = 5000,
         connect_timeout_ms: int = 2000,
         backoff: float = 2.0,
-        jitter: float = 0.0,
+        jitter: float = 0.2,
         on_error: typeOptional[OnErrorHandler] = None,
         logger: typeOptional[Logger] = None,
         app_config: typeOptional[typeAny] = None,
@@ -116,12 +116,13 @@ class NetworkManager:
         if safesocket is None:
             raise ImportError("{0} : safesocket library not found".format(self.Name))
 
+        create_fn = getattr(safesocket, "create_hybrid", safesocket.create)
         if isinstance(endpoint_or_ip, Endpoint):
             ep = endpoint_or_ip
-            return safesocket.create(ep.profile, ep.address, ep.public_ip, "client", True)
+            return create_fn(ep.profile, ep.address, ep.public_ip, "client", True)
 
-        address = f"{endpoint_or_ip}:{port}"
-        return safesocket.create(profile, address, public_ip, "client", True)
+        ep = Endpoint(str(endpoint_or_ip), port or "", public_ip, profile)
+        return create_fn(profile, ep.address, public_ip, "client", True)
 
     # -----------------------------------------------------------------------------------------------
 
@@ -211,7 +212,13 @@ class NetworkManager:
         elif mode == ConnectionMode.NON_BLOCKING:
             return self.connect_non_blocking(ip, port, public_ip, profile)
         elif mode == ConnectionMode.INDEFINITE:
-            return self.connect_blocking(ip, port, public_ip, profile)
+            mc = ManagedConnection(ip, port, public_ip, profile, self)
+            try:
+                mc._reconnect_with_limit(-1)
+            except Exception as e:
+                if self.on_error:
+                    self.on_error(1, e, self.Name, f"Failed to connect to {ip}:{port}")
+            return mc
         else:
             return self.connect_blocking(ip, port, public_ip, profile)
 
@@ -280,7 +287,7 @@ def new_network_manager(
     max_delay_ms: int = 5000,
     connect_timeout_ms: int = 2000,
     backoff: float = 2.0,
-    jitter: float = 0.0,
+    jitter: float = 0.2,
     on_error: typeOptional[OnErrorHandler] = None,
 ) -> NetworkManager:
     """
@@ -323,7 +330,7 @@ def new_network_manager_with_logger(
     max_delay_ms: int = 5000,
     connect_timeout_ms: int = 2000,
     backoff: float = 2.0,
-    jitter: float = 0.0,
+    jitter: float = 0.2,
     on_error: typeOptional[OnErrorHandler] = None,
     logger: typeOptional[Logger] = None,
     app_config: typeOptional[typeAny] = None,
@@ -371,4 +378,4 @@ def new_performance_strategy(logger: typeOptional[Logger] = None) -> NetworkMana
     """
     Creates a manager for high-performance services with background reconnection.
     """
-    return new_network_manager_with_logger(-1, 100, 2000, 1000, 1.2, 0.0, None, logger)
+    return new_network_manager_with_logger(-1, 100, 2000, 1000, 1.2, 0.1, None, logger)

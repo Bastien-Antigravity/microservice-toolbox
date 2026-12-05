@@ -15,7 +15,7 @@ KEY PARAMETERS:
 - nm: Parent NetworkManager providing reconnection policies.
 """
 
-from threading import Lock as threadingLock
+from threading import Lock as threadingLock, Thread as threadingThread
 from time import sleep as timeSleep
 from typing import TYPE_CHECKING as typeChecking, Any as typeAny, Optional as typeOptional, Tuple as typeTuple
 
@@ -37,7 +37,11 @@ class Endpoint:
         self.port = port
         self.public_ip = public_ip
         self.profile = profile
-        self.address = f"{ip}:{port}"
+        if not port:
+            self.address = ip
+        else:
+            clean_ip = ip[1:-1] if ip.startswith("[") and ip.endswith("]") else ip
+            self.address = f"[{clean_ip}]:{port}" if ":" in clean_ip else f"{clean_ip}:{port}"
 
 
 # -----------------------------------------------------------------------------------------------
@@ -68,8 +72,10 @@ class ManagedConnection:
         self.capability = capability
         self.current_conn = None
         self._reconnecting = False
+        self._reconnecting_bg = False
         self._closed = False
         self._lock = threadingLock()
+        self._dial_lock = threadingLock()
 
     # -----------------------------------------------------------------------------------------------
 
@@ -103,25 +109,89 @@ class ManagedConnection:
 
     # -----------------------------------------------------------------------------------------------
 
+    def _sync_app_config(self) -> None:
+        """Executes 3-strike AppConfig synchronization when bound to distributed-config."""
+        if self.app_config is not None and hasattr(self.app_config, "config"):
+            sync_fn = getattr(self.app_config.config, "sync", None)
+            if callable(sync_fn):
+                try:
+                    sync_fn()
+                except Exception as exc:
+                    if self.nm and self.nm.logger:
+                        self.nm.logger.debug(f"{self.Name} : 3-strike AppConfig sync notice: {exc}")
+
+    # -----------------------------------------------------------------------------------------------
+
+    def _dial_once(self, ep: typeOptional[Endpoint] = None) -> Endpoint:
+        """Performs a single serialized dial attempt without backoff sleep."""
+        with self._dial_lock:
+            if self._closed:
+                raise NoConnectionError(f"{self.Name} : connection is closed")
+            if self.current_conn is not None:
+                return self.endpoint
+            if ep is None:
+                ep = self._current_endpoint()
+            conn = self.nm.establish_connection(ep.ip, ep.port, ep.public_ip, ep.profile)
+            with self._lock:
+                if self._closed:
+                    try:
+                        conn.close()
+                    except Exception as close_err:
+                        self.nm.logger.debug(f"{self.Name} : close after shutdown failed: {close_err}")
+                    raise NoConnectionError(f"{self.Name} : connection closed during dial")
+                self.current_conn = conn
+            self.nm.logger.info(f"{self.Name} : Reconnected to {ep.address}")
+            return ep
+
+    # -----------------------------------------------------------------------------------------------
+
+    def _trigger_background_reconnect(self) -> None:
+        """Spawns at most one background reconnect worker for infinite-retry policies."""
+        with self._lock:
+            if self._closed or self._reconnecting_bg:
+                return
+            self._reconnecting_bg = True
+
+        def _worker() -> None:
+            try:
+                self._reconnect_with_limit(-1)
+            except Exception as exc:
+                self.nm.logger.debug(f"{self.Name} : background reconnect stopped: {exc}")
+            finally:
+                with self._lock:
+                    self._reconnecting_bg = False
+
+        threadingThread(target=_worker, daemon=True).start()
+
+    # -----------------------------------------------------------------------------------------------
+
     def write(self, data: bytes) -> typeAny:
         """
-        Writes data to the connection, attempting reconnection if it fails.
+        Writes data to the connection, fast-failing with background recovery when max_retries == -1
+        or synchronously reconnecting up to max_retries when bounded.
         """
         if self._closed:
             raise NoConnectionError(f"{self.Name} : connection is closed")
 
         conn = self.current_conn
 
-        # If no connection, try to reconnect immediately (blocking)
         if conn is None:
-            self.reconnect()
+            if self.nm is not None and self.nm.max_retries == -1:
+                if self._reconnecting_bg:
+                    raise NoConnectionError(f"{self.Name} : background reconnect in progress")
+                try:
+                    self._dial_once()
+                except Exception as dial_err:
+                    self._trigger_background_reconnect()
+                    raise NoConnectionError(f"{self.Name} : {dial_err}") from dial_err
+            else:
+                self.reconnect()
             conn = self.current_conn
 
         if conn is None:
             raise WriteFailedError(f"{self.Name} : connection is unavailable before write")
 
         try:
-            # Assuming safesocket has a 'send' method
             return conn.send(data)
         except Exception as e:
             self.nm.logger.warning("{0} : Write failed ({1}). Reconnecting...".format(self.Name, e))
@@ -130,15 +200,21 @@ class ManagedConnection:
                 if self.current_conn is conn:
                     try:
                         self.current_conn.close()
-                    except Exception:
-                        pass
+                    except Exception as close_err:
+                        self.nm.logger.debug(f"{self.Name} : failed closing stale socket: {close_err}")
                     self.current_conn = None
 
-            # Reconnect and retry once
-            try:
-                self.reconnect()
-            except Exception as re_err:
-                raise WriteFailedError(f"base write error: {e}; reconnect error: {re_err}")
+            if self.nm is not None and self.nm.max_retries == -1:
+                try:
+                    self._dial_once()
+                except Exception as dial_err:
+                    self._trigger_background_reconnect()
+                    raise WriteFailedError(f"base write error: {e}; fast reconnect error: {dial_err}") from dial_err
+            else:
+                try:
+                    self.reconnect()
+                except Exception as re_err:
+                    raise WriteFailedError(f"base write error: {e}; reconnect error: {re_err}") from re_err
 
             conn = self.current_conn
             if conn is None:
@@ -162,8 +238,15 @@ class ManagedConnection:
     # -----------------------------------------------------------------------------------------------
 
     def reconnect(self) -> None:
+        """Attempts to reconnect according to the parent NetworkManager's max_retries policy."""
+        limit = self.nm.max_retries if self.nm is not None else 0
+        self._reconnect_with_limit(limit)
+
+    # -----------------------------------------------------------------------------------------------
+
+    def _reconnect_with_limit(self, max_retries: int) -> None:
         """
-        Indefinitely attempts to reconnect with exponential backoff.
+        Attempts to reconnect with exponential backoff up to max_retries (-1 for infinite).
         """
         if self._closed:
             raise NoConnectionError(f"{self.Name} : connection is closed")
@@ -177,7 +260,7 @@ class ManagedConnection:
                     break
                 if self.current_conn is not None:
                     return
-            timeSleep(0.1)
+            timeSleep(0.05)
 
         i = 0
 
@@ -191,33 +274,25 @@ class ManagedConnection:
             ep = self._current_endpoint()
 
             try:
-                conn = self.nm.establish_connection(ep.ip, ep.port, ep.public_ip, ep.profile)
+                self._dial_once(ep)
                 with self._lock:
-                    if self._closed:
-                        self._reconnecting = False
-                        try:
-                            conn.close()
-                        except Exception:
-                            pass
-                        raise NoConnectionError(f"{self.Name} : connection closed during reconnect")
-                    self.current_conn = conn
                     self._reconnecting = False
-                self.nm.logger.info(f"{self.Name} : Reconnected to {ep.address}")
                 return
             except Exception as e:
-                # Check if we reached max retries (if not infinite)
-                if self.nm.max_retries != -1 and i >= self.nm.max_retries:
+                if max_retries != -1 and i >= max_retries:
                     with self._lock:
                         self._reconnecting = False
                     raise MaxRetriesReachedError(
-                        f"{self.Name} : reached max retries {self.nm.max_retries} for {ep.address}"
-                    )
+                        f"{self.Name} : reached max retries {max_retries} for {ep.address}"
+                    ) from e
 
-                # Report failure to the optional hook
                 if self.nm.on_error:
                     self.nm.on_error(
                         attempt, e, "NetworkManager", f"Failed to recover connection to {ep.address}"
                     )
+
+                if attempt % 3 == 0:
+                    self._sync_app_config()
 
                 delay = self.nm.get_next_delay(i)
                 timeSleep(delay)
