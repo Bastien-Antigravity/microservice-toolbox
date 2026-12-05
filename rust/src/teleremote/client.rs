@@ -24,6 +24,7 @@ use tonic::metadata::MetadataValue;
 
 use crate::config::loader::AppConfig;
 use crate::config::LocalTLSConfig;
+use crate::conn_manager::manager::NetworkManager;
 use crate::network::tls::{build_client_endpoint, normalize_tls_mode};
 use crate::utils::logger::{ensure_safe_logger, Logger};
 use crate::wiretap::{is_enabled as wiretap_is_enabled, record_event, record_event_with_conn_delta};
@@ -538,6 +539,9 @@ impl TeleClient {
         let closed = self.closed.clone();
 
         let handle = tokio::spawn(async move {
+            let backoff = NetworkManager::new_critical(Some(logger.clone()));
+            let mut attempt: isize = 0;
+
             while !closed.load(Ordering::Relaxed) {
                 let (local_tls, tls_enabled, tls_mode, auth_token, priority) = {
                     match policy.read() {
@@ -565,13 +569,18 @@ impl TeleClient {
                     tls_enabled,
                     &tls_mode,
                 ) {
-                    Ok(ep) => ep,
+                    Ok(ep) => ep
+                        .http2_keep_alive_interval(Duration::from_secs(30))
+                        .keep_alive_timeout(Duration::from_secs(10))
+                        .keep_alive_while_idle(true),
                     Err(e) => {
+                        let delay = backoff.get_next_delay(attempt);
+                        attempt += 1;
                         logger.warning(&format!(
-                            "TeleClient failed to resolve TLS credentials for {}:{}: {}",
-                            target_ip, target_port, e
+                            "TeleClient failed to resolve TLS credentials for {}:{}: {} (retrying in {:?})",
+                            target_ip, target_port, e, delay
                         ));
-                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        tokio::time::sleep(delay).await;
                         continue;
                     }
                 };
@@ -596,16 +605,20 @@ impl TeleClient {
                 };
 
                 if let Err(e) = tx.send(initial_reg).await {
+                    let delay = backoff.get_next_delay(attempt);
+                    attempt += 1;
                     logger.warning(&format!("TeleClient failed to queue registration: {:?}", e));
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    tokio::time::sleep(delay).await;
                     continue;
                 }
 
                 let channel = match endpoint.connect().await {
                     Ok(ch) => ch,
                     Err(e) => {
-                        logger.warning(&format!("TeleClient connection failed: {:?}", e));
-                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        let delay = backoff.get_next_delay(attempt);
+                        attempt += 1;
+                        logger.warning(&format!("TeleClient connection failed: {:?} (retrying in {:?})", e, delay));
+                        tokio::time::sleep(delay).await;
                         continue;
                     }
                 };
@@ -624,8 +637,11 @@ impl TeleClient {
                     }
                 }
 
+                let connected_at = std::time::Instant::now();
+                let mut stream_established = false;
                 match client.connect(req).await {
                     Ok(response) => {
+                        stream_established = true;
                         {
                             let mut tx_lock = tx_outbound_mutex.lock().await;
                             *tx_lock = Some(tx.clone());
@@ -736,7 +752,12 @@ impl TeleClient {
                 }
 
                 if !closed.load(Ordering::Relaxed) {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    if stream_established && connected_at.elapsed() >= Duration::from_secs(5) {
+                        attempt = 0;
+                    }
+                    let delay = backoff.get_next_delay(attempt);
+                    attempt += 1;
+                    tokio::time::sleep(delay).await;
                 }
             }
         });

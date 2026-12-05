@@ -14,11 +14,13 @@ package network
 import (
 	"fmt"
 	"net"
+	"time"
 
 	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/connectivity"
 	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/logger"
 	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/wiretap"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/reflection"
 )
 
@@ -47,7 +49,18 @@ func NewGRPCServerWithLogger(addr string, l logger.Logger, opts ...grpc.ServerOp
 		panic(fmt.Sprintf("network.NewGRPCServerWithLogger: invalid configured gRPC bind address %q: %v", addr, err))
 	}
 
-	allOpts := append(wiretap.ServerOptions(), opts...)
+	keepaliveOpts := []grpc.ServerOption{
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+			MinTime:             10 * time.Second,
+			PermitWithoutStream: true,
+		}),
+		grpc.KeepaliveParams(keepalive.ServerParameters{
+			Time:    60 * time.Second,
+			Timeout: 20 * time.Second,
+		}),
+	}
+	allOpts := append(keepaliveOpts, wiretap.ServerOptions()...)
+	allOpts = append(allOpts, opts...)
 	s := grpc.NewServer(allOpts...)
 	reflection.Register(s) // Enable reflection by default for debugging
 	return &GRPCServer{

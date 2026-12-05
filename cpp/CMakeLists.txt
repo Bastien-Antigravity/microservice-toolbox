@@ -28,7 +28,7 @@ if(NOT MICROSERVICE_TOOLBOX_VERSION)
     message(FATAL_ERROR "microservice-toolbox: VERSION.txt is empty at ${_MICROSERVICE_TOOLBOX_VERSION_FILE} (FAIL-FAST)")
 endif()
 
-project(microservice_toolbox VERSION ${MICROSERVICE_TOOLBOX_VERSION} LANGUAGES CXX)
+project(microservice_toolbox VERSION ${MICROSERVICE_TOOLBOX_VERSION} LANGUAGES C CXX)
 
 # -----------------------------------------------------------------------------
 # Header-Only INTERFACE Target Definition
@@ -87,4 +87,21 @@ if(MICROSERVICE_TOOLBOX_DISTCONF_LIB)
     target_include_directories(microservice_toolbox INTERFACE "${_DISTCONF_LIB_DIR}")
 else()
     message(STATUS "microservice_toolbox: optional libdistconf not found; exporting header-only interface")
+endif()
+
+# -----------------------------------------------------------------------------
+# Standalone Header-Only Unit Tests (C11 & C++17)
+# -----------------------------------------------------------------------------
+if(CMAKE_PROJECT_NAME STREQUAL PROJECT_NAME)
+    include(CTest)
+    if(BUILD_TESTING)
+        add_executable(test_version tests/test_version.cpp)
+        target_link_libraries(test_version PRIVATE microservice_toolbox::toolbox)
+        add_test(NAME test_version COMMAND test_version WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
+        add_executable(test_contracts_c tests/test_contracts_c.c)
+        set_target_properties(test_contracts_c PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+        target_link_libraries(test_contracts_c PRIVATE microservice_toolbox::toolbox)
+        add_test(NAME test_contracts_c COMMAND test_contracts_c WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+    endif()
 endif()

@@ -12,20 +12,33 @@
 
 package messaging
 
-import "time"
+import (
+	"encoding/json"
+	"fmt"
+	"net"
+	"strconv"
+	"strings"
+	"time"
+)
 
 // NatsConfig holds configuration for the NATS client connection.
 type NatsConfig struct {
 	Servers   []string `yaml:"servers" json:"servers"`
+	IP        string   `yaml:"ip" json:"ip"`
+	Port      string   `yaml:"port" json:"port"`
 	Subject   string   `yaml:"subject" json:"subject"`
 	ClusterID string   `yaml:"cluster_id" json:"cluster_id"`
 	ClientID  string   `yaml:"client_id" json:"client_id"`
 
-	// Connection tuning
-	ConnectTimeout time.Duration `yaml:"connect_timeout" json:"connect_timeout"`
-	ReconnectWait  time.Duration `yaml:"reconnect_wait" json:"reconnect_wait"`
-	MaxReconnects  int           `yaml:"max_reconnects" json:"max_reconnects,string"`
-	FlushTimeout   time.Duration `yaml:"flush_timeout" json:"flush_timeout"`
+	// Connection tuning & liveness
+	ConnectTimeout   time.Duration `yaml:"connect_timeout" json:"connect_timeout"`
+	ReconnectWait    time.Duration `yaml:"reconnect_wait" json:"reconnect_wait"`
+	ReconnectJitter  time.Duration `yaml:"reconnect_jitter" json:"reconnect_jitter"`
+	MaxReconnects    int           `yaml:"max_reconnects" json:"max_reconnects"`
+	DisableReconnect bool          `yaml:"disable_reconnect" json:"disable_reconnect"`
+	FlushTimeout     time.Duration `yaml:"flush_timeout" json:"flush_timeout"`
+	PingInterval     time.Duration `yaml:"ping_interval" json:"ping_interval"`
+	MaxPingsOut      int           `yaml:"ping_max" json:"ping_max"`
 
 	SubjectPrefix string `yaml:"subject_prefix" json:"subject_prefix"`
 
@@ -55,13 +68,293 @@ type JetStreamConfig struct {
 	Subjects        []string      `yaml:"subjects" json:"subjects"`
 	RetentionPolicy string        `yaml:"retention" json:"retention"`
 	Storage         string        `yaml:"storage" json:"storage"`
-	Replicas        int           `yaml:"replicas" json:"replicas,string"`
+	Replicas        int           `yaml:"replicas" json:"replicas"`
 	MaxAge          time.Duration `yaml:"max_age" json:"max_age"`
-	MaxMsgs         int64         `yaml:"max_msgs" json:"max_msgs,string"`
-	MaxBytes        int64         `yaml:"max_bytes" json:"max_bytes,string"`
-	MaxMsgSize      int32         `yaml:"max_msg_size" json:"max_msg_size,string"`
+	MaxMsgs         int64         `yaml:"max_msgs" json:"max_msgs"`
+	MaxBytes        int64         `yaml:"max_bytes" json:"max_bytes"`
+	MaxMsgSize      int32         `yaml:"max_msg_size" json:"max_msg_size"`
 
 	// Consumer configuration
 	DurableConsumer string        `yaml:"durable_consumer" json:"durable_consumer"`
 	AckWait         time.Duration `yaml:"ack_wait" json:"ack_wait"`
+}
+
+func parseFlexDuration(raw json.RawMessage) (time.Duration, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return 0, nil
+	}
+	var num int64
+	if err := json.Unmarshal(raw, &num); err == nil {
+		return time.Duration(num), nil
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return 0, nil
+		}
+		if d, dErr := time.ParseDuration(s); dErr == nil {
+			return d, nil
+		}
+		if sec, iErr := strconv.ParseInt(s, 10, 64); iErr == nil {
+			return time.Duration(sec) * time.Second, nil
+		}
+		return 0, fmt.Errorf("invalid duration %q", s)
+	}
+	return 0, fmt.Errorf("unsupported duration JSON value %s", string(raw))
+}
+
+func parseFlexInt64(raw json.RawMessage) (int64, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return 0, nil
+	}
+	var num int64
+	if err := json.Unmarshal(raw, &num); err == nil {
+		return num, nil
+	}
+	var f float64
+	if err := json.Unmarshal(raw, &f); err == nil {
+		return int64(f), nil
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return 0, nil
+		}
+		return strconv.ParseInt(s, 10, 64)
+	}
+	return 0, fmt.Errorf("unsupported integer JSON value %s", string(raw))
+}
+
+func parseFlexBool(raw json.RawMessage) (bool, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return false, nil
+	}
+	var b bool
+	if err := json.Unmarshal(raw, &b); err == nil {
+		return b, nil
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		switch strings.ToLower(strings.TrimSpace(s)) {
+		case "", "false", "0":
+			return false, nil
+		case "true", "1":
+			return true, nil
+		default:
+			return false, fmt.Errorf("invalid bool %q", s)
+		}
+	}
+	return false, fmt.Errorf("unsupported bool JSON value %s", string(raw))
+}
+
+// UnmarshalJSON decodes TLSConfig from mixed YAML/env-interpolated JSON booleans and strings.
+func (t *TLSConfig) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Enabled            json.RawMessage `json:"enabled"`
+		CertFile           string          `json:"cert_file"`
+		KeyFile            string          `json:"key_file"`
+		CAFile             string          `json:"ca_file"`
+		VerifyClient       json.RawMessage `json:"verify_client"`
+		Verify             json.RawMessage `json:"verify"`
+		InsecureSkipVerify json.RawMessage `json:"insecure_skip_verify"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	var err error
+	if t.Enabled, err = parseFlexBool(raw.Enabled); err != nil {
+		return err
+	}
+	if t.VerifyClient, err = parseFlexBool(raw.VerifyClient); err != nil {
+		return err
+	}
+	if !t.VerifyClient && len(raw.Verify) > 0 {
+		if t.VerifyClient, err = parseFlexBool(raw.Verify); err != nil {
+			return err
+		}
+	}
+	if t.InsecureSkipVerify, err = parseFlexBool(raw.InsecureSkipVerify); err != nil {
+		return err
+	}
+	t.CertFile = raw.CertFile
+	t.KeyFile = raw.KeyFile
+	t.CAFile = raw.CAFile
+	return nil
+}
+
+// UnmarshalJSON decodes JetStreamConfig from both native JSON numbers/bools and YAML string forms.
+func (j *JetStreamConfig) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Enabled         json.RawMessage `json:"enabled"`
+		StreamName      string          `json:"stream_name"`
+		Subjects        []string        `json:"subjects"`
+		RetentionPolicy string          `json:"retention"`
+		Storage         string          `json:"storage"`
+		Replicas        json.RawMessage `json:"replicas"`
+		MaxAge          json.RawMessage `json:"max_age"`
+		MaxMsgs         json.RawMessage `json:"max_msgs"`
+		MaxBytes        json.RawMessage `json:"max_bytes"`
+		MaxMsgSize      json.RawMessage `json:"max_msg_size"`
+		DurableConsumer string          `json:"durable_consumer"`
+		AckWait         json.RawMessage `json:"ack_wait"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	var err error
+	if j.Enabled, err = parseFlexBool(raw.Enabled); err != nil {
+		return err
+	}
+	rep, err := parseFlexInt64(raw.Replicas)
+	if err != nil {
+		return err
+	}
+	j.Replicas = int(rep)
+	if j.MaxAge, err = parseFlexDuration(raw.MaxAge); err != nil {
+		return err
+	}
+	if j.MaxMsgs, err = parseFlexInt64(raw.MaxMsgs); err != nil {
+		return err
+	}
+	if j.MaxBytes, err = parseFlexInt64(raw.MaxBytes); err != nil {
+		return err
+	}
+	ms, err := parseFlexInt64(raw.MaxMsgSize)
+	if err != nil {
+		return err
+	}
+	j.MaxMsgSize = int32(ms)
+	if j.AckWait, err = parseFlexDuration(raw.AckWait); err != nil {
+		return err
+	}
+	j.StreamName = raw.StreamName
+	j.Subjects = raw.Subjects
+	j.RetentionPolicy = raw.RetentionPolicy
+	j.Storage = raw.Storage
+	j.DurableConsumer = raw.DurableConsumer
+	return nil
+}
+
+// UnmarshalJSON decodes NatsConfig from AppConfig capability maps containing mixed string/number durations and ints.
+func (cfg *NatsConfig) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Servers          []string         `json:"servers"`
+		IP               string           `json:"ip"`
+		Port             json.RawMessage  `json:"port"`
+		Subject          string           `json:"subject"`
+		ClusterID        string           `json:"cluster_id"`
+		ClientID         string           `json:"client_id"`
+		ConnectTimeout   json.RawMessage  `json:"connect_timeout"`
+		ReconnectWait    json.RawMessage  `json:"reconnect_wait"`
+		ReconnectJitter  json.RawMessage  `json:"reconnect_jitter"`
+		MaxReconnects    json.RawMessage  `json:"max_reconnects"`
+		DisableReconnect json.RawMessage  `json:"disable_reconnect"`
+		FlushTimeout     json.RawMessage  `json:"flush_timeout"`
+		PingInterval     json.RawMessage  `json:"ping_interval"`
+		MaxPingsOut      json.RawMessage  `json:"ping_max"`
+		SubjectPrefix    string           `json:"subject_prefix"`
+		JetStream        *JetStreamConfig `json:"jetstream"`
+		TLS              *TLSConfig       `json:"tls"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	cfg.Servers = raw.Servers
+	cfg.IP = strings.TrimSpace(raw.IP)
+	if len(raw.Port) > 0 && string(raw.Port) != "null" {
+		var pStr string
+		if json.Unmarshal(raw.Port, &pStr) == nil {
+			cfg.Port = strings.TrimSpace(pStr)
+		} else if pNum, pErr := parseFlexInt64(raw.Port); pErr == nil && pNum > 0 {
+			cfg.Port = strconv.FormatInt(pNum, 10)
+		}
+	}
+	if len(cfg.Servers) == 0 && cfg.IP != "" && cfg.Port != "" {
+		cfg.Servers = []string{"nats://" + net.JoinHostPort(cfg.IP, cfg.Port)}
+	}
+	cfg.Subject = raw.Subject
+	cfg.ClusterID = raw.ClusterID
+	cfg.ClientID = raw.ClientID
+	cfg.SubjectPrefix = raw.SubjectPrefix
+	cfg.JetStream = raw.JetStream
+	cfg.TLS = raw.TLS
+
+	var err error
+	if cfg.ConnectTimeout, err = parseFlexDuration(raw.ConnectTimeout); err != nil {
+		return err
+	}
+	if cfg.ReconnectWait, err = parseFlexDuration(raw.ReconnectWait); err != nil {
+		return err
+	}
+	if cfg.ReconnectJitter, err = parseFlexDuration(raw.ReconnectJitter); err != nil {
+		return err
+	}
+	mr, err := parseFlexInt64(raw.MaxReconnects)
+	if err != nil {
+		return err
+	}
+	cfg.MaxReconnects = int(mr)
+	if cfg.DisableReconnect, err = parseFlexBool(raw.DisableReconnect); err != nil {
+		return err
+	}
+	if cfg.FlushTimeout, err = parseFlexDuration(raw.FlushTimeout); err != nil {
+		return err
+	}
+	if cfg.PingInterval, err = parseFlexDuration(raw.PingInterval); err != nil {
+		return err
+	}
+	mp, err := parseFlexInt64(raw.MaxPingsOut)
+	if err != nil {
+		return err
+	}
+	cfg.MaxPingsOut = int(mp)
+	return nil
+}
+
+// EffectiveSettings normalizes zero/unset YAML fields into resilient production defaults
+// so unmarshaled capabilities never accidentally set MaxReconnects=0 or 0s timeouts.
+func (cfg *NatsConfig) EffectiveSettings() (
+	connectTimeout time.Duration,
+	reconnectWait time.Duration,
+	reconnectJitter time.Duration,
+	flushTimeout time.Duration,
+	pingInterval time.Duration,
+	maxReconnects int,
+	maxPingsOut int,
+) {
+	connectTimeout = cfg.ConnectTimeout
+	if connectTimeout <= 0 {
+		connectTimeout = 5 * time.Second
+	}
+	reconnectWait = cfg.ReconnectWait
+	if reconnectWait <= 0 {
+		reconnectWait = 1 * time.Second
+	}
+	reconnectJitter = cfg.ReconnectJitter
+	if reconnectJitter <= 0 {
+		reconnectJitter = 500 * time.Millisecond
+	}
+	flushTimeout = cfg.FlushTimeout
+	if flushTimeout <= 0 {
+		flushTimeout = 5 * time.Second
+	}
+	pingInterval = cfg.PingInterval
+	if pingInterval <= 0 {
+		pingInterval = 30 * time.Second
+	}
+	maxPingsOut = cfg.MaxPingsOut
+	if maxPingsOut <= 0 {
+		maxPingsOut = 3
+	}
+	switch {
+	case cfg.DisableReconnect:
+		maxReconnects = 0
+	case cfg.MaxReconnects == 0:
+		maxReconnects = -1
+	default:
+		maxReconnects = cfg.MaxReconnects
+	}
+	return
 }

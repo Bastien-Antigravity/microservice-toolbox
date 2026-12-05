@@ -33,6 +33,7 @@ from asyncio import (
 )
 from dataclasses import dataclass as dataclassesDataclass, field as dataclassesField
 from json import dumps as jsonDumps
+from time import monotonic as timeMonotonic
 from typing import (
     Any as typeAny,
     Callable as typeCallable,
@@ -44,6 +45,7 @@ from typing import (
 from grpc import aio as grpcAio
 
 from ..config.local_tls import LocalTLSConfig
+from ..conn_manager.manager import new_critical_strategy
 from ..logger import Logger, ensure_safe_logger
 from ..network.tls import create_aio_channel, normalize_tls_mode
 from ..wiretap import is_enabled, record_event
@@ -360,6 +362,8 @@ class TeleClient:
 
     async def _connection_manager(self) -> None:
         addr = f"{self.target_ip}:{self.target_port}"
+        backoff = new_critical_strategy(self.logger)
+        attempt = 0
 
         while not self._closed:
             self.logger.info(f"TeleClient connecting to {addr}...")
@@ -378,10 +382,12 @@ class TeleClient:
                     )
                 except Exception as tls_err:
                     if not self._closed:
+                        delay = backoff.get_next_delay(attempt)
+                        attempt += 1
                         self.logger.warning(
-                            f"TeleClient failed to resolve TLS credentials for {addr}: {tls_err}"
+                            f"TeleClient failed to resolve TLS credentials for {addr}: {tls_err} (retrying in {delay:.2f}s)"
                         )
-                        await asyncioSleep(5)
+                        await asyncioSleep(delay)
                         continue
                     break
 
@@ -399,18 +405,21 @@ class TeleClient:
                 await self._send_registration(stream)
             except Exception as e:
                 if not self._closed:
-                    self.logger.warning(f"TeleClient stream creation failed: {e}")
+                    delay = backoff.get_next_delay(attempt)
+                    attempt += 1
+                    self.logger.warning(f"TeleClient stream creation failed: {e} (retrying in {delay:.2f}s)")
                     if channel:
                         try:
                             await channel.close()
-                        except Exception:
-                            pass
+                        except Exception as close_err:
+                            self.logger.debug(f"TeleClient channel close notice: {close_err}")
                     self._conn = None
                     self._stream = None
-                    await asyncioSleep(5)
+                    await asyncioSleep(delay)
                     continue
                 break
 
+            connected_at = timeMonotonic()
             self.logger.info("TeleClient successfully registered with tele-remote")
 
             # 4. Receive loop
@@ -450,7 +459,11 @@ class TeleClient:
                 await self._disconnect()
 
             if not self._closed:
-                await asyncioSleep(3)
+                if (timeMonotonic() - connected_at) >= 5.0:
+                    attempt = 0
+                delay = backoff.get_next_delay(attempt)
+                attempt += 1
+                await asyncioSleep(delay)
 
     # -------------------------------------------------------------------------------------------
 

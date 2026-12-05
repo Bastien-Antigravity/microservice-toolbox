@@ -406,12 +406,88 @@ func PublishWithLifecycle(appConfig *toolbox_config.AppConfig, logger unilog_int
 	}
 	go func() {
 		defer cancel()
+		client := &http.Client{Timeout: 3 * time.Second}
+		delay := 500 * time.Millisecond
+		const maxDelay = 30 * time.Second
+		needsInfoLog := true
+
 		for {
-			_ = PublishSync(ctx, appConfig, logger, capability, s)
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(30 * time.Second):
+			default:
+			}
+
+			enriched, buildErr := BuildSpecFromConfig(appConfig, capability, s)
+			if buildErr != nil {
+				if logger != nil {
+					logger.Error("spec.PublishWithLifecycle: Failed to refresh spec for %q: %v", capability, buildErr)
+				}
+				return
+			}
+			payloadBytes, marshalErr := json.Marshal(enriched)
+			if marshalErr != nil {
+				if logger != nil {
+					logger.Error("spec.PublishWithLifecycle: Failed to serialize spec for %s: %v", enriched.Name, marshalErr)
+				}
+				return
+			}
+
+			liveWebAddr := webAddr
+			if resolvedAddr, addrErr := appConfig.GetListenAddr("web_interface"); addrErr == nil && strings.TrimSpace(resolvedAddr) != "" {
+				liveWebAddr = resolvedAddr
+			}
+			regURL := fmt.Sprintf("http://%s/api/v1/register", liveWebAddr)
+
+			registered := false
+			req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, regURL, bytes.NewBuffer(payloadBytes))
+			if reqErr == nil {
+				req.Header.Set("Content-Type", "application/json")
+				resp, doErr := client.Do(req)
+				if doErr == nil && resp != nil {
+					if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated {
+						resp.Body.Close()
+						registered = true
+						if logger != nil {
+							if needsInfoLog {
+								logger.Info("spec: Service '%s' registered with web-interface at %s", enriched.Name, regURL)
+							} else {
+								logger.Debug("spec: Heartbeat for '%s' accepted by web-interface at %s", enriched.Name, regURL)
+							}
+						}
+						needsInfoLog = false
+						delay = 500 * time.Millisecond
+					} else {
+						resp.Body.Close()
+						needsInfoLog = true
+						if logger != nil {
+							logger.Warning("spec: Registration for '%s' returned status %d. Retrying...", enriched.Name, resp.StatusCode)
+						}
+					}
+				} else {
+					needsInfoLog = true
+					if logger != nil {
+						logger.Debug("spec: Waiting for web-interface at %s (%v). Retrying in %v...", regURL, doErr, delay)
+					}
+				}
+			}
+
+			var sleepDuration time.Duration
+			if registered {
+				sleepDuration = 30*time.Second + time.Duration(rand.Int63n(int64(3*time.Second)))
+			} else {
+				jitter := time.Duration(rand.Int63n(int64(delay/2) + 1))
+				sleepDuration = delay + jitter
+				delay *= 2
+				if delay > maxDelay {
+					delay = maxDelay
+				}
+			}
+
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(sleepDuration):
 			}
 		}
 	}()

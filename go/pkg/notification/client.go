@@ -26,6 +26,7 @@ import (
 	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/wiretap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/keepalive"
 )
 
 // DefaultTimeout is the default duration for unary RPC dispatches if the caller context has no deadline.
@@ -198,7 +199,14 @@ func (c *NotificationClient) getOrCreateClient() (grpc_client.NotifServiceClient
 	}
 
 	dialOpts := append(
-		[]grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())},
+		[]grpc.DialOption{
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithKeepaliveParams(keepalive.ClientParameters{
+				Time:                30 * time.Second,
+				Timeout:             10 * time.Second,
+				PermitWithoutStream: true,
+			}),
+		},
 		wiretap.ClientDialOptions("notif_server")...,
 	)
 	conn, err := grpc.NewClient(c.targetAddr, dialOpts...)

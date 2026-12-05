@@ -11,8 +11,21 @@
 
 use std::sync::Arc;
 use std::time::Duration;
+use rand::Rng;
 use crate::utils::logger::{Logger, ensure_safe_logger};
 use crate::messaging::config::NatsConfig;
+
+//-----------------------------------------------------------------------------------------------
+
+/// Computes bounded exponential reconnect delay with 20% jitter for NATS broker recovery.
+pub fn compute_reconnect_delay(base_secs: u64, attempts: usize) -> Duration {
+    let base_ms = if base_secs > 0 { base_secs * 1000 } else { 1000 };
+    let exp = attempts.saturating_sub(1).min(6) as u32;
+    let raw_ms = base_ms.saturating_mul(1u64 << exp).min(10_000);
+    let jitter_cap = (raw_ms / 5).max(1);
+    let jitter_ms = rand::thread_rng().gen_range(0..=jitter_cap);
+    Duration::from_millis(raw_ms + jitter_ms)
+}
 
 /// Establishes an asynchronous connection to the NATS server and configures event logging.
 pub async fn connect(
@@ -33,18 +46,31 @@ pub async fn connect(
     let client_id = cfg.client_id.clone();
     let client_id_reconnect = cfg.client_id.clone();
 
-    let reconnect_wait_secs = cfg.reconnect_wait_secs;
+    let connect_timeout_secs = if cfg.connect_timeout_secs > 0 { cfg.connect_timeout_secs } else { 5 };
+    let reconnect_wait_secs = if cfg.reconnect_wait_secs > 0 { cfg.reconnect_wait_secs } else { 1 };
+    let ping_interval_secs = if cfg.ping_interval_secs > 0 { cfg.ping_interval_secs } else { 30 };
+    let max_reconnects = if cfg.disable_reconnect {
+        Some(0)
+    } else if cfg.max_reconnects == 0 {
+        None
+    } else {
+        Some(cfg.max_reconnects)
+    };
 
     // Configure connection options with standard callbacks and properties
     let mut connect_opts = async_nats::ConnectOptions::new()
         .name(&cfg.client_id)
-        .connection_timeout(Duration::from_secs(cfg.connect_timeout_secs))
+        .connection_timeout(Duration::from_secs(connect_timeout_secs))
+        .ping_interval(Duration::from_secs(ping_interval_secs))
+        .max_reconnects(max_reconnects)
+        .retry_on_initial_connect()
         .reconnect_delay_callback(move |attempts| {
+            let delay = compute_reconnect_delay(reconnect_wait_secs, attempts);
             log_disconnect.warning(&format!(
-                "[{}] NATS disconnected, attempting reconnect (attempt {})...",
-                client_id, attempts
+                "[{}] NATS disconnected, attempting reconnect (attempt {}, backoff {:?})...",
+                client_id, attempts, delay
             ));
-            Duration::from_secs(reconnect_wait_secs)
+            delay
         })
         .event_callback(move |event| {
             let log_reconnect = log_reconnect.clone();

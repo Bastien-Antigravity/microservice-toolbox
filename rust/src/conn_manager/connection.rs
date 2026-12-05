@@ -30,7 +30,16 @@ pub struct Endpoint {
 
 impl Endpoint {
     pub fn new(ip: String, port: String, public_ip: String, profile: String) -> Self {
-        let address = format!("{}:{}", ip, port);
+        let address = if port.is_empty() {
+            ip.clone()
+        } else {
+            let trimmed = ip.trim_start_matches('[').trim_end_matches(']');
+            if trimmed.contains(':') {
+                format!("[{}]:{}", trimmed, port)
+            } else {
+                format!("{}:{}", trimmed, port)
+            }
+        };
         Self {
             ip,
             port,
@@ -54,6 +63,7 @@ pub struct ManagedConnection {
     pub current_conn: Arc<Mutex<Option<TcpStream>>>,
     closed: Arc<AtomicBool>,
     reconnecting: Arc<Mutex<()>>,
+    reconnecting_bg: Arc<AtomicBool>,
 }
 
 impl ManagedConnection {
@@ -71,6 +81,7 @@ impl ManagedConnection {
             current_conn: Arc::new(Mutex::new(None)),
             closed: Arc::new(AtomicBool::new(false)),
             reconnecting: Arc::new(Mutex::new(())),
+            reconnecting_bg: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -114,6 +125,37 @@ impl ManagedConnection {
         *conn = Some(stream);
     }
 
+    async fn dial_once(&self) -> Result<(), Error> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Error::NoConnection("ManagedConnection is closed".to_string()));
+        }
+        if self.current_conn.lock().await.is_some() {
+            return Ok(());
+        }
+        let ep = self.current_endpoint();
+        let stream = self.nm.establish_connection(&ep.address).await?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Error::NoConnection("ManagedConnection is closed".to_string()));
+        }
+        self.nm.logger.info(&format!("ManagedConnection: Reconnected to {}", ep.address));
+        let mut conn_lock = self.current_conn.lock().await;
+        *conn_lock = Some(stream);
+        Ok(())
+    }
+
+    fn trigger_background_reconnect(&self) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        if self.reconnecting_bg.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            let mc_clone = self.clone();
+            tokio::spawn(async move {
+                let _ = mc_clone.reconnect_with_limit(-1).await;
+                mc_clone.reconnecting_bg.store(false, Ordering::Release);
+            });
+        }
+    }
+
     pub async fn write(&self, data: &[u8]) -> Result<usize, Error> {
         if self.closed.load(Ordering::Acquire) {
             return Err(Error::NoConnection("ManagedConnection is closed".to_string()));
@@ -121,10 +163,19 @@ impl ManagedConnection {
 
         let mut conn_lock = self.current_conn.lock().await;
 
-        // If no connection, try to reconnect immediately (blocking)
         if conn_lock.is_none() {
-            drop(conn_lock); // Release lock before reconnecting
-            self.reconnect().await?;
+            drop(conn_lock);
+            if self.nm.max_retries == -1 {
+                if self.reconnecting_bg.load(Ordering::Acquire) {
+                    return Err(Error::NoConnection("ManagedConnection: background reconnect in progress".to_string()));
+                }
+                if let Err(e) = self.dial_once().await {
+                    self.trigger_background_reconnect();
+                    return Err(Error::NoConnection(format!("ManagedConnection: {}", e)));
+                }
+            } else {
+                self.reconnect().await?;
+            }
             if self.closed.load(Ordering::Acquire) {
                 return Err(Error::NoConnection("ManagedConnection is closed".to_string()));
             }
@@ -141,8 +192,14 @@ impl ManagedConnection {
                 *conn_lock = None;
                 drop(conn_lock);
 
-                // Reconnect and retry once
-                self.reconnect().await?;
+                if self.nm.max_retries == -1 {
+                    if let Err(dial_err) = self.dial_once().await {
+                        self.trigger_background_reconnect();
+                        return Err(Error::WriteFailed(format!("base write error: {:?}; fast reconnect error: {:?}", e, dial_err)));
+                    }
+                } else {
+                    self.reconnect().await?;
+                }
                 if self.closed.load(Ordering::Acquire) {
                     return Err(Error::NoConnection("ManagedConnection is closed".to_string()));
                 }
@@ -160,6 +217,10 @@ impl ManagedConnection {
     }
 
     pub async fn reconnect(&self) -> Result<(), Error> {
+        self.reconnect_with_limit(self.nm.max_retries).await
+    }
+
+    pub async fn reconnect_with_limit(&self, max_retries: isize) -> Result<(), Error> {
         if self.closed.load(Ordering::Acquire) {
             return Err(Error::NoConnection("ManagedConnection is closed".to_string()));
         }
@@ -182,21 +243,13 @@ impl ManagedConnection {
             let attempt = i + 1;
             let ep = self.current_endpoint();
 
-            match self.nm.establish_connection(&ep.address).await {
-                Ok(stream) => {
-                    if self.closed.load(Ordering::Acquire) {
-                        return Err(Error::NoConnection("ManagedConnection is closed".to_string()));
-                    }
-                    self.nm.logger.info(&format!("ManagedConnection: Reconnected to {}", ep.address));
-                    let mut conn_lock = self.current_conn.lock().await;
-                    *conn_lock = Some(stream);
-                    return Ok(());
-                }
+            match self.dial_once().await {
+                Ok(()) => return Ok(()),
                 Err(e) => {
-                    if self.nm.max_retries != -1 && i >= self.nm.max_retries {
+                    if max_retries != -1 && i >= max_retries {
                         return Err(Error::MaxRetriesReached(format!(
                             "Reached max retries {} for {}",
-                            self.nm.max_retries, ep.address
+                            max_retries, ep.address
                         )));
                     }
 

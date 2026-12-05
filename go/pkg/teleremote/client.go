@@ -26,10 +26,12 @@ import (
 	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/wiretap"
 
 	toolbox_config "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/config"
+	toolbox_conn "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/conn_manager"
 	toolbox_network "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/network"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
 )
 
@@ -92,6 +94,7 @@ type TeleClient struct {
 	handlers   map[string]func(string) error // payload (label or path) -> callback
 	onPowerOff func() error
 	cmdChan    chan *grpc_client.BotCommand
+	closeCh    chan struct{}
 	closed     bool
 
 	// Optional Security & Transport Policy
@@ -116,6 +119,7 @@ func NewTeleClient(componentName, targetIP string, targetPort int, l logger.Logg
 		targetPort:    targetPort,
 		logger:        logger.EnsureSafeLogger(l),
 		cmdChan:       make(chan *grpc_client.BotCommand, 100),
+		closeCh:       make(chan struct{}),
 		handlers:      make(map[string]func(string) error),
 	}
 }
@@ -420,11 +424,34 @@ func (tc *TeleClient) SendTelemetry(msg string) error {
 	return err
 }
 
+func (tc *TeleClient) sleepWithCancel(d time.Duration) bool {
+	tc.mu.RLock()
+	if tc.closed {
+		tc.mu.RUnlock()
+		return false
+	}
+	ch := tc.closeCh
+	tc.mu.RUnlock()
+
+	if ch == nil {
+		time.Sleep(d)
+		return true
+	}
+	select {
+	case <-ch:
+		return false
+	case <-time.After(d):
+		return true
+	}
+}
+
 func (tc *TeleClient) connectionManager() {
 	addr := fmt.Sprintf("%s:%d", tc.targetIP, tc.targetPort)
 	if wiretap.GetLocalService() == "unknown_service" && tc.componentName != "" {
 		wiretap.SetLocalService(tc.componentName)
 	}
+	backoff := toolbox_conn.NewCriticalStrategy(tc.logger)
+	attempt := 0
 
 	for {
 		tc.mu.RLock()
@@ -447,8 +474,12 @@ func (tc *TeleClient) connectionManager() {
 			var tlsErr error
 			transportCreds, tlsErr = toolbox_network.DialTransportCredentials(localTLS, targetIP, tlsEnabled, tlsMode)
 			if tlsErr != nil {
-				tc.logger.Warning("TeleClient failed to resolve TLS credentials for %s: %v", addr, tlsErr)
-				time.Sleep(5 * time.Second)
+				delay := backoff.GetNextDelay(attempt)
+				attempt++
+				tc.logger.Warning("TeleClient failed to resolve TLS credentials for %s: %v (retrying in %v)", addr, tlsErr, delay)
+				if !tc.sleepWithCancel(delay) {
+					return
+				}
 				continue
 			}
 		}
@@ -456,13 +487,24 @@ func (tc *TeleClient) connectionManager() {
 		tc.logger.Info("TeleClient connecting to %s...", addr)
 
 		dialOpts := append(
-			[]grpc.DialOption{grpc.WithTransportCredentials(transportCreds)},
+			[]grpc.DialOption{
+				grpc.WithTransportCredentials(transportCreds),
+				grpc.WithKeepaliveParams(keepalive.ClientParameters{
+					Time:                30 * time.Second,
+					Timeout:             10 * time.Second,
+					PermitWithoutStream: true,
+				}),
+			},
 			wiretap.ClientDialOptions("tele_remote")...,
 		)
 		conn, err := grpc.Dial(addr, dialOpts...)
 		if err != nil {
-			tc.logger.Warning("TeleClient connection failed: %v", err)
-			time.Sleep(5 * time.Second)
+			delay := backoff.GetNextDelay(attempt)
+			attempt++
+			tc.logger.Warning("TeleClient connection failed: %v (retrying in %v)", err, delay)
+			if !tc.sleepWithCancel(delay) {
+				return
+			}
 			continue
 		}
 
@@ -474,10 +516,14 @@ func (tc *TeleClient) connectionManager() {
 
 		stream, err := client.Connect(ctx)
 		if err != nil {
-			tc.logger.Warning("TeleClient stream creation failed: %v", err)
+			delay := backoff.GetNextDelay(attempt)
+			attempt++
+			tc.logger.Warning("TeleClient stream creation failed: %v (retrying in %v)", err, delay)
 			conn.Close()
 			cancel()
-			time.Sleep(5 * time.Second)
+			if !tc.sleepWithCancel(delay) {
+				return
+			}
 			continue
 		}
 
@@ -486,6 +532,8 @@ func (tc *TeleClient) connectionManager() {
 		tc.stream = stream
 		tc.cancelFunc = cancel
 		tc.mu.Unlock()
+
+		connectedAt := time.Now()
 
 		// 1. Initial Registration
 		tc.sendRegistration(stream)
@@ -543,7 +591,14 @@ func (tc *TeleClient) connectionManager() {
 		}
 
 		tc.disconnect()
-		time.Sleep(3 * time.Second)
+		if time.Since(connectedAt) >= 5*time.Second {
+			attempt = 0
+		}
+		delay := backoff.GetNextDelay(attempt)
+		attempt++
+		if !tc.sleepWithCancel(delay) {
+			return
+		}
 	}
 }
 
@@ -659,6 +714,9 @@ func (tc *TeleClient) Close() {
 		return
 	}
 	tc.closed = true
+	if tc.closeCh != nil {
+		close(tc.closeCh)
+	}
 	tc.mu.Unlock()
 
 	tc.disconnect()
