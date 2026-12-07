@@ -5,11 +5,13 @@
 NATS messaging connector and config utilities.
 """
 
-from .config import JetStreamConfig, NatsConfig
+from .config import JetStreamConfig, NatsConfig, TLSConfig, build_nats_config_from_app_config
 from .connector import connect
 
 __all__ = [
     "NatsConfig",
     "JetStreamConfig",
+    "TLSConfig",
+    "build_nats_config_from_app_config",
     "connect",
 ]

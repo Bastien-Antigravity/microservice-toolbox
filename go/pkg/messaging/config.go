@@ -16,9 +16,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
+
+	toolbox_config "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/config"
 )
 
 // NatsConfig holds configuration for the NATS client connection.
@@ -357,4 +361,96 @@ func (cfg *NatsConfig) EffectiveSettings() (
 		maxReconnects = cfg.MaxReconnects
 	}
 	return
+}
+
+// -----------------------------------------------------------------------------
+
+func fileExists(path string) bool {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return false
+	}
+	info, err := os.Stat(trimmed)
+	return err == nil && !info.IsDir()
+}
+
+func extractNatsHost(rawServer string) string {
+	trimmed := strings.TrimSpace(rawServer)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.Contains(trimmed, "://") {
+		if u, err := url.Parse(trimmed); err == nil {
+			return strings.TrimSpace(u.Hostname())
+		}
+	}
+	if host, _, err := net.SplitHostPort(trimmed); err == nil {
+		return strings.TrimSpace(host)
+	}
+	return trimmed
+}
+
+func isLocalDevPlaintextHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	return h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+// ResolveNatsConfig loads capabilities.nats from AppConfig, merges service-private
+// local.<svc>.tls / local.tls X.509 paths, and activates mTLS automatically when
+// explicitly enabled, using tls://, or targeting a non-127.0.0.1 broker with provisioned certs.
+func ResolveNatsConfig(appConfig *toolbox_config.AppConfig, defaultClientID string) (NatsConfig, error) {
+	if appConfig == nil {
+		return NatsConfig{}, fmt.Errorf("validated AppConfig is required to resolve nats configuration")
+	}
+
+	var cfg NatsConfig
+	if err := appConfig.GetCapability("nats", &cfg); err != nil {
+		return NatsConfig{}, fmt.Errorf("failed to resolve nats capability: %w", err)
+	}
+	if strings.TrimSpace(cfg.ClientID) == "" {
+		cfg.ClientID = defaultClientID
+	}
+
+	serviceKey := strings.TrimSpace(appConfig.GetServiceName())
+	if serviceKey == "" {
+		serviceKey = defaultClientID
+	}
+	localTLS := appConfig.GetLocalTLSConfig(serviceKey)
+
+	if cfg.TLS == nil && (localTLS.CAFile != "" || localTLS.CertFile != "" || localTLS.KeyFile != "") {
+		cfg.TLS = &TLSConfig{}
+	}
+	if cfg.TLS != nil {
+		if strings.TrimSpace(cfg.TLS.CAFile) == "" {
+			cfg.TLS.CAFile = localTLS.CAFile
+		}
+		if strings.TrimSpace(cfg.TLS.CertFile) == "" {
+			cfg.TLS.CertFile = localTLS.CertFile
+		}
+		if strings.TrimSpace(cfg.TLS.KeyFile) == "" {
+			cfg.TLS.KeyFile = localTLS.KeyFile
+		}
+	}
+
+	hasTLSScheme := false
+	hasNonLocalhostTarget := false
+	for _, s := range cfg.Servers {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(s)), "tls://") {
+			hasTLSScheme = true
+		}
+		if host := extractNatsHost(s); host != "" && !isLocalDevPlaintextHost(host) {
+			hasNonLocalhostTarget = true
+		}
+	}
+
+	if hasTLSScheme && cfg.TLS != nil {
+		cfg.TLS.Enabled = true
+	} else if hasNonLocalhostTarget && cfg.TLS != nil && !cfg.TLS.Enabled {
+		if fileExists(cfg.TLS.CAFile) && fileExists(cfg.TLS.CertFile) && fileExists(cfg.TLS.KeyFile) {
+			cfg.TLS.Enabled = true
+			cfg.TLS.VerifyClient = true
+		}
+	}
+
+	return cfg, nil
 }

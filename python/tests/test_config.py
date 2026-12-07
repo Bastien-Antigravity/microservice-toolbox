@@ -446,3 +446,39 @@ def test_get_local_tls_config_never_reads_capabilities(tmp_path):
         assert cfg.should_verify_client() is False
     finally:
         os.chdir(old_cwd)
+
+
+def test_split_bind_and_advertise_host_discovery(tmp_path):
+    """Verify own capability resolves bind_ip/ip while peer capability resolves advertise_ip."""
+    own_file = tmp_path / "own_adv.yaml"
+    peer_file = tmp_path / "peer_adv.yaml"
+    shared_caps = {
+        "notif_server": {
+            "ip": "0.0.0.0",
+            "bind_ip": "0.0.0.0",
+            "advertise_ip": "100.64.0.22",
+            "port": "1026",
+            "grpc_port": "1027",
+            "rest_port": "1029",
+        }
+    }
+    with open(own_file, "w") as f:
+        yaml.dump({"common": {"name": "notif-server"}, "capabilities": shared_caps}, f)
+    with open(peer_file, "w") as f:
+        yaml.dump({"common": {"name": "web-interface"}, "capabilities": shared_caps}, f)
+
+    old_cwd = os.getcwd()
+    os.chdir(tmp_path)
+    try:
+        own_ac = load_config("own_adv", input_args=[])
+        assert own_ac.get_listen_addr("notif_server") == "0.0.0.0:1026"
+        assert own_ac.get_grpc_listen_addr("notif_server") == "0.0.0.0:1027"
+        assert own_ac.get_rest_addr("notif_server") == "0.0.0.0:1029"
+
+        peer_ac = load_config("peer_adv", input_args=[])
+        assert peer_ac.get_listen_addr("notif_server") == "100.64.0.22:1026"
+        assert peer_ac.get_grpc_listen_addr("notif_server") == "100.64.0.22:1027"
+        assert peer_ac.get_rest_addr("notif_server") == "100.64.0.22:1029"
+        assert peer_ac.get_capability("notif_server")["ip"] == "100.64.0.22"
+    finally:
+        os.chdir(old_cwd)

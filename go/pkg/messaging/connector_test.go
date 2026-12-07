@@ -13,8 +13,14 @@ package messaging
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
+
+	distributed_config "github.com/Bastien-Antigravity/distributed-config"
+	dcore "github.com/Bastien-Antigravity/distributed-config/src/core"
+	toolbox_config "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/config"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -110,4 +116,76 @@ func TestNatsConfig_JSONUnmarshalNativeYAMLShapes(t *testing.T) {
 	assert.Equal(t, int32(1048576), cfg.JetStream.MaxMsgSize)
 	require.NotNil(t, cfg.TLS)
 	assert.False(t, cfg.TLS.Enabled)
+}
+
+func TestResolveNatsConfig_LocalPlaintextVsRemoteAutoMTLS(t *testing.T) {
+	tmpDir := t.TempDir()
+	caPath := filepath.Join(tmpDir, "ca.crt")
+	certPath := filepath.Join(tmpDir, "watchdog-agent.crt")
+	keyPath := filepath.Join(tmpDir, "watchdog-agent.key")
+	for _, p := range []string{caPath, certPath, keyPath} {
+		require.NoError(t, os.WriteFile(p, []byte("dummy-pem"), 0o600))
+	}
+
+	// 1. Local 127.0.0.1 target with tls.enabled=false remains plaintext even when cert files exist.
+	localAC := &toolbox_config.AppConfig{
+		Config: &distributed_config.Config{
+			Config: &dcore.Config{
+				Common: dcore.CommonConfig{Name: "watchdog-agent"},
+				Capabilities: map[string]interface{}{
+					"nats": map[string]interface{}{
+						"ip":      "127.0.0.1",
+						"port":    "4222",
+						"servers": []string{"nats://127.0.0.1:4222"},
+						"tls":     map[string]interface{}{"enabled": false},
+					},
+				},
+			},
+		},
+		Local: map[string]interface{}{
+			"watchdog_agent": map[string]interface{}{
+				"tls": map[string]interface{}{
+					"ca_file":   caPath,
+					"cert_file": certPath,
+					"key_file":  keyPath,
+				},
+			},
+		},
+	}
+	localCfg, err := ResolveNatsConfig(localAC, "watchdog-agent")
+	require.NoError(t, err)
+	require.NotNil(t, localCfg.TLS)
+	assert.False(t, localCfg.TLS.Enabled, "127.0.0.1 native dev must stay plaintext when tls.enabled=false")
+	assert.Equal(t, certPath, localCfg.TLS.CertFile)
+
+	// 2. Non-loopback Docker/Mesh target auto-activates mTLS when service-private certs exist on disk.
+	remoteAC := &toolbox_config.AppConfig{
+		Config: &distributed_config.Config{
+			Config: &dcore.Config{
+				Common: dcore.CommonConfig{Name: "watchdog-agent"},
+				Capabilities: map[string]interface{}{
+					"nats": map[string]interface{}{
+						"ip":      "nats-server",
+						"port":    "4222",
+						"servers": []string{"nats://nats-server:4222"},
+					},
+				},
+			},
+		},
+		Local: map[string]interface{}{
+			"tls": map[string]interface{}{
+				"ca_file":   caPath,
+				"cert_file": certPath,
+				"key_file":  keyPath,
+			},
+		},
+	}
+	remoteCfg, err := ResolveNatsConfig(remoteAC, "watchdog-agent")
+	require.NoError(t, err)
+	require.NotNil(t, remoteCfg.TLS)
+	assert.True(t, remoteCfg.TLS.Enabled, "non-127.0.0.1 target must auto-enable mTLS when certs exist on disk")
+	assert.True(t, remoteCfg.TLS.VerifyClient)
+	assert.Equal(t, caPath, remoteCfg.TLS.CAFile)
+	assert.Equal(t, certPath, remoteCfg.TLS.CertFile)
+	assert.Equal(t, keyPath, remoteCfg.TLS.KeyFile)
 }

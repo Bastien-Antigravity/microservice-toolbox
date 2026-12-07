@@ -372,6 +372,34 @@ func Publish(appConfig *toolbox_config.AppConfig, logger unilog_interfaces.Logge
 
 // -----------------------------------------------------------------------------
 
+func resolveSpecM2MToken(appConfig *toolbox_config.AppConfig, capability string) string {
+	var raw string
+	if appConfig != nil {
+		if capability != "" {
+			raw = strings.TrimSpace(appConfig.GetLocalString(capability + ".m2m_token"))
+		}
+		if raw == "" {
+			raw = strings.TrimSpace(appConfig.GetLocalString("m2m_token"))
+		}
+	}
+	if raw == "" {
+		raw = strings.TrimSpace(os.Getenv("BASTIEN_M2M_TOKEN"))
+	}
+	if raw == "" || strings.HasPrefix(raw, "${") {
+		return ""
+	}
+	if appConfig != nil {
+		dec, err := appConfig.DecryptSecret(raw)
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(dec)
+	}
+	return raw
+}
+
+// -----------------------------------------------------------------------------
+
 // PublishWithLifecycle binds dynamic spec publishing to the service's Lifecycle Manager,
 // validating synchronously (FAIL-FAST) and registering the background worker context cancellation with lm.
 func PublishWithLifecycle(appConfig *toolbox_config.AppConfig, logger unilog_interfaces.Logger, lm *toolbox_lifecycle.Manager, capability string, s ServiceSpec) error {
@@ -443,6 +471,9 @@ func PublishWithLifecycle(appConfig *toolbox_config.AppConfig, logger unilog_int
 			req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, regURL, bytes.NewBuffer(payloadBytes))
 			if reqErr == nil {
 				req.Header.Set("Content-Type", "application/json")
+				if m2mToken := resolveSpecM2MToken(appConfig, capability); m2mToken != "" {
+					req.Header.Set("Authorization", "Bearer "+m2mToken)
+				}
 				resp, doErr := client.Do(req)
 				if doErr == nil && resp != nil {
 					if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated {
@@ -551,6 +582,9 @@ func PublishSync(ctx context.Context, appConfig *toolbox_config.AppConfig, logge
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, regURL, bytes.NewBuffer(payloadBytes))
 		if err == nil {
 			req.Header.Set("Content-Type", "application/json")
+			if m2mToken := resolveSpecM2MToken(appConfig, capability); m2mToken != "" {
+				req.Header.Set("Authorization", "Bearer "+m2mToken)
+			}
 			resp, err := client.Do(req)
 			if err == nil && resp != nil {
 				if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated {

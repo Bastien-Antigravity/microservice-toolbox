@@ -13,6 +13,10 @@
 package config
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/pem"
 	"os"
 	"path/filepath"
 	"testing"
@@ -146,29 +150,17 @@ func TestAppConfig_EnsurePath(t *testing.T) {
 }
 
 func TestAppConfig_Secrets(t *testing.T) {
-	// 1. Setup a test key
-	// This is a minimal 512-bit RSA key for testing
-	privPEM := `-----BEGIN RSA PRIVATE KEY-----
-MIIBOAIBAAJBAK7f9fXzDk9m8Y4G8w2p8QZ9N0jG1J2o6B8G8W6w8QZ9N0jG1J2o
-6B8G8W6w8QZ9N0jG1J2o6B8G8W6w8QZ9N0jG1J2o6B8G8W6w8QZ9N0jG1J2o6B8G
-8W6w8QZ9N0jG1J2o6B8G8W6w8QZ9N0jG1J2o6B8G8W6w8QZ9N0jG1J2o6B8G8W6w
-8QIDAQABAkEAn0jG1J2o6B8G8W6w8QZ9N0jG1J2o6B8G8W6w8QZ9N0jG1J2o6B8G
-8W6w8QZ9N0jG1J2o6B8G8W6w8QZ9N0jG1J2o6B8G8W6w8QZ9N0jG1J2o6B8G8W6w
-8QZ9N0jG1J2o6B8G8W6w8QZ9N0jG1J2o6B8G8W6w8QZ9N0jG1J2o6B8G8W6w8QZA
-iADG1J2o6B8G8W6w8QZ9N0jG1J2o6B8G8W6w8QZ9N0jG1J2o6B8G8W6w8QZAiADG
-1J2o6B8G8W6w8QZ9N0jG1J2o6B8G8W6w8QZ9N0jG1J2o6B8G8W6w8QZAiADG1J2o
-6B8G8W6w8QZ9N0jG1J2o6B8G8W6w8QZ9N0jG1J2o6B8G8W6w8QZAiADG1J2o6B8G
-8W6w8QZ9N0jG1J2o6B8G8W6w8QZ9N0jG1J2o6B8G8W6w8QZAiADG1J2o6B8G8W6w
-8Q==
------END RSA PRIVATE KEY-----`
-
-	// Pre-encrypted "my-value_xyz-password" using a 512-bit key
-	// (Note: In a real test we'd use crypto/rsa to encrypt, but we want to keep it simple)
-	// We'll just verify the decryption logic works if we provide a valid ENC()
+	// 1. Setup an ephemeral RSA-2048 test key generated at runtime (zero static PEM literals in repo)
+	privKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	assert.NoError(t, err)
+	privPEM := pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(privKey),
+	})
 
 	tempDir := t.TempDir()
 	privPath := filepath.Join(tempDir, "private.pem")
-	err := os.WriteFile(privPath, []byte(privPEM), 0600)
+	err = os.WriteFile(privPath, privPEM, 0600)
 	assert.NoError(t, err)
 
 	// We'll mock the encrypted value in an isolated temporary test yaml
@@ -548,4 +540,92 @@ func TestAppConfig_GetLocalTLSConfig(t *testing.T) {
 		assert.False(t, (LocalTLSConfig{CAFile: "/certs/ca.crt", VerifyClient: &boolFalse}).ShouldVerifyClient())
 		assert.True(t, (LocalTLSConfig{CAFile: "", VerifyClient: &boolTrue}).ShouldVerifyClient())
 	})
+}
+
+func TestAppConfig_ScopedSecretDecryptionAndSplitAdvertiseHost(t *testing.T) {
+	keysDir := t.TempDir()
+	t.Setenv("BASTIEN_PRIVATE_KEY", "")
+	t.Setenv("BASTIEN_PRIVATE_KEY_PATH", "")
+	t.Setenv("BASTIEN_KEYS_DIR", keysDir)
+
+	notifPub, notifPriv, err := distconf.GenerateEphemeralKeyPair(2048)
+	assert.NoError(t, err)
+	telePub, telePriv, err := distconf.GenerateEphemeralKeyPair(2048)
+	assert.NoError(t, err)
+
+	assert.NoError(t, os.WriteFile(filepath.Join(keysDir, "notif-server.pem"), []byte(notifPriv), 0600))
+	assert.NoError(t, os.WriteFile(filepath.Join(keysDir, "tele-remote.pem"), []byte(telePriv), 0600))
+
+	notifCipher, err := distconf.Encrypt("notif-only-token", notifPub)
+	assert.NoError(t, err)
+	teleCipher, err := distconf.Encrypt("tele-only-token", telePub)
+	assert.NoError(t, err)
+
+	// 1. notif-server config resolves own bind_ip and decrypts only notif-server.pem secrets.
+	notifYAML := `
+common:
+  name: notif-server
+capabilities:
+  notif_server:
+    ip: "0.0.0.0"
+    bind_ip: "0.0.0.0"
+    advertise_ip: "100.64.0.22"
+    port: "1026"
+    grpc_port: "1027"
+    rest_port: "1029"
+`
+	notifPath := filepath.Join(t.TempDir(), "notif.yaml")
+	assert.NoError(t, os.WriteFile(notifPath, []byte(notifYAML), 0644))
+	t.Setenv("CONFIG_PATH", notifPath)
+
+	oldArgs := os.Args
+	defer func() { os.Args = oldArgs }()
+	os.Args = []string{"notif-server"}
+
+	notifAC, err := LoadConfig("standalone", nil)
+	assert.NoError(t, err)
+
+	ownAddr, err := notifAC.GetListenAddr("notif_server")
+	assert.NoError(t, err)
+	assert.Equal(t, "0.0.0.0:1026", ownAddr)
+
+	plainNotif, err := notifAC.DecryptSecret(notifCipher)
+	assert.NoError(t, err)
+	assert.Equal(t, "notif-only-token", plainNotif)
+
+	_, crossErr := notifAC.DecryptSecret(teleCipher)
+	assert.Error(t, crossErr, "notif-server must not decrypt tele-remote ciphertext")
+
+	// 2. Peer web-interface config resolves notif_server via advertise_ip.
+	peerYAML := `
+common:
+  name: web-interface
+capabilities:
+  notif_server:
+    ip: "0.0.0.0"
+    bind_ip: "0.0.0.0"
+    advertise_ip: "100.64.0.22"
+    port: "1026"
+    grpc_port: "1027"
+    rest_port: "1029"
+`
+	peerPath := filepath.Join(t.TempDir(), "peer.yaml")
+	assert.NoError(t, os.WriteFile(peerPath, []byte(peerYAML), 0644))
+	t.Setenv("CONFIG_PATH", peerPath)
+	os.Args = []string{"web-interface"}
+
+	peerAC, err := LoadConfig("standalone", nil)
+	assert.NoError(t, err)
+
+	peerTCP, err := peerAC.GetListenAddr("notif_server")
+	assert.NoError(t, err)
+	assert.Equal(t, "100.64.0.22:1026", peerTCP)
+
+	peerGRPC, err := peerAC.GetGRPCListenAddr("notif_server")
+	assert.NoError(t, err)
+	assert.Equal(t, "100.64.0.22:1027", peerGRPC)
+
+	peerREST, err := peerAC.GetRESTAddr("notif_server")
+	assert.NoError(t, err)
+	assert.Equal(t, "100.64.0.22:1029", peerREST)
 }
