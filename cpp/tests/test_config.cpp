@@ -29,8 +29,18 @@ void ensure_config_dir() {
 
 void test_load_config_factory() {
   std::cout << "Testing LoadConfig Factory..." << std::endl;
+  ensure_config_dir();
+  const std::string cfg_path = "config/test_factory_standalone.yaml";
+  std::ofstream ofs(cfg_path);
+  ofs << "common:\n  name: factory-test\n  public_ip: '127.0.0.1'\n";
+  ofs.close();
+
+  setenv("CONFIG_PATH", cfg_path.c_str(), 1);
   auto ac =
       LoadConfigWithLogger("standalone", std::make_shared<StdOutLogger>());
+  unsetenv("CONFIG_PATH");
+  std::remove(cfg_path.c_str());
+
   assert(ac != nullptr);
   assert(ac->GetProfile() == "standalone");
   std::cout << "  Passed." << std::endl;
@@ -60,7 +70,16 @@ void test_address_resolution() {
 
 void test_decrypt_secret_logic() {
   std::cout << "Testing DecryptSecret Hardened Logic..." << std::endl;
+  ensure_config_dir();
+  const std::string cfg_path = "config/test_decrypt_standalone.yaml";
+  std::ofstream ofs(cfg_path);
+  ofs << "common:\n  name: decrypt-test\n  public_ip: '127.0.0.1'\n";
+  ofs.close();
+
+  setenv("CONFIG_PATH", cfg_path.c_str(), 1);
   auto ac = LoadConfig("standalone");
+  unsetenv("CONFIG_PATH");
+  std::remove(cfg_path.c_str());
 
   assert(ac->DecryptSecret("normal_pass") == "normal_pass");
   assert(ac->DecryptSecret("") == "");

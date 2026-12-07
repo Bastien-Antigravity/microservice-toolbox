@@ -33,7 +33,7 @@ const (
 	// MetadataKey is the structured logger metadata key persisted to log-server and TimescaleDB.
 	MetadataKey = "mission_id"
 	// EnvMissionID is the optional cold-start environment seed injected by 08-Squad-Agent.
-	EnvMissionID = "X_BASTIEN_MISSION_ID"
+	EnvMissionID    = "X_BASTIEN_MISSION_ID"
 	maxMissionIDLen = 128
 )
 

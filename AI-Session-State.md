@@ -103,3 +103,5 @@ Status: Active / Ready
 - Verified Go (`go test -race ./...`), Python (`98/98 PASS`), Rust (`73/73 PASS`), and `validate-compliance microservice-toolbox --strict-imports --strict-lean` (`ALL CLEAR`, 0 removed tests).
 
 - **2026-12-07 (Phase 4 Data-Plane Security)**: Added polyglot NATS auto-mTLS AppConfig resolvers (`ResolveNatsConfig` in Go `pkg/messaging` and `build_nats_config_from_app_config` in Python `microservice_toolbox.messaging`) merging `local.<svc>.tls` / `local.tls` while keeping `127.0.0.1` native dev plaintext and auto-enabling mTLS on Docker/remote hosts, with fail-fast missing-cert checks and unit tests.
+
+- **2026-12-07 (Dead-Code Pruning)**: Removed unused unexported `(*Resolver).getPrimaryInterfaceIP()` wrapper in `go/pkg/connectivity/resolver.go` (`staticcheck U1000` clean).

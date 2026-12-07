@@ -212,3 +212,42 @@ def test_notification_logs_strictly_on_caller_thread():
     assert ("debug", caller_tid) in logged_tids
     assert ("warning", caller_tid) in logged_tids
     assert all(tid == caller_tid for _, tid in logged_tids)
+
+
+def test_notification_native_grpc_fallback_without_libnotif(monkeypatch):
+    """Verify native pure-Python grpcio fallback works identically when libnotif is unavailable."""
+    import microservice_toolbox.notification.client as notif_client_mod
+
+    monkeypatch.setattr(notif_client_mod, "load_libnotif", lambda: None)
+
+    async def run_test():
+        ok_service, ok_addr, cleanup_ok = start_mock_server(success=True)
+        _, fail_addr, cleanup_fail = start_mock_server(success=False)
+        try:
+            client = NotificationClient(ok_addr)
+            assert client._lib is None
+
+            await client.send("Pure Python gRPC message", "telegram")
+            assert ok_service.received_req is not None
+            assert ok_service.received_req.message == "Pure Python gRPC message"
+            assert list(ok_service.received_req.tags) == ["telegram"]
+
+            await client.send_alert("TRADE", "Order filled", "trade_channel")
+            assert ok_service.received_req.level == "TRADE"
+            assert ok_service.received_req.message == "Order filled"
+
+            await client.send_with_attachment("REPORT", "Daily PnL", "/tmp/report.pdf", "finance")
+            assert ok_service.received_req.attachment == "/tmp/report.pdf"
+            assert list(ok_service.received_req.tags) == ["finance"]
+            await client.close()
+
+            fail_client = NotificationClient(fail_addr)
+            assert fail_client._lib is None
+            with pytest.raises(RuntimeError, match="notification server rejected message"):
+                await fail_client.send("Should reject")
+            await fail_client.close()
+        finally:
+            cleanup_ok()
+            cleanup_fail()
+
+    asyncio.run(run_test())

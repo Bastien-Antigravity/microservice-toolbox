@@ -15,17 +15,34 @@ package config
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 )
 
-func TestDockerGuard(t *testing.T) {
-	// Setup Resolver in Docker Mode
+func setupIsolatedArgsConfig(t *testing.T) *AppConfig {
+	t.Helper()
+	yamlPath := filepath.Join(t.TempDir(), "standalone.yaml")
+	if err := os.WriteFile(yamlPath, []byte("common:\n  name: args-test\n  public_ip: 127.0.0.1\n"), 0644); err != nil {
+		t.Fatalf("failed to write temp config: %v", err)
+	}
+	t.Setenv("CONFIG_PATH", yamlPath)
+	t.Setenv("SHARED_CONFIG_PATH", "")
+	oldArgs := os.Args
+	t.Cleanup(func() { os.Args = oldArgs })
+	os.Args = []string{"test_app"}
+
 	ac, err := LoadConfig("standalone", nil)
 	if err != nil {
 		t.Fatalf("LoadConfig failed: %v", err)
 	}
+	return ac
+}
+
+func TestDockerGuard(t *testing.T) {
+	// Setup Resolver in Docker Mode
+	ac := setupIsolatedArgsConfig(t)
 	ac.Resolver.IsDocker = true
 
 	// Simulate CLI flags --host 1.2.3.4 --port 9999
@@ -40,10 +57,7 @@ func TestDockerGuard(t *testing.T) {
 
 func TestNativeMode(t *testing.T) {
 	// Setup Resolver in Native Mode
-	ac, err := LoadConfig("standalone", nil)
-	if err != nil {
-		t.Fatalf("LoadConfig failed: %v", err)
-	}
+	ac := setupIsolatedArgsConfig(t)
 	ac.Resolver.IsDocker = false
 
 	// Simulate CLI flags --host 1.2.3.4 --port 9999
