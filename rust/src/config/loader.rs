@@ -10,14 +10,16 @@
 // - data: In-memory configuration key-value tree.
 // -----------------------------------------------------------------------------
 
-use serde::{Deserialize, Serialize};
 use serde_yml::Value;
 use std::fs;
 use std::ffi::{CStr, CString, c_char};
 use std::sync::{Arc, Mutex, OnceLock};
 use crate::config::args::ToolboxArgs;
 use crate::config::merger::deep_merge;
+use crate::config::tls_and_ports::{extract_local_tls_config, validate_unique_ports_impl};
 use crate::utils::logger::{Logger, ensure_safe_logger};
+
+pub use crate::config::tls_and_ports::LocalTLSConfig;
 
 #[cfg(feature = "unilog")]
 use crate::utils::logger::UniLogger;
@@ -36,32 +38,6 @@ fn get_live_cb() -> &'static Mutex<Vec<(usize, CbBox)>> {
 }
 fn get_reg_cb() -> &'static Mutex<Option<CbBox>> {
     REG_CB.get_or_init(|| Mutex::new(None))
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct LocalTLSConfig {
-    pub cert_file: String,
-    pub key_file: String,
-    pub ca_file: String,
-    pub verify_client: Option<bool>,
-}
-
-impl LocalTLSConfig {
-    /// Returns true when mTLS client verification is active.
-    /// Defaults to true whenever `ca_file` is configured and `verify_client` is not explicitly `false`.
-    pub fn should_verify_client(&self) -> bool {
-        self.verify_client
-            .unwrap_or_else(|| !self.ca_file.trim().is_empty())
-    }
-
-    /// Returns true when all fields are unset/empty.
-    pub fn is_empty(&self) -> bool {
-        self.cert_file.is_empty()
-            && self.key_file.is_empty()
-            && self.ca_file.is_empty()
-            && self.verify_client.is_none()
-    }
 }
 
 pub struct AppConfig {
@@ -243,7 +219,25 @@ impl AppConfig {
     }
 
     fn load_public_key(&mut self) {
-        let mut path = std::env::var("BASTIEN_PUBLIC_KEY_PATH").unwrap_or_default();
+        let mut path = std::env::var("BASTIEN_PUBLIC_KEY_PATH").unwrap_or_default().trim().to_string();
+        if path.is_empty() {
+            let svc_name = self.get_service_name();
+            if !svc_name.is_empty() && svc_name != "unknown-service" {
+                let pub_dir = std::env::var("BASTIEN_PUBLIC_KEYS_DIR")
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| "/etc/bastien/pubkeys".to_string());
+                let slug = svc_name.trim().to_lowercase().replace('_', "-");
+                for ext in [".pub", ".pem"] {
+                    let cand = format!("{}/{}{}", pub_dir.trim_end_matches('/'), slug, ext);
+                    if std::path::Path::new(&cand).is_file() {
+                        path = cand;
+                        break;
+                    }
+                }
+            }
+        }
         if path.is_empty() {
             path = "/etc/bastien/public.pem".to_string();
             if !std::path::Path::new(&path).exists() {
@@ -476,44 +470,14 @@ impl AppConfig {
             }
 
             for key in &candidates {
-                let cfg = Self::extract_local_tls_config(self.get_local(key));
+                let cfg = extract_local_tls_config(self.get_local(key));
                 if !cfg.is_empty() {
                     return cfg;
                 }
             }
         }
 
-        Self::extract_local_tls_config(self.get_local("tls"))
-    }
-
-    fn extract_local_tls_config(raw: Option<&Value>) -> LocalTLSConfig {
-        let Some(Value::Mapping(map)) = raw else {
-            return LocalTLSConfig::default();
-        };
-
-        let extract_trimmed = |field: &str| -> String {
-            map.get(field)
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .unwrap_or_default()
-        };
-
-        let verify_client = match map.get("verify_client") {
-            Some(Value::Bool(b)) => Some(*b),
-            Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
-                "true" => Some(true),
-                "false" => Some(false),
-                _ => None,
-            },
-            _ => None,
-        };
-
-        LocalTLSConfig {
-            cert_file: extract_trimmed("cert_file"),
-            key_file: extract_trimmed("key_file"),
-            ca_file: extract_trimmed("ca_file"),
-            verify_client,
-        }
+        extract_local_tls_config(self.get_local("tls"))
     }
 
     /// Resolves a capability block as JSON via CGO bridge or local YAML tree.
@@ -524,7 +488,37 @@ impl AppConfig {
         let val = self
             .get_value(&format!("capabilities.{}", capability))
             .ok_or_else(|| format!("capability {} not found", capability))?;
-        serde_json::to_value(val).map_err(|e| format!("failed to serialize capability {}: {}", capability, e))
+        let mut json_val = serde_json::to_value(val)
+            .map_err(|e| format!("failed to serialize capability {}: {}", capability, e))?;
+        let svc_name = self.get_service_name();
+        if !svc_name.is_empty() && svc_name != "unknown-service" && !self.is_own_capability(capability) {
+            if let Some(obj) = json_val.as_object_mut() {
+                if let Some(adv_ip) = obj.get("advertise_ip").and_then(|v| v.as_str()).map(|s| s.trim().to_string()) {
+                    if Self::is_concrete_host(Some(adv_ip.as_str())) {
+                        obj.insert("ip".to_string(), serde_json::Value::String(adv_ip.clone()));
+                        for sub_key in ["grpc_ip", "rest_ip"] {
+                            if let Some(existing) = obj.get(sub_key).and_then(|v| v.as_str()) {
+                                let trimmed = existing.trim();
+                                if trimmed == "0.0.0.0" || trimmed == "::" {
+                                    obj.insert(sub_key.to_string(), serde_json::Value::String(adv_ip.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(adv_grpc) = obj.get("advertise_grpc_ip").and_then(|v| v.as_str()).map(|s| s.trim().to_string()) {
+                    if Self::is_concrete_host(Some(adv_grpc.as_str())) {
+                        obj.insert("grpc_ip".to_string(), serde_json::Value::String(adv_grpc));
+                    }
+                }
+                if let Some(adv_rest) = obj.get("advertise_rest_ip").and_then(|v| v.as_str()).map(|s| s.trim().to_string()) {
+                    if Self::is_concrete_host(Some(adv_rest.as_str())) {
+                        obj.insert("rest_ip".to_string(), serde_json::Value::String(adv_rest));
+                    }
+                }
+            }
+        }
+        Ok(json_val)
     }
 
     pub(crate) fn bridge_handle(&self) -> Option<usize> {
@@ -596,11 +590,63 @@ impl AppConfig {
         self.get_addr(capability, "rest_ip", "rest_port")
     }
 
+    fn is_own_capability(&self, capability: &str) -> bool {
+        let svc = self.get_service_name();
+        if svc.is_empty() || svc == "unknown-service" {
+            return false;
+        }
+        let norm_svc = svc.trim().to_lowercase().replace('-', "_");
+        let norm_cap = capability.trim().to_lowercase().replace('-', "_");
+        norm_svc == norm_cap || (norm_svc == "log_shipper" && norm_cap == "watchdog_agent")
+    }
+
+    fn is_concrete_host(val: Option<&str>) -> bool {
+        match val {
+            Some(s) => {
+                let t = s.trim();
+                !t.is_empty() && !t.contains("${")
+            }
+            None => false,
+        }
+    }
+
     fn get_addr(&self, capability: &str, host_key: &str, port_key: &str) -> Result<String, String> {
         let cap_path = format!("capabilities.{}", capability);
         let cap = self.get_value(&cap_path).ok_or_else(|| format!("capability {} not found", capability))?;
-        let host = cap.get(host_key).and_then(|v| v.as_str())
-            .or_else(|| if host_key != "ip" { cap.get("ip").and_then(|v| v.as_str()) } else { None })
+
+        let read_host = |key: &str| -> Option<&str> {
+            cap.get(key).and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty())
+        };
+
+        let host_opt: Option<&str> = if self.is_own_capability(capability) {
+            let bind_key = format!("bind_{}", host_key);
+            if let Some(v) = read_host(&bind_key).filter(|v| Self::is_concrete_host(Some(*v))) {
+                Some(v)
+            } else if host_key != "ip" && !Self::is_concrete_host(read_host(host_key)) {
+                read_host("bind_ip").filter(|v| Self::is_concrete_host(Some(*v)))
+            } else {
+                None
+            }
+        } else {
+            let adv_key = format!("advertise_{}", host_key);
+            if let Some(v) = read_host(&adv_key).filter(|v| Self::is_concrete_host(Some(*v))) {
+                Some(v)
+            } else if host_key == "ip" {
+                read_host("advertise_ip").filter(|v| Self::is_concrete_host(Some(*v)))
+            } else {
+                let direct = read_host(host_key);
+                let direct_is_wildcard = matches!(direct, Some("0.0.0.0") | Some("::"));
+                if !Self::is_concrete_host(direct) || direct_is_wildcard {
+                    read_host("advertise_ip").filter(|v| Self::is_concrete_host(Some(*v)))
+                } else {
+                    None
+                }
+            }
+        };
+
+        let host = host_opt
+            .or_else(|| read_host(host_key))
+            .or_else(|| if host_key != "ip" { read_host("ip") } else { None })
             .ok_or_else(|| format!("host key {} (or 'ip') missing in capability {}", host_key, capability))?;
         let port = match cap.get(port_key) {
             Some(Value::String(s)) => s.clone(),
@@ -738,64 +784,7 @@ impl AppConfig {
     }
 
     pub fn validate_unique_ports(&self) -> Result<(), String> {
-        let caps = match self.get_value("capabilities") {
-            Some(Value::Mapping(m)) => m,
-            _ => return Ok(()),
-        };
-
-        let normalize_ip = |ip: &str| -> String {
-            let ip = ip.trim().trim_matches(&['[', ']'][..]).to_lowercase();
-            if ip == "localhost" {
-                "127.0.0.1".to_string()
-            } else {
-                ip
-            }
-        };
-
-        let is_wildcard_ip = |ip: &str| -> bool {
-            ip == "0.0.0.0" || ip == "::"
-        };
-
-        let mut seen = std::collections::HashMap::new();
-
-        let mut check_and_add = |ip: &str, port: i64, desc: &str| -> Result<(), String> {
-            let nip = normalize_ip(ip);
-            for (seen_key, seen_desc) in &seen {
-                let (seen_ip, seen_port): &(String, i64) = seen_key;
-                if *seen_port == port {
-                    if nip == *seen_ip || is_wildcard_ip(&nip) || is_wildcard_ip(seen_ip) {
-                        return Err(format!(
-                            "duplicate endpoint detected: {}:{} for {} conflicts with {}:{} for {}",
-                            ip, port, desc, seen_ip, seen_port, seen_desc
-                        ));
-                    }
-                }
-            }
-            seen.insert((nip, port), desc.to_string());
-            Ok(())
-        };
-
-        let mut check_addr = |addr: &str, desc: &str| -> Result<(), String> {
-            if let Some((host, port_str)) = addr.rsplit_once(':') {
-                if let Ok(p) = port_str.parse::<i64>() {
-                    return check_and_add(host, p, desc);
-                }
-            }
-            Ok(())
-        };
-
-        for cap_name in caps.keys().filter_map(|k| k.as_str()) {
-            if let Ok(addr) = self.get_listen_addr(cap_name) {
-                check_addr(&addr, &format!("{} (TCP)", cap_name))?;
-            }
-            if let Ok(addr) = self.get_grpc_listen_addr(cap_name) {
-                check_addr(&addr, &format!("{} (gRPC)", cap_name))?;
-            }
-            if let Ok(addr) = self.get_rest_addr(cap_name) {
-                check_addr(&addr, &format!("{} (REST)", cap_name))?;
-            }
-        }
-        Ok(())
+        validate_unique_ports_impl(self)
     }
 }
 
@@ -1148,5 +1137,44 @@ capabilities:
         let empty = cap_only.get_local_tls_config("tele_remote");
         assert!(empty.is_empty());
         assert!(!empty.should_verify_client());
+    }
+
+    #[test]
+    fn test_split_bind_and_advertise_host_discovery() {
+        let own_yaml = r#"
+common:
+  name: notif-server
+capabilities:
+  notif_server:
+    ip: "0.0.0.0"
+    bind_ip: "0.0.0.0"
+    advertise_ip: "100.64.0.22"
+    port: "1026"
+    grpc_port: "1027"
+    rest_port: "1029"
+"#;
+        let own_ac = AppConfig::from_value(serde_yml::from_str::<Value>(own_yaml).unwrap());
+        assert_eq!(own_ac.get_listen_addr("notif_server").unwrap(), "0.0.0.0:1026");
+        assert_eq!(own_ac.get_grpc_listen_addr("notif_server").unwrap(), "0.0.0.0:1027");
+        assert_eq!(own_ac.get_rest_addr("notif_server").unwrap(), "0.0.0.0:1029");
+
+        let peer_yaml = r#"
+common:
+  name: log-server
+capabilities:
+  notif_server:
+    ip: "0.0.0.0"
+    bind_ip: "0.0.0.0"
+    advertise_ip: "100.64.0.22"
+    port: "1026"
+    grpc_port: "1027"
+    rest_port: "1029"
+"#;
+        let peer_ac = AppConfig::from_value(serde_yml::from_str::<Value>(peer_yaml).unwrap());
+        assert_eq!(peer_ac.get_listen_addr("notif_server").unwrap(), "100.64.0.22:1026");
+        assert_eq!(peer_ac.get_grpc_listen_addr("notif_server").unwrap(), "100.64.0.22:1027");
+        assert_eq!(peer_ac.get_rest_addr("notif_server").unwrap(), "100.64.0.22:1029");
+        let cap_json = peer_ac.get_capability("notif_server").unwrap();
+        assert_eq!(cap_json["ip"].as_str().unwrap(), "100.64.0.22");
     }
 }

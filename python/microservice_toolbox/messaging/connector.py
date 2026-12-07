@@ -15,6 +15,7 @@ KEY PARAMETERS:
 - logger: Optional Logger instance for logging lifecycle connection events.
 """
 
+from os.path import isfile as osPathIsfile
 from ssl import (
     CERT_NONE as sslCertNone,
     Purpose as sslPurpose,
@@ -64,6 +65,10 @@ async def connect(cfg: NatsConfig, logger: typeOptional[Logger] = None) -> natsN
     tls_ctx: typeOptional[sslSSLContext] = None
     has_tls_scheme = any(s.lower().startswith("tls://") for s in cfg.servers)
     if (cfg.tls and cfg.tls.enabled) or has_tls_scheme:
+        if cfg.tls and cfg.tls.verify_client and not cfg.tls.insecure_skip_verify:
+            for label, fpath in (("ca_file", cfg.tls.ca_file), ("cert_file", cfg.tls.cert_file), ("key_file", cfg.tls.key_file)):
+                if fpath and not osPathIsfile(fpath):
+                    raise FileNotFoundError(f"NATS mTLS {label} not found on disk: {fpath}")
         tls_ctx = sslCreateDefaultContext(
             purpose=sslPurpose.SERVER_AUTH,
             cafile=cfg.tls.ca_file if (cfg.tls and cfg.tls.ca_file) else None

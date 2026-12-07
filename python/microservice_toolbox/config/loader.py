@@ -19,10 +19,7 @@ KEY PARAMETERS:
 from json import dumps as jsonDumps, loads as jsonLoads
 from os import environ as osEnviron, getenv as osGetenv
 from os.path import basename as osPathBasename, exists as osPathExists, join as osPathJoin
-from re import sub as reSub
 from typing import Any as typeAny, Callable as typeCallable, Dict as typeDict, List as typeList, Optional as typeOptional
-
-from yaml import safe_load as yamlSafeLoad
 
 from ..logger import Logger, ensure_safe_logger
 from ..utils.helpers import get_base_dir
@@ -30,6 +27,7 @@ from ..utils.lib_loader import CALLBACK_TYPE, ffi_ptr_to_str, load_libdistconf
 from .args import parse_cli_args
 from .local_tls import LocalTLSConfig, extract_local_tls_config
 from .merger import deep_merge
+from .yaml_helpers import read_and_expand_yaml_file, validate_unique_ports_for_config
 
 lib = load_libdistconf()
 
@@ -190,24 +188,34 @@ class AppConfig:
     # -----------------------------------------------------------------------------------------------
 
     def _load_public_key(self) -> None:
-        """Finds and loads public.pem into self.data['common']['public_key']."""
-        path = osGetenv("BASTIEN_PUBLIC_KEY_PATH")
-        if not path:
-            path = "/etc/bastien/public.pem"
-            if not osPathExists(path):
-                if osPathExists("./public.pem"):
-                    path = "./public.pem"
-                else:
-                    return
+        """Finds and loads scoped service or fleet public key into self.data['common']['public_key']."""
+        candidates: typeList[str] = []
+        env_path = (osGetenv("BASTIEN_PUBLIC_KEY_PATH") or "").strip()
+        if env_path:
+            candidates.append(env_path)
+        else:
+            svc_name = self.get_service_name()
+            if svc_name and svc_name != "unknown-service":
+                pub_dir = (osGetenv("BASTIEN_PUBLIC_KEYS_DIR") or "/etc/bastien/pubkeys").strip() or "/etc/bastien/pubkeys"
+                slug = svc_name.strip().lower().replace("_", "-")
+                candidates.append(osPathJoin(pub_dir, f"{slug}.pub"))
+                candidates.append(osPathJoin(pub_dir, f"{slug}.pem"))
+            candidates.extend(["/etc/bastien/public.pem", "./public.pem"])
 
-        try:
-            if osPathExists(path):
-                with open(path, "r") as f:
+        for path in candidates:
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    content = f.read().strip()
+                if content:
                     self.data["common"] = self.data.get("common", {})
-                    self.data["common"]["public_key"] = f.read().strip()
+                    self.data["common"]["public_key"] = content
                     self.logger.info(f"{self.Name} : Public Key Loaded from {path}")
-        except Exception as e:
-            self.logger.warning(f"{self.Name} : Failed to load public key from {path}: {e}")
+                    return
+            except FileNotFoundError:
+                continue
+            except Exception as e:
+                self.logger.warning(f"{self.Name} : Failed to load public key from {path}: {e}")
+                return
 
     # -----------------------------------------------------------------------------------------------
 
@@ -320,28 +328,7 @@ class AppConfig:
 
     def _read_and_expand_yaml(self, filename: str) -> typeDict[str, typeAny]:
         """Helper to read YAML file with environment variable expansion."""
-        if not osPathExists(filename):
-            return {}
-
-        try:
-            with open(filename, "r") as f:
-                raw_content = f.read()
-
-            # Expand Environment Variables: ${VAR}, ${VAR:default}, or ${VAR:-default}
-            def env_expander(match):
-                token = match.group(1)
-                parts = token.split(":", 1)
-                var_name = parts[0]
-                default_val = ""
-                if len(parts) > 1:
-                    default_val = parts[1][1:] if parts[1].startswith("-") else parts[1]
-                return osGetenv(var_name, default_val)
-
-            expanded_content = reSub(r"\${([^}]+)}", env_expander, raw_content)
-            return yamlSafeLoad(expanded_content) or {}
-        except Exception as e:
-            self.logger.warning(f"{self.Name} : Failed to load {filename}: {e}")
-            return {}
+        return read_and_expand_yaml_file(filename, logger=self.logger, owner_name=self.Name)
 
     # -----------------------------------------------------------------------------------------------
 
@@ -439,13 +426,57 @@ class AppConfig:
 
     # -----------------------------------------------------------------------------------------------
 
+    def _is_own_capability(self, capability: str) -> bool:
+        """Returns True when capability matches this process's common.name identity."""
+        svc = self.get_service_name()
+        if not svc or svc == "unknown-service":
+            return False
+        norm_svc = svc.strip().lower().replace("-", "_")
+        norm_cap = capability.strip().lower().replace("-", "_")
+        return norm_svc == norm_cap or (norm_svc == "log_shipper" and norm_cap == "watchdog_agent")
+
+    # -----------------------------------------------------------------------------------------------
+
+    @staticmethod
+    def _is_concrete_host(val: typeAny) -> bool:
+        """Returns True when val is a non-empty host string without unresolved ${...} templates."""
+        return isinstance(val, str) and bool(val.strip()) and "${" not in val
+
+    # -----------------------------------------------------------------------------------------------
+
     def _get_addr(self, capability: str, host_key: str, port_key: str) -> str:
         caps = self.data.get("capabilities", {})
         cap = caps.get(capability)
         if not cap:
             raise ValueError(f"{self.Name} : capability {capability} not found")
 
-        host = cap.get(host_key)
+        host: typeAny = None
+        if self._is_own_capability(capability):
+            bind_val = cap.get(f"bind_{host_key}")
+            if self._is_concrete_host(bind_val):
+                host = bind_val.strip()
+            elif host_key != "ip" and not self._is_concrete_host(cap.get(host_key)):
+                bind_ip = cap.get("bind_ip")
+                if self._is_concrete_host(bind_ip):
+                    host = bind_ip.strip()
+        else:
+            adv_val = cap.get(f"advertise_{host_key}")
+            if self._is_concrete_host(adv_val):
+                host = adv_val.strip()
+            elif host_key == "ip":
+                adv_ip = cap.get("advertise_ip")
+                if self._is_concrete_host(adv_ip):
+                    host = adv_ip.strip()
+            else:
+                direct_host = cap.get(host_key)
+                direct_wildcard = isinstance(direct_host, str) and direct_host.strip() in ("0.0.0.0", "::")
+                if not self._is_concrete_host(direct_host) or direct_wildcard:
+                    adv_ip = cap.get("advertise_ip")
+                    if self._is_concrete_host(adv_ip):
+                        host = adv_ip.strip()
+
+        if not host:
+            host = cap.get(host_key)
         if not host and host_key != "ip":
             host = cap.get("ip")
         if not host:
@@ -513,6 +544,24 @@ class AppConfig:
         if isinstance(caps, dict) and capability in caps:
             val = caps.get(capability)
             if isinstance(val, dict):
+                svc_name = self.get_service_name()
+                if svc_name and svc_name != "unknown-service" and not self._is_own_capability(capability):
+                    promoted = dict(val)
+                    adv_ip = promoted.get("advertise_ip")
+                    if self._is_concrete_host(adv_ip):
+                        trimmed_adv = adv_ip.strip()
+                        promoted["ip"] = trimmed_adv
+                        for sub_key in ("grpc_ip", "rest_ip"):
+                            existing = promoted.get(sub_key)
+                            if isinstance(existing, str) and existing.strip() in ("0.0.0.0", "::"):
+                                promoted[sub_key] = trimmed_adv
+                    adv_grpc = promoted.get("advertise_grpc_ip")
+                    if self._is_concrete_host(adv_grpc):
+                        promoted["grpc_ip"] = adv_grpc.strip()
+                    adv_rest = promoted.get("advertise_rest_ip")
+                    if self._is_concrete_host(adv_rest):
+                        promoted["rest_ip"] = adv_rest.strip()
+                    return promoted
                 return val
         return default if default is not None else {}
 
@@ -664,57 +713,4 @@ class AppConfig:
     # -----------------------------------------------------------------------------------------------
 
     def validate_unique_ports(self) -> None:
-        caps = self.data.get("capabilities", {})
-        if not caps:
-            return
-
-        seen_endpoints = {}
-
-        def _normalize_ip(ip_val: str) -> str:
-            val = str(ip_val).strip().strip("[]").lower()
-            if val == "localhost":
-                return "127.0.0.1"
-            return val
-
-        def _is_wildcard(ip_val: str) -> bool:
-            return ip_val in ("0.0.0.0", "::")
-
-        def _check_and_add(ip_val: str, port_val: typeAny, desc: str) -> None:
-            if not ip_val or port_val is None:
-                return
-            try:
-                port = int(port_val)
-            except (ValueError, TypeError):
-                return
-
-            nip = _normalize_ip(ip_val)
-            for (seen_ip, seen_port), seen_desc in seen_endpoints.items():
-                if seen_port == port:
-                    if nip == seen_ip or _is_wildcard(nip) or _is_wildcard(seen_ip):
-                        raise ValueError(
-                            f"Duplicate endpoint detected: {ip_val}:{port} for {desc} "
-                            f"conflicts with {seen_ip}:{seen_port} for {seen_desc}"
-                        )
-            seen_endpoints[(nip, port)] = desc
-
-        for cap_name in caps.keys():
-            try:
-                addr = self.get_listen_addr(cap_name)
-                ip_val, port_val = addr.rsplit(":", 1)
-                _check_and_add(ip_val, port_val, f"{cap_name} (TCP)")
-            except Exception:
-                pass
-
-            try:
-                addr = self.get_grpc_listen_addr(cap_name)
-                ip_val, port_val = addr.rsplit(":", 1)
-                _check_and_add(ip_val, port_val, f"{cap_name} (gRPC)")
-            except Exception:
-                pass
-
-            try:
-                addr = self.get_rest_addr(cap_name)
-                ip_val, port_val = addr.rsplit(":", 1)
-                _check_and_add(ip_val, port_val, f"{cap_name} (REST)")
-            except Exception:
-                pass
+        validate_unique_ports_for_config(self)

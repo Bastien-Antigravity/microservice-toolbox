@@ -77,4 +77,29 @@ Status: Active / Ready
      - Rust unit tests: 48/48 cargo tests passing (`cargo test`).
      - C++ unit tests: 5/5 test suites passing (`make test`).
 
+## Wave 4: Shared Polyglot SDK SoC Decomposition (2026-12-06)
+- **Roles**: architect, gospecialist, pythonspecialist, rustspecialist
+- **Scope**: `go/pkg/{config,wiretap,teleremote}`, `python/microservice_toolbox/{spec*,config/*}`, `rust/src/{config,wiretap,teleremote,spec}`
+- **Accomplishments** (100% frozen public imports, zero removed tests):
+  1. **Go SDK**: Extracted `go/pkg/config/accessors.go` from `loader.go` (-330L), `go/pkg/wiretap/{models,snapshot}.go` from `wiretap.go` (-402L), and `go/pkg/teleremote/menu.go` from `client.go` (-154L).
+  2. **Python SDK**: Extracted `python/microservice_toolbox/{spec_models,spec_builder}.py` from `spec.py` (-531L) and `python/microservice_toolbox/config/yaml_helpers.py` from `config/loader.py` (-76L) while preserving `spec.publish` and `config.loader.lib` patch targets.
+  3. **Rust SDK**: Extracted `rust/src/config/tls_and_ports.rs`, `rust/src/wiretap/models.rs`, `rust/src/teleremote/menu.rs`, and decomposed `rust/src/spec.rs` (1,002L) into `rust/src/spec/{models,contracts_extract,builder,publisher,mod}.rs` with flat `pub use` re-exports.
+  4. **Rust `test_messaging.rs` Fix**: Added missing `NatsConfig` fields (`disable_reconnect`, `ping_interval_secs`, `ping_max`) in `rust/tests/test_messaging.rs`; full `cargo test` now passes **72/72** across unit tests and all 8 integration suites (`validate-compliance` `ALL CLEAR`).
 
+## Hybrid Security Phase 2: Polyglot Split Bind/Advertise Discovery & Scoped RSA Decryption (2026-12-06)
+- **Go (`go/pkg/config/accessors.go`, `loader_test.go`)**: Updated `AppConfig.DecryptSecret` to pass `ac.Common.Name` into `distributed_config.DecryptForService`, ensuring multi-service in-process callers resolve their own `<service>.pem`, and added `TestAppConfig_ScopedSecretDecryptionAndSplitAdvertiseHost`.
+- **Python (`python/microservice_toolbox/config/loader.py`, `tests/test_config.py`)**: Added scoped `<BASTIEN_PUBLIC_KEYS_DIR>/<slug>.pub` lookup plus `bind_*` (own) vs `advertise_*` (peer) resolution across `_get_addr` and `get_capability` (`98/98` pytest passing).
+- **Rust (`rust/src/config/loader.rs`)**: Mirrored scoped public key discovery and `bind_*` vs `advertise_*` resolution in `get_addr` and native `get_capability` (`73/73` cargo test passing).
+- **Verification**: `go test -race ./...` (14/14 pkgs), `pytest -q tests` (98/98), `cargo test` (73/73), and `validate-compliance --strict-imports --strict-lean` ALL CLEAR; 0 removed tests.
+
+
+
+
+---
+
+## 2026-12-06 — Hybrid Distributed Security Phase 3 (`conn_manager` TLS & `spec` M2M Auth)
+- Wired `AppConfig.GetLocalTLSConfig` + `local.tls.mode` into `go/pkg/conn_manager/manager.go` (`EstablishConnection`).
+- Added optional `Authorization: Bearer <m2m_token>` support across Go (`go/pkg/spec/spec.go`), Python (`python/microservice_toolbox/spec.py`), and Rust (`rust/src/spec/publisher.rs`) OpenMFE spec publishers.
+- Verified Go (`go test -race ./...`), Python (`98/98 PASS`), Rust (`73/73 PASS`), and `validate-compliance microservice-toolbox --strict-imports --strict-lean` (`ALL CLEAR`, 0 removed tests).
+
+- **2026-12-07 (Phase 4 Data-Plane Security)**: Added polyglot NATS auto-mTLS AppConfig resolvers (`ResolveNatsConfig` in Go `pkg/messaging` and `build_nats_config_from_app_config` in Python `microservice_toolbox.messaging`) merging `local.<svc>.tls` / `local.tls` while keeping `127.0.0.1` native dev plaintext and auto-enabling mTLS on Docker/remote hosts, with fail-fast missing-cert checks and unit tests.

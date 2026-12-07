@@ -15,6 +15,8 @@ pub mod proto {
 }
 
 pub mod client;
+pub mod menu;
 
-pub use client::{Action, ActionCallback, TeleClient};
+pub use client::TeleClient;
+pub use menu::{Action, ActionCallback, CallbackResult};
 pub use proto::{BotCommand, ComponentMessage, QueueMessage, Registration};

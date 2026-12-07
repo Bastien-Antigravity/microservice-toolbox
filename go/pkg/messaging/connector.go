@@ -69,6 +69,17 @@ func Connect(cfg *NatsConfig, l logger.Logger) (*nats.Conn, error) {
 
 	if (cfg.TLS != nil && cfg.TLS.Enabled) || hasTLSScheme {
 		if cfg.TLS != nil {
+			if cfg.TLS.VerifyClient && !cfg.TLS.InsecureSkipVerify {
+				for label, path := range map[string]string{
+					"ca_file":   cfg.TLS.CAFile,
+					"cert_file": cfg.TLS.CertFile,
+					"key_file":  cfg.TLS.KeyFile,
+				} {
+					if strings.TrimSpace(path) != "" && !fileExists(path) {
+						return nil, fmt.Errorf("nats mTLS %s not found on disk: %s", label, path)
+					}
+				}
+			}
 			if cfg.TLS.CAFile != "" {
 				opts = append(opts, nats.RootCAs(cfg.TLS.CAFile))
 			}

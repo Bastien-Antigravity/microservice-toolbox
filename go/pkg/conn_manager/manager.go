@@ -183,13 +183,22 @@ func (nm *NetworkManager) EstablishConnection(ep *Endpoint) (io.WriteCloser, err
 	if nm.Dialer != nil {
 		return nm.Dialer(ep)
 	}
+	sockCfg := safesocket.SocketConfig{
+		PublicIP:         ep.PublicIP,
+		HandshakeTimeout: nm.ConnectTimeout,
+	}
+	if nm.AppConfig != nil {
+		localTLS := nm.AppConfig.GetLocalTLSConfig(nm.AppConfig.GetServiceName())
+		sockCfg.CertFile = localTLS.CertFile
+		sockCfg.KeyFile = localTLS.KeyFile
+		sockCfg.CAFile = localTLS.CAFile
+		sockCfg.VerifyClient = localTLS.VerifyClient
+		sockCfg.TLSMode = nm.AppConfig.GetLocalString("tls.mode")
+	}
 	return safesocket.CreateWithConfig(
 		ep.Profile,
 		ep.Address,
-		safesocket.SocketConfig{
-			PublicIP:         ep.PublicIP,
-			HandshakeTimeout: nm.ConnectTimeout,
-		},
+		sockCfg,
 		"client",
 		true,
 	)
