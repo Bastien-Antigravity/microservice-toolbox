@@ -21,4 +21,3 @@ import _ "embed"
 //
 //go:embed logger.capnp
 var LoggerCapnpSchema string
-

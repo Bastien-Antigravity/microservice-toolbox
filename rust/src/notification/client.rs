@@ -21,6 +21,7 @@ use std::time::Duration;
 use crate::config::loader::AppConfig;
 use crate::utils::logger::{ensure_safe_logger, Logger};
 use super::ffi;
+use super::proto::{notif_service_client::NotifServiceClient, NotifRequest};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -103,6 +104,16 @@ impl NotificationClient {
         attachment: &str,
         tags: &[&str],
     ) -> Result<(), String> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err("notification client is closed".to_string());
+        }
+
+        if ffi::get_lib().is_none() {
+            return self
+                .dispatch_grpc_async(level, message, attachment, tags)
+                .await;
+        }
+
         let client = self.clone();
         let level = level.to_string();
         let message = message.to_string();
@@ -115,6 +126,72 @@ impl NotificationClient {
         })
         .await
         .map_err(|e| format!("join error: {}", e))?
+    }
+
+    // -----------------------------------------------------------------------------
+
+    /// Native tonic gRPC dispatch used when libnotif CGO binary is not present
+    /// (e.g., standalone CI or pure-Rust crate consumers without notif-server artifacts).
+    async fn dispatch_grpc_async(
+        &self,
+        level: &str,
+        message: &str,
+        attachment: &str,
+        tags: &[&str],
+    ) -> Result<(), String> {
+        let uri = if self.target_addr.starts_with("http://") || self.target_addr.starts_with("https://") {
+            self.target_addr.clone()
+        } else {
+            format!("http://{}", self.target_addr)
+        };
+
+        let endpoint = tonic::transport::Endpoint::from_shared(uri)
+            .map_err(|e| format!("SendNotification failed (rc=2): invalid target URI: {}", e))?
+            .connect_timeout(self.timeout)
+            .timeout(self.timeout);
+
+        let channel = endpoint.connect().await.map_err(|e| {
+            let msg = format!("SendNotification failed (rc=2): connect failed: {}", e);
+            self.logger
+                .warning(&format!("Notification dispatch to {} failed: {}", self.target_addr, msg));
+            msg
+        })?;
+
+        let mut grpc_client = NotifServiceClient::new(channel);
+        let req = NotifRequest {
+            level: level.to_string(),
+            message: message.to_string(),
+            attachment: attachment.to_string(),
+            tags: tags
+                .iter()
+                .map(|t| t.trim())
+                .filter(|t| !t.is_empty())
+                .map(|t| t.to_string())
+                .collect(),
+        };
+
+        let resp = grpc_client
+            .send_notification(tonic::Request::new(req))
+            .await
+            .map_err(|e| {
+                let msg = format!("SendNotification failed (rc=3): rpc SendNotification failed: {}", e);
+                self.logger
+                    .warning(&format!("Notification dispatch to {} failed: {}", self.target_addr, msg));
+                msg
+            })?;
+
+        if !resp.into_inner().success {
+            let msg = "SendNotification failed (rc=4): notification server rejected message".to_string();
+            self.logger
+                .warning(&format!("Notification dispatch to {} failed: {}", self.target_addr, msg));
+            return Err(msg);
+        }
+
+        self.logger.debug(&format!(
+            "Notification dispatched successfully to {} (level={}, tags={:?})",
+            self.target_addr, level, tags
+        ));
+        Ok(())
     }
 
     // -----------------------------------------------------------------------------
@@ -145,7 +222,23 @@ impl NotificationClient {
             return Err("notification client is closed".to_string());
         }
 
-        let lib = ffi::get_lib().ok_or_else(|| "failed to load libnotif dynamic library".to_string())?;
+        let Some(lib) = ffi::get_lib() else {
+            let client = self.clone();
+            let level = level.to_string();
+            let message = message.to_string();
+            let attachment = attachment.to_string();
+            let owned_tags: Vec<String> = tags.iter().map(|s| s.to_string()).collect();
+            return std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| format!("SendNotification failed (rc=2): runtime init failed: {}", e))?;
+                let tag_refs: Vec<&str> = owned_tags.iter().map(|s| s.as_str()).collect();
+                rt.block_on(client.dispatch_grpc_async(&level, &message, &attachment, &tag_refs))
+            })
+            .join()
+            .map_err(|_| "SendNotification failed (rc=3): sync dispatch thread panicked".to_string())?;
+        };
 
         let target_c = CString::new(self.target_addr.as_str()).map_err(|e| e.to_string())?;
         let level_c = CString::new(level).map_err(|e| e.to_string())?;

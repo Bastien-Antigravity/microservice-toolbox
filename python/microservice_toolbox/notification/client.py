@@ -20,8 +20,10 @@
 from asyncio import get_running_loop as asyncioGetRunningLoop
 from concurrent.futures import ThreadPoolExecutor as concurrentThreadPoolExecutor
 from ctypes import c_double as ctypesC_double, string_at as ctypesStringAt
+from grpc import RpcError as grpcRpcError, insecure_channel as grpcInsecureChannel
 from typing import Optional as typeOptional, Tuple as typeTuple
 
+from .grpc_client import notif_service_pb2, notif_service_pb2_grpc
 from ..logger import Logger, ensure_safe_logger
 from ..utils.lib_loader import load_libnotif
 
@@ -53,8 +55,6 @@ class NotificationClient:
         self._closed = False
 
         self._lib = load_libnotif()
-        if not self._lib:
-            raise RuntimeError("Could not load libnotif shared library from notif-server")
 
     # -----------------------------------------------------------------------------------------------
 
@@ -116,9 +116,10 @@ class NotificationClient:
             raise RuntimeError("notification client is closed")
 
         loop = asyncioGetRunningLoop()
+        dispatch_fn = self._dispatch_c_call if self._lib is not None else self._dispatch_grpc_call
         rc, err_str = await loop.run_in_executor(
             _notif_executor,
-            self._dispatch_c_call,
+            dispatch_fn,
             level, message, attachment, *tags
         )
         self._handle_dispatch_result(rc, err_str, level, tags)
@@ -142,11 +143,40 @@ class NotificationClient:
         if self._closed:
             raise RuntimeError("notification client is closed")
 
+        dispatch_fn = self._dispatch_c_call if self._lib is not None else self._dispatch_grpc_call
         future = _notif_executor.submit(
-            self._dispatch_c_call, level, message, attachment, *tags
+            dispatch_fn, level, message, attachment, *tags
         )
         rc, err_str = future.result()
         self._handle_dispatch_result(rc, err_str, level, tags)
+
+    # -----------------------------------------------------------------------------------------------
+
+    def _dispatch_grpc_call(self, level: str, message: str, attachment: str = "", *tags: str) -> typeTuple[int, str]:
+        """
+        Pure-Python gRPC fallback executing strictly on _notif_executor when libnotif is absent
+        (e.g., single-repo CI or pure-Python installs without notif-server CGO binaries).
+        """
+        cleaned_tags = [t.strip() for t in tags if t and t.strip()]
+        req = notif_service_pb2.NotifRequest(
+            level=level,
+            message=message,
+            attachment=attachment,
+            tags=cleaned_tags,
+        )
+        channel = grpcInsecureChannel(self.target_addr)
+        try:
+            stub = notif_service_pb2_grpc.NotifServiceStub(channel)
+            resp = stub.SendNotification(req, timeout=self.timeout)
+            if not resp.success:
+                return 4, "notification server rejected message"
+            return 0, ""
+        except grpcRpcError as err:
+            return 3, f"rpc SendNotification failed: {err}"
+        except Exception as err:
+            return 3, f"rpc SendNotification failed: {err}"
+        finally:
+            channel.close()
 
     # -----------------------------------------------------------------------------------------------
 

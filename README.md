@@ -29,15 +29,14 @@ The `microservice-toolbox` provides common operational patterns for the Bastien-
 ## Core Features
 
 ### 1. Smart Configuration Loader
-Implements a strict "Hierarchy of Truth" for service configuration:
-1.  **Command Line Overrides** (`--key`, `--host`, `--port`): Highest Priority.
-2.  **Explicit Config Path Overrides** (`CONFIG_PATH`, `SHARED_CONFIG_PATH`): Direct pointer to the single source of truth YAML profile.
-3.  **Environment Variables** (`BASTIEN_PRIVATE_KEY_PATH`, `${VAR:default}`): OS-level expansion and overrides.
-4.  **Local File Override** (`[profile].yaml`): Authoritative local source.
-5.  **Config Server Baseline**: Fleet configuration baseline.
+Implements the fleet's single authoritative configuration contract (wrapping `distributed-config`, with zero silent hardcoded capability fallbacks):
+1.  **Command Line Overrides** (`--key`, `--host`, `--port`, `--grpc_host`, `--grpc_port`, `--conf`): Highest priority on native hosts; network flags are suppressed inside containers (`DOCKER_ENV=true`) by the **CLI Docker Guard**.
+2.  **Explicit Config Path Overrides** (`CONFIG_PATH`, `SHARED_CONFIG_PATH`): Direct file or directory pointer to the authoritative YAML profile (fails fast if an explicit `CONFIG_PATH` does not exist).
+3.  **Local YAML Static Profile & `${VAR:default}` Expansion** (`<profile>.yaml` / `standalone.yaml`): Authoritative source for static `common`, `capabilities`, and non-shared `local:` settings (re-applied over static sections via `applyFileOverride` in non-standalone modes), with OS environment variable expansion (`${VAR:default}`, `BASTIEN_PRIVATE_KEY_PATH`).
+4.  **Remote `config-server` Dynamic `LiveConfig` Sync (Atomic RCU)**: For `test`, `staging`, and `production`, `distributed-config` connects to `config-server` (`GET_SYNC` + `Watch()`) and atomically updates the lock-free `LiveConfig` snapshot and service registry without overwriting non-shared `local:` settings.
 
 > [!NOTE]
-> **Universal Override Policy**: The local file override and explicit `CONFIG_PATH` act as an authoritative, unconditional override across all profiles (including production and staging) to ensure absolute ecosystem alignment.
+> **Static vs. Dynamic Precedence**: Local `<profile>.yaml` (or explicit `CONFIG_PATH`) is authoritative for static `common`/`capabilities`/`local:` sections across all profiles, while `config-server` continuously governs the dynamic `LiveConfig` key/value snapshot via atomic RCU pointer swaps.
 
 ### 2. Local Configuration Namespace (`Local`)
 Every implementation supports the `local:` YAML section for service-specific settings that are **never** synchronized to the fleet.

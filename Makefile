@@ -1,7 +1,7 @@
 VERSION := $(strip $(shell cat VERSION.txt 2>/dev/null))
 $(if $(VERSION),,$(error VERSION.txt is missing or empty))
 
-.PHONY: all build test verify-standalone version clean
+.PHONY: all build build-lib test verify-standalone version clean
 
 all: build
 
@@ -12,6 +12,47 @@ verify-standalone:
 	@echo "Verifying standalone Go build & tests (GOWORK=off)..."
 	GOWORK=off go build ./go/...
 	GOWORK=off go test ./go/...
+
+build-lib:
+	@echo "Ensuring shared ecosystem CGO libraries in $(HOME)/.bastien/lib..."
+	@mkdir -p "$(HOME)/.bastien/lib"
+	@OS=$$(uname -s); \
+	case "$$OS" in \
+		Darwin) EXT="dylib" ;; \
+		MINGW*|MSYS*|CYGWIN*|Windows_NT) EXT="dll" ;; \
+		*) EXT="so" ;; \
+	esac; \
+	ensure_lib() { \
+		repo="$$1"; lib="$$2"; pkg="$$3"; sibdir="$$4"; \
+		dest="$(HOME)/.bastien/lib/$${lib}.$${EXT}"; \
+		if [ -f "$$dest" ] && [ -f "$(HOME)/.bastien/lib/$${lib}.h" ]; then \
+			echo "  [OK] $$dest already present"; \
+			return 0; \
+		fi; \
+		if [ -d "../$$repo" ]; then \
+			if [ ! -f "../$$sibdir/$${lib}.$${EXT}" ] && [ -f "../$$repo/Makefile" ]; then \
+				$(MAKE) -C "../$$repo" build-lib; \
+			fi; \
+			if [ -f "../$$sibdir/$${lib}.$${EXT}" ]; then \
+				cp -f "../$$sibdir/$${lib}.$${EXT}" "$$dest"; \
+				[ -f "../$$sibdir/$${lib}.h" ] && cp -f "../$$sibdir/$${lib}.h" "$(HOME)/.bastien/lib/$${lib}.h" || true; \
+				echo "  [OK] Staged $$dest from sibling ../$$repo"; \
+				return 0; \
+			fi; \
+		fi; \
+		tmp_dir=$$(mktemp -d); \
+		trap 'rm -rf "$$tmp_dir"' RETURN; \
+		echo "  [CI] Building $$lib from Bastien-Antigravity/$$repo (develop)..."; \
+		git clone --depth 1 -b develop "https://github.com/Bastien-Antigravity/$${repo}.git" "$$tmp_dir/$$repo"; \
+		(cd "$$tmp_dir/$$repo" && GOWORK=off go build -buildmode=c-shared -o "$$dest" "$$pkg"); \
+		if [ "$$OS" = "Darwin" ]; then \
+			install_name_tool -id "@rpath/$${lib}.dylib" "$$dest" 2>/dev/null || true; \
+		fi; \
+		rm -rf "$$tmp_dir"; \
+	}; \
+	ensure_lib "distributed-config" "libdistconf" "./cmd/libdistconf" "distributed-config/distconf/libdistconf"; \
+	ensure_lib "universal-logger" "libunilog" "./src/cgo_bridge" "universal-logger/libunilog"; \
+	ensure_lib "safe-socket" "libsafesocket" "./cmd/libsafesocket" "safe-socket/safesock/libsafesocket"
 
 build:
 	@echo "Building repository (version $(VERSION))..."

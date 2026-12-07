@@ -498,4 +498,3 @@ func RegisterSchema(reg *schemas.Registry) {
 		Compressed: true,
 	})
 }
-

@@ -116,8 +116,3 @@ func (r *Resolver) GetPrimaryInterfaceIP() (string, error) {
 
 	return "", fmt.Errorf("no primary network interface found")
 }
-
-// getPrimaryInterfaceIP delegates to GetPrimaryInterfaceIP for internal compatibility.
-func (r *Resolver) getPrimaryInterfaceIP() (string, error) {
-	return r.GetPrimaryInterfaceIP()
-}

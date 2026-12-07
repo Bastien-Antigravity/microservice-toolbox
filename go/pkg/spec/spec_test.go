@@ -32,11 +32,36 @@ import (
 
 // -----------------------------------------------------------------------------
 
-func TestBuildSpecFromConfigValid(t *testing.T) {
+func loadIsolatedSpecTestConfig(t *testing.T) *toolbox_config.AppConfig {
+	t.Helper()
+	yamlPath := filepath.Join(t.TempDir(), "standalone.yaml")
+	yamlContent := `common:
+  name: spec-test
+  public_ip: 127.0.0.1
+capabilities:
+  config_server:
+    ip: 127.0.0.1
+    port: 13306
+    grpc_port: 13307
+    rest_port: 13308
+`
+	if err := os.WriteFile(yamlPath, []byte(yamlContent), 0644); err != nil {
+		t.Fatalf("Failed to write isolated standalone.yaml fixture: %v", err)
+	}
+	t.Setenv("CONFIG_PATH", yamlPath)
+	t.Setenv("SHARED_CONFIG_PATH", "")
+
 	appConfig, err := toolbox_config.LoadConfig("standalone", nil)
 	if err != nil {
-		t.Fatalf("Failed to load standalone config: %v", err)
+		t.Fatalf("Failed to load isolated standalone config: %v", err)
 	}
+	return appConfig
+}
+
+// -----------------------------------------------------------------------------
+
+func TestBuildSpecFromConfigValid(t *testing.T) {
+	appConfig := loadIsolatedSpecTestConfig(t)
 
 	if appConfig.Capabilities == nil {
 		appConfig.Capabilities = make(map[string]interface{})
@@ -86,10 +111,7 @@ func TestBuildSpecFromConfigValid(t *testing.T) {
 // -----------------------------------------------------------------------------
 
 func TestBuildSpecFromConfig_EnhancedMetadata(t *testing.T) {
-	appConfig, err := toolbox_config.LoadConfig("standalone", nil)
-	if err != nil {
-		t.Fatalf("Failed to load standalone config: %v", err)
-	}
+	appConfig := loadIsolatedSpecTestConfig(t)
 
 	base := ServiceSpec{
 		Name:        "Payment Gateway",
@@ -136,10 +158,7 @@ func TestBuildSpecFromConfig_EnhancedMetadata(t *testing.T) {
 // -----------------------------------------------------------------------------
 
 func TestBuildSpecFromConfigFailFast(t *testing.T) {
-	appConfig, err := toolbox_config.LoadConfig("standalone", nil)
-	if err != nil {
-		t.Fatalf("Failed to load standalone config: %v", err)
-	}
+	appConfig := loadIsolatedSpecTestConfig(t)
 
 	validBase := ServiceSpec{
 		Name:        "Config Server",
@@ -238,10 +257,7 @@ func TestPublishSyncFailFast(t *testing.T) {
 	}
 
 	// 2. web_interface capability missing
-	appConfig, err := toolbox_config.LoadConfig("standalone", nil)
-	if err != nil || appConfig == nil {
-		appConfig = &toolbox_config.AppConfig{}
-	}
+	appConfig := loadIsolatedSpecTestConfig(t)
 	if appConfig.Capabilities == nil {
 		appConfig.Capabilities = make(map[string]interface{})
 	}
@@ -285,10 +301,7 @@ func TestServiceSpecPublishSync(t *testing.T) {
 	defer ts.Close()
 
 	serverAddr := strings.TrimPrefix(ts.URL, "http://")
-	appConfig, err := toolbox_config.LoadConfig("standalone", nil)
-	if err != nil || appConfig == nil {
-		appConfig = &toolbox_config.AppConfig{}
-	}
+	appConfig := loadIsolatedSpecTestConfig(t)
 	parts := strings.Split(serverAddr, ":")
 	portNum := 0
 	if len(parts) == 2 {
@@ -319,7 +332,7 @@ func TestServiceSpecPublishSync(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	err = PublishSync(ctx, appConfig, nil, "config_server", validBase)
+	err := PublishSync(ctx, appConfig, nil, "config_server", validBase)
 	if err != nil {
 		t.Fatalf("PublishSync failed: %v", err)
 	}
@@ -338,10 +351,7 @@ func TestServiceSpecPublishSync(t *testing.T) {
 // -----------------------------------------------------------------------------
 
 func TestBuildSpecFromConfig_BrainIDResolution(t *testing.T) {
-	appConfig, err := toolbox_config.LoadConfig("standalone", nil)
-	if err != nil {
-		t.Fatalf("Failed to load standalone config: %v", err)
-	}
+	appConfig := loadIsolatedSpecTestConfig(t)
 	if appConfig.Capabilities == nil {
 		appConfig.Capabilities = make(map[string]interface{})
 	}
