@@ -2,12 +2,12 @@ capnproto.org/go/capnp/v3 v3.1.0-alpha.2 h1:93ISpqHf2/3WQlfrBP0tT8Dg/RQc3uq6DV36
 capnproto.org/go/capnp/v3 v3.1.0-alpha.2/go.mod h1:2vT5D2dtG8sJGEoEKU17e+j7shdaYp1Myl8X03B3hmc=
 github.com/Bastien-Antigravity/distributed-config v0.0.2-0.20261207143533-457847d26983 h1:RsWrgEIzihh1bO76TaxaqrCXMRSc2fbZ8p6o3dw/Qn8=
 github.com/Bastien-Antigravity/distributed-config v0.0.2-0.20261207143533-457847d26983/go.mod h1:i6ecM2QT9cXnl4+/awMRI7eQXcbpfj24g+xlEnjEPYE=
-github.com/Bastien-Antigravity/flexible-logger v0.0.2-0.20261207143551-771c1c078c79 h1:KHwcLW+MBGyrDUwt6Jb+j8ZnjQ7S0EFRwwrBsjgQS2U=
-github.com/Bastien-Antigravity/flexible-logger v0.0.2-0.20261207143551-771c1c078c79/go.mod h1:ljQhnf0vq1kq3SNSI47SLwTExHNnzvqHWKV0YRSx6hM=
+github.com/Bastien-Antigravity/flexible-logger v0.0.2-0.20261207145157-aa17cb8f150e h1:pjJbju1PsT02AYkVgq+1GrBSdN56p2rXOqkKpzlnCw8=
+github.com/Bastien-Antigravity/flexible-logger v0.0.2-0.20261207145157-aa17cb8f150e/go.mod h1:YFF5mFW9ZRz1BWvyu0OM4yr5Ajb9MZd3GyYhXy+kbFs=
 github.com/Bastien-Antigravity/safe-socket v0.0.2-0.20261207143113-01b0b0980b2d h1:G4BjgGBEXSbqpvGEXs7tlSYGApTMNikTyGoyjBLWGuU=
 github.com/Bastien-Antigravity/safe-socket v0.0.2-0.20261207143113-01b0b0980b2d/go.mod h1:iPjRZl46Sw1+bXc17BvuDvEn5crmC15rrc4/nqCZq3E=
-github.com/Bastien-Antigravity/universal-logger v0.0.2-0.20261207005504-6fdea78608d4 h1:T1mBu2UNBZOrdkk3J6bYWaaTMv7MVQsDZoBRTMMaELY=
-github.com/Bastien-Antigravity/universal-logger v0.0.2-0.20261207005504-6fdea78608d4/go.mod h1:0WoVA1d63ceZIs4V85PzTw9eWeFDt0Y6CAOq4WapWRQ=
+github.com/Bastien-Antigravity/universal-logger v0.0.2-0.20261207143647-dee060bc52b1 h1:mReA5AGayt3PYjb3QFYfPbd4VtLaZORgLqtmCwIHSLk=
+github.com/Bastien-Antigravity/universal-logger v0.0.2-0.20261207143647-dee060bc52b1/go.mod h1:fdPzdZfw3jZsbAEhK8I7+IJZcmipQDU0s7yTQPUaJtA=
 github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=
 github.com/cespare/xxhash/v2 v2.3.0/go.mod h1:VGX0DQ3Q6kWi7AoAeZDth3/j3BFtOZR5XLFGgcrjCOs=
 github.com/colega/zeropool v0.0.0-20230505084239-6fb4a4f75381 h1:d5EKgQfRQvO97jnISfR89AiCCCJMwMFoSxUiU0OGCRU=
