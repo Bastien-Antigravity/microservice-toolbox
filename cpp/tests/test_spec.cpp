@@ -13,13 +13,24 @@
  */
 
 #include <cassert>
+#include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <string>
+#ifdef _WIN32
+#include <process.h>
+#define MT_TEST_GETPID() _getpid()
+#else
+#include <unistd.h>
+#define MT_TEST_GETPID() getpid()
+#endif
 
 #include "../include/microservice_toolbox/spec/spec.hpp"
 
 using namespace microservice_toolbox::spec;
+
+static std::string g_defaultSpecCfgPath;
 
 // -----------------------------------------------------------------------------
 
@@ -107,8 +118,7 @@ void test_build_spec_from_config() {
     assert(enriched.dataStructure["version"].is_string());
 
     // Brain ID resolution from BRAIN_ID env var using isolated temp config override
-    system("mkdir -p config");
-    const std::string brainCfgPath = "config/test.yaml";
+    const std::string brainCfgPath = "/tmp/mt_cpp_spec_brain_" + std::to_string(MT_TEST_GETPID()) + ".yaml";
     {
         std::ofstream ofs(brainCfgPath);
         ofs << "common:\n  name: spec-brain-test\n"
@@ -117,7 +127,9 @@ void test_build_spec_from_config() {
             << "  squad_agent:\n    target_brain_id: ''\n"
             << "  watchdog_agent:\n    brain_id: ''\n";
     }
+    setenv("CONFIG_PATH", brainCfgPath.c_str(), 1);
     microservice_toolbox::config::AppConfig isolatedCfg("test");
+    setenv("CONFIG_PATH", g_defaultSpecCfgPath.c_str(), 1);
     std::remove(brainCfgPath.c_str());
 
     setenv("BRAIN_ID", "brain-cpp-99", 1);
@@ -336,6 +348,16 @@ int main() {
     std::cout << "  Running C++ Spec Unit Tests" << std::endl;
     std::cout << "=======================================" << std::endl;
 
+    g_defaultSpecCfgPath = "/tmp/mt_cpp_spec_test_" + std::to_string(MT_TEST_GETPID()) + ".yaml";
+    {
+        std::ofstream ofs(g_defaultSpecCfgPath);
+        ofs << "common:\n  name: spec-unit-test\n  public_ip: '127.0.0.1'\n"
+            << "capabilities:\n"
+            << "  config_server:\n    ip: '127.0.0.1'\n    port: '19991'\n    rest_port: '19992'\n"
+            << "  web_interface:\n    ip: '127.0.0.1'\n    port: '19993'\n";
+    }
+    setenv("CONFIG_PATH", g_defaultSpecCfgPath.c_str(), 1);
+
     try {
         test_protocol_spec_serialization();
         test_service_spec_serialization();
@@ -347,8 +369,12 @@ int main() {
         std::cout << "  All C++ Spec Tests Passed!" << std::endl;
         std::cout << "=======================================\n" << std::endl;
     } catch (const std::exception& e) {
+        unsetenv("CONFIG_PATH");
+        std::remove(g_defaultSpecCfgPath.c_str());
         std::cerr << "\n!!! TEST FAILED: " << e.what() << std::endl;
         return 1;
     }
+    unsetenv("CONFIG_PATH");
+    std::remove(g_defaultSpecCfgPath.c_str());
     return 0;
 }
