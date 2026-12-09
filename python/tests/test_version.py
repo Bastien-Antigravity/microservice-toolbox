@@ -93,7 +93,10 @@ def test_fail_fast_when_version_missing(tmp_path, monkeypatch):
         get_version(caller_file=str(isolated / "main.py"))
 
 
-def test_app_config_version_integration():
+def test_app_config_version_integration(tmp_path, monkeypatch):
+    cfg_file = tmp_path / "standalone.yaml"
+    cfg_file.write_text("common:\n  name: toolbox-version-test\n", encoding="utf-8")
+    monkeypatch.setenv("CONFIG_PATH", str(cfg_file))
     cfg = load_config("standalone", input_args=[])
     assert cfg.get_version() == "0.0.1"
     assert cfg.version == "0.0.1"

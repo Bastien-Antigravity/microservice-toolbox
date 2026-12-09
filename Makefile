@@ -22,8 +22,11 @@ build-lib:
 		MINGW*|MSYS*|CYGWIN*|Windows_NT) EXT="dll" ;; \
 		*) EXT="so" ;; \
 	esac; \
+	if [ -f "fleet-ffi.lock" ]; then \
+		set -a; . ./fleet-ffi.lock; set +a; \
+	fi; \
 	ensure_lib() { \
-		repo="$$1"; lib="$$2"; pkg="$$3"; sibdir="$$4"; \
+		repo="$$1"; lib="$$2"; pkg="$$3"; sibdir="$$4"; sha="$$5"; \
 		dest="$(HOME)/.bastien/lib/$${lib}.$${EXT}"; \
 		if [ -f "$$dest" ] && [ -f "$(HOME)/.bastien/lib/$${lib}.h" ]; then \
 			echo "  [OK] $$dest already present"; \
@@ -40,19 +43,26 @@ build-lib:
 				return 0; \
 			fi; \
 		fi; \
+		if [ -z "$$sha" ]; then \
+			echo "ERROR: missing pinned SHA for $$repo in fleet-ffi.lock" >&2; \
+			exit 1; \
+		fi; \
 		tmp_dir=$$(mktemp -d); \
-		trap 'rm -rf "$$tmp_dir"' RETURN; \
-		echo "  [CI] Building $$lib from Bastien-Antigravity/$$repo (develop)..."; \
-		git clone --depth 1 -b develop "https://github.com/Bastien-Antigravity/$${repo}.git" "$$tmp_dir/$$repo"; \
-		(cd "$$tmp_dir/$$repo" && GOWORK=off go build -buildmode=c-shared -o "$$dest" "$$pkg"); \
+		trap 'rm -rf "$$tmp_dir"' EXIT; \
+		echo "  [CI] Building $$lib from Bastien-Antigravity/$$repo@$$sha..."; \
+		git init "$$tmp_dir/$$repo"; \
+		git -C "$$tmp_dir/$$repo" fetch --depth 1 "https://github.com/Bastien-Antigravity/$${repo}.git" "$$sha"; \
+		git -C "$$tmp_dir/$$repo" checkout FETCH_HEAD; \
+		(cd "$$tmp_dir/$$repo" && GOWORK=off CGO_ENABLED=1 go build -buildmode=c-shared -o "$$dest" "$$pkg"); \
 		if [ "$$OS" = "Darwin" ]; then \
 			install_name_tool -id "@rpath/$${lib}.dylib" "$$dest" 2>/dev/null || true; \
 		fi; \
 		rm -rf "$$tmp_dir"; \
+		trap - EXIT; \
 	}; \
-	ensure_lib "distributed-config" "libdistconf" "./cmd/libdistconf" "distributed-config/distconf/libdistconf"; \
-	ensure_lib "universal-logger" "libunilog" "./src/cgo_bridge" "universal-logger/libunilog"; \
-	ensure_lib "safe-socket" "libsafesocket" "./cmd/libsafesocket" "safe-socket/safesock/libsafesocket"
+	ensure_lib "distributed-config" "libdistconf" "./cmd/libdistconf" "distributed-config/distconf/libdistconf" "$$DISTRIBUTED_CONFIG_SHA"; \
+	ensure_lib "universal-logger" "libunilog" "./src/cgo_bridge" "universal-logger/libunilog" "$$UNIVERSAL_LOGGER_SHA"; \
+	ensure_lib "safe-socket" "libsafesocket" "./cmd/libsafesocket" "safe-socket/safesock/libsafesocket" "$$SAFE_SOCKET_SHA"
 
 build:
 	@echo "Building repository (version $(VERSION))..."

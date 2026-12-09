@@ -244,28 +244,75 @@ def test_should_use_client_tls():
     assert should_use_client_tls("10.0.0.5:1863", False, "remote_only") is True
 
 
-def _resolve_config_tool_path() -> str:
-    return os.path.abspath(
-        os.path.join(
-            os.path.dirname(__file__),
-            "..",
-            "..",
-            "..",
-            "distributed-config",
-            "bin",
-            "config-tool",
-        )
+def _generate_ephemeral_test_certs(cert_dir, *service_names: str) -> None:
+    """Generates self-contained ephemeral X.509 v3 CA + leaf certs via openssl (zero sibling repo deps)."""
+    ca_cnf = cert_dir / "ca.cnf"
+    ca_cnf.write_text(
+        "[req]\n"
+        "distinguished_name = dn\n"
+        "x509_extensions = v3_ca\n"
+        "prompt = no\n"
+        "[dn]\n"
+        "CN = bastien-test-ca\n"
+        "O = Bastien-Antigravity\n"
+        "[v3_ca]\n"
+        "basicConstraints = critical, CA:TRUE\n"
+        "keyUsage = critical, keyCertSign, cRLSign\n"
+        "subjectKeyIdentifier = hash\n",
+        encoding="utf-8",
     )
-
-
-def test_build_client_ssl_credentials_and_create_aio_channel(tmp_path, monkeypatch):
-    config_tool = _resolve_config_tool_path()
     subprocess.run(
-        [config_tool, "tlsgen", "--dir", str(tmp_path), "--ca", "--service", "test-client"],
+        [
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", str(cert_dir / "ca.key"),
+            "-out", str(cert_dir / "ca.crt"),
+            "-days", "1",
+            "-config", str(ca_cnf),
+        ],
         check=True,
         capture_output=True,
         text=True,
     )
+    leaf_ext = cert_dir / "leaf.ext"
+    leaf_ext.write_text(
+        "basicConstraints = CA:FALSE\n"
+        "keyUsage = critical, digitalSignature, keyEncipherment\n"
+        "extendedKeyUsage = serverAuth, clientAuth\n"
+        "subjectAltName = DNS:localhost, IP:127.0.0.1\n",
+        encoding="utf-8",
+    )
+    for service_name in service_names:
+        csr_path = cert_dir / f"{service_name}.csr"
+        subprocess.run(
+            [
+                "openssl", "req", "-newkey", "rsa:2048", "-nodes",
+                "-keyout", str(cert_dir / f"{service_name}.key"),
+                "-out", str(csr_path),
+                "-subj", f"/CN={service_name}/O=Bastien-Antigravity",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run(
+            [
+                "openssl", "x509", "-req",
+                "-in", str(csr_path),
+                "-CA", str(cert_dir / "ca.crt"),
+                "-CAkey", str(cert_dir / "ca.key"),
+                "-CAcreateserial",
+                "-out", str(cert_dir / f"{service_name}.crt"),
+                "-days", "1",
+                "-extfile", str(leaf_ext),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+
+def test_build_client_ssl_credentials_and_create_aio_channel(tmp_path, monkeypatch):
+    _generate_ephemeral_test_certs(tmp_path, "test-client")
     ca_file = str(tmp_path / "ca.crt")
     cert_file = str(tmp_path / "test-client.crt")
     key_file = str(tmp_path / "test-client.key")
@@ -554,43 +601,7 @@ def test_teleclient_x_tele_auth_metadata_and_tls_channel(monkeypatch):
 
 def test_teleclient_e2e_mtls_and_auth_metadata(tmp_path):
     """End-to-end real X.509 mTLS handshake + x-tele-auth + OpenMFE priority/order test."""
-    config_tool = _resolve_config_tool_path()
-    subprocess.run(
-        [config_tool, "tlsgen", "--dir", str(tmp_path), "--ca"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    subprocess.run(
-        [
-            config_tool,
-            "tlsgen",
-            "--dir",
-            str(tmp_path),
-            "--service",
-            "tele_remote",
-            "--hosts",
-            "127.0.0.1,localhost",
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    subprocess.run(
-        [
-            config_tool,
-            "tlsgen",
-            "--dir",
-            str(tmp_path),
-            "--service",
-            "py_client",
-            "--hosts",
-            "127.0.0.1,localhost",
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+    _generate_ephemeral_test_certs(tmp_path, "tele_remote", "py_client")
 
     ca_pem = (tmp_path / "ca.crt").read_bytes()
     srv_cert = (tmp_path / "tele_remote.crt").read_bytes()

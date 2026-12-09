@@ -6,8 +6,8 @@ github.com/Bastien-Antigravity/flexible-logger v0.0.2-0.20261207145157-aa17cb8f1
 github.com/Bastien-Antigravity/flexible-logger v0.0.2-0.20261207145157-aa17cb8f150e/go.mod h1:YFF5mFW9ZRz1BWvyu0OM4yr5Ajb9MZd3GyYhXy+kbFs=
 github.com/Bastien-Antigravity/safe-socket v0.0.2-0.20261207143113-01b0b0980b2d h1:G4BjgGBEXSbqpvGEXs7tlSYGApTMNikTyGoyjBLWGuU=
 github.com/Bastien-Antigravity/safe-socket v0.0.2-0.20261207143113-01b0b0980b2d/go.mod h1:iPjRZl46Sw1+bXc17BvuDvEn5crmC15rrc4/nqCZq3E=
-github.com/Bastien-Antigravity/universal-logger v0.0.2-0.20261207143647-dee060bc52b1 h1:mReA5AGayt3PYjb3QFYfPbd4VtLaZORgLqtmCwIHSLk=
-github.com/Bastien-Antigravity/universal-logger v0.0.2-0.20261207143647-dee060bc52b1/go.mod h1:fdPzdZfw3jZsbAEhK8I7+IJZcmipQDU0s7yTQPUaJtA=
+github.com/Bastien-Antigravity/universal-logger v0.0.2-0.20261207145244-8659b458a0d7 h1:KbPoA5ZEWqagmd9razQCww/99iL2hWN4TwVd3WplG6Q=
+github.com/Bastien-Antigravity/universal-logger v0.0.2-0.20261207145244-8659b458a0d7/go.mod h1:xs3b0I7RdErnD02uuc7yaro99imELrKT6alFiCp9NX0=
 github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=
 github.com/cespare/xxhash/v2 v2.3.0/go.mod h1:VGX0DQ3Q6kWi7AoAeZDth3/j3BFtOZR5XLFGgcrjCOs=
 github.com/colega/zeropool v0.0.0-20230505084239-6fb4a4f75381 h1:d5EKgQfRQvO97jnISfR89AiCCCJMwMFoSxUiU0OGCRU=
