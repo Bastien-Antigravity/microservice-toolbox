@@ -28,7 +28,7 @@ build-lib:
 	ensure_lib() { \
 		repo="$$1"; lib="$$2"; pkg="$$3"; sibdir="$$4"; sha="$$5"; \
 		dest="$(HOME)/.bastien/lib/$${lib}.$${EXT}"; \
-		if [ -f "$$dest" ] && [ -f "$(HOME)/.bastien/lib/$${lib}.h" ]; then \
+		if [ -f "$$dest" ] && [ -f "$(HOME)/.bastien/lib/$${lib}.h" ] && ! grep -q '\.\./\.\./src/cgo_bridge/' "$(HOME)/.bastien/lib/$${lib}.h" 2>/dev/null; then \
 			echo "  [OK] $$dest already present"; \
 			return 0; \
 		fi; \

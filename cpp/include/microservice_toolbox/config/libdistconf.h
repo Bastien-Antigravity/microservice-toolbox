@@ -25,7 +25,32 @@ extern const char *_GoStringPtr(_GoString_ s);
 
 #include <stdlib.h>
 #include <stdint.h>
-#include "../../src/cgo_bridge/helpers.h"
+#include <string.h>
+
+#ifndef HELPERS_H
+#define HELPERS_H
+
+// Standardized Error Codes
+#define DISTCONF_SUCCESS                0
+#define DISTCONF_ERR_GENERIC            1
+#define DISTCONF_ERR_INVALID_HANDLE      2
+#define DISTCONF_ERR_KEY_NOT_FOUND       3
+#define DISTCONF_ERR_VALIDATION_FAILED   4
+#define DISTCONF_ERR_NETWORK_FAILURE     5
+#define DISTCONF_ERR_DECRYPTION_FAILED   6
+#define DISTCONF_ERR_INVALID_INPUT       7
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+void set_last_error(int code, const char* err);
+const char* get_last_error(void);
+int get_last_error_code(void);
+#ifdef __cplusplus
+}
+#endif
+
+#endif
 
 // Define the callback type for C
 typedef void (*config_update_cb)(uintptr_t handle, const char* json_data);
