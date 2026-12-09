@@ -105,3 +105,5 @@ Status: Active / Ready
 - **2026-12-07 (Phase 4 Data-Plane Security)**: Added polyglot NATS auto-mTLS AppConfig resolvers (`ResolveNatsConfig` in Go `pkg/messaging` and `build_nats_config_from_app_config` in Python `microservice_toolbox.messaging`) merging `local.<svc>.tls` / `local.tls` while keeping `127.0.0.1` native dev plaintext and auto-enabling mTLS on Docker/remote hosts, with fail-fast missing-cert checks and unit tests.
 
 - **2026-12-07 (Dead-Code Pruning)**: Removed unused unexported `(*Resolver).getPrimaryInterfaceIP()` wrapper in `go/pkg/connectivity/resolver.go` (`staticcheck U1000` clean).
+
+- **2026-12-09 (Standalone CI Isolation & Commit-Pinned FFI/Python Locks)**: Added `fleet-ffi.lock` with exact 40-char library SHAs, updated `Makefile` `build-lib` to fetch pinned SHAs instead of `-b develop`, pinned `python/pyproject.toml` ecosystem Git URLs to exact 40-char SHAs, replaced sibling `../../distributed-config/bin/config-tool` calls with self-contained ephemeral X.509 v3 `openssl` cert generation in `python/tests/test_teleremote.py` and `rust/tests/test_teleremote.rs`, and added isolated `CONFIG_PATH` fixture to `python/tests/test_version.py`.

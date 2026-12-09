@@ -10,7 +10,7 @@
 // - None (Unit Test Suite).
 // -----------------------------------------------------------------------------
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -515,45 +515,101 @@ async fn test_teleclient_e2e_mtls_and_auth_metadata() {
     std::fs::create_dir_all(&cert_dir).unwrap();
     let _guard = TempCertGuard(cert_dir.clone());
 
-    let tool = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../distributed-config/bin/config-tool");
+    let ca_cnf = cert_dir.join("ca.cnf");
+    std::fs::write(
+        &ca_cnf,
+        "[req]\n\
+         distinguished_name = dn\n\
+         x509_extensions = v3_ca\n\
+         prompt = no\n\
+         [dn]\n\
+         CN = bastien-test-ca\n\
+         O = Bastien-Antigravity\n\
+         [v3_ca]\n\
+         basicConstraints = critical, CA:TRUE\n\
+         keyUsage = critical, keyCertSign, cRLSign\n\
+         subjectKeyIdentifier = hash\n",
+    )
+    .unwrap();
+    let ca_key = cert_dir.join("ca.key");
+    let ca_crt = cert_dir.join("ca.crt");
     assert!(
-        Command::new(&tool)
-            .args(["tlsgen", "--dir", &cert_dir.to_string_lossy(), "--ca"])
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        Command::new(&tool)
+        Command::new("openssl")
             .args([
-                "tlsgen",
-                "--dir",
-                &cert_dir.to_string_lossy(),
-                "--service",
-                "tele_remote",
-                "--hosts",
-                "127.0.0.1,localhost",
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                &ca_key.to_string_lossy(),
+                "-out",
+                &ca_crt.to_string_lossy(),
+                "-days",
+                "1",
+                "-config",
+                &ca_cnf.to_string_lossy(),
             ])
             .status()
             .unwrap()
             .success()
     );
-    assert!(
-        Command::new(&tool)
-            .args([
-                "tlsgen",
-                "--dir",
-                &cert_dir.to_string_lossy(),
-                "--service",
-                "test_client",
-                "--hosts",
-                "127.0.0.1,localhost",
-            ])
-            .status()
-            .unwrap()
-            .success()
-    );
+    let leaf_ext = cert_dir.join("leaf.ext");
+    std::fs::write(
+        &leaf_ext,
+        "basicConstraints = CA:FALSE\n\
+         keyUsage = critical, digitalSignature, keyEncipherment\n\
+         extendedKeyUsage = serverAuth, clientAuth\n\
+         subjectAltName = DNS:localhost, IP:127.0.0.1\n",
+    )
+    .unwrap();
+    for service_name in ["tele_remote", "test_client"] {
+        let key_path = cert_dir.join(format!("{}.key", service_name));
+        let csr_path = cert_dir.join(format!("{}.csr", service_name));
+        let crt_path = cert_dir.join(format!("{}.crt", service_name));
+        let subj = format!("/CN={}/O=Bastien-Antigravity", service_name);
+        assert!(
+            Command::new("openssl")
+                .args([
+                    "req",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-keyout",
+                    &key_path.to_string_lossy(),
+                    "-out",
+                    &csr_path.to_string_lossy(),
+                    "-subj",
+                    &subj,
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("openssl")
+                .args([
+                    "x509",
+                    "-req",
+                    "-in",
+                    &csr_path.to_string_lossy(),
+                    "-CA",
+                    &ca_crt.to_string_lossy(),
+                    "-CAkey",
+                    &ca_key.to_string_lossy(),
+                    "-CAcreateserial",
+                    "-out",
+                    &crt_path.to_string_lossy(),
+                    "-days",
+                    "1",
+                    "-extfile",
+                    &leaf_ext.to_string_lossy(),
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
 
     let ca_pem = std::fs::read(cert_dir.join("ca.crt")).unwrap();
     let server_cert = std::fs::read(cert_dir.join("tele_remote.crt")).unwrap();
