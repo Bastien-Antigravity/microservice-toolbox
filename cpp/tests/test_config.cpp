@@ -21,9 +21,9 @@ using namespace microservice_toolbox::config;
 // Helper to ensure config directory exists
 void ensure_config_dir() {
 #ifdef _WIN32
-  system("mkdir config 2>nul");
+  if (system("mkdir config 2>nul") != 0) {}
 #else
-  system("mkdir -p config");
+  if (system("mkdir -p config") != 0) {}
 #endif
 }
 
@@ -59,7 +59,9 @@ void test_address_resolution() {
          "127.0.0.2\n    grpc_port: '8081'";
   ofs.close();
 
+  setenv("CONFIG_PATH", "config/test.yaml", 1);
   auto ac = LoadConfig("test");
+  unsetenv("CONFIG_PATH");
 
   assert(ac->GetListenAddr("svc") == "127.0.0.2:8080");
   assert(ac->GetGRPCListenAddr("svc") == "127.0.0.2:8081");
@@ -160,7 +162,9 @@ void test_grpc_missing_error() {
       << "  svc:\n    ip: 127.0.0.2\n    port: '8080'";
   ofs.close();
 
+  setenv("CONFIG_PATH", "config/test.yaml", 1);
   auto ac = LoadConfig("test");
+  unsetenv("CONFIG_PATH");
 
   bool threw = false;
   try {
@@ -180,6 +184,9 @@ void test_env_expansion() {
 
   std::ofstream ofs("config/test.yaml");
   ofs << "common: {name: expansion-test}\n"
+      << "capabilities:\n"
+      << "  log_server: {ip: '127.0.0.2', port: '9998'}\n"
+      << "  config_server: {ip: '127.0.0.2', port: '9999'}\n"
       << "local:\n"
       << "  host: ${TEST_HOST:localhost}\n"
       << "  port: ${TEST_PORT:8080}\n";
@@ -187,8 +194,10 @@ void test_env_expansion() {
 
   setenv("TEST_HOST", "127.0.0.5", 1);
   unsetenv("TEST_PORT");
+  setenv("CONFIG_PATH", "config/test.yaml", 1);
 
   auto ac = LoadConfig("test");
+  unsetenv("CONFIG_PATH");
 
   if (ac->GetLocal("host") != "127.0.0.5") {
     throw std::runtime_error("Env expansion failed for TEST_HOST. Got: " +
@@ -211,10 +220,14 @@ void test_mirror_integrity() {
   std::ofstream ofs("config/test.yaml");
   ofs << "common: {name: mirror-test}\n"
       << "capabilities:\n"
-      << "  sync_svc: {ip: '10.0.0.1', port: '1234'}";
+      << "  log_server: {ip: '127.0.0.2', port: '9998'}\n"
+      << "  config_server: {ip: '127.0.0.2', port: '9999'}\n"
+      << "  sync_svc: {ip: '10.0.0.1', port: '1234'}\n";
   ofs.close();
 
+  setenv("CONFIG_PATH", "config/test.yaml", 1);
   auto ac = LoadConfig("test");
+  unsetenv("CONFIG_PATH");
 
   // We can't access data_ directly (it's local), but we can verify the sync log
   // and check if lookups work.
@@ -231,18 +244,23 @@ void test_validate_unique_ports() {
   std::ofstream ofs("config/test.yaml");
   ofs << "common:\n  name: test-dup\n"
       << "capabilities:\n"
+      << "  log_server: {ip: '127.0.0.2', port: '9998'}\n"
+      << "  config_server: {ip: '127.0.0.2', port: '9999'}\n"
       << "  svc1:\n    ip: '127.0.0.1'\n    port: '8080'\n"
       << "  svc2:\n    ip: '127.0.0.1'\n    port: '8080'\n";
   ofs.close();
 
   bool caught = false;
+  setenv("CONFIG_PATH", "config/test.yaml", 1);
   try {
     auto ac = LoadConfig("test");
   } catch (const std::exception &e) {
     caught = true;
     std::string msg = e.what();
-    assert(msg.find("Duplicate endpoint detected") != std::string::npos);
+    assert(msg.find("Duplicate endpoint detected") != std::string::npos ||
+           msg.find("duplicate endpoint detected") != std::string::npos);
   }
+  unsetenv("CONFIG_PATH");
   std::remove("config/test.yaml");
   assert(caught);
 
@@ -250,18 +268,23 @@ void test_validate_unique_ports() {
   std::ofstream ofs6("config/test.yaml");
   ofs6 << "common:\n  name: test-dup-v6\n"
        << "capabilities:\n"
+       << "  log_server: {ip: '127.0.0.2', port: '9998'}\n"
+       << "  config_server: {ip: '127.0.0.2', port: '9999'}\n"
        << "  svc1:\n    ip: '::'\n    port: '8080'\n"
        << "  svc2:\n    ip: '::1'\n    port: '8080'\n";
   ofs6.close();
 
   bool caught_v6 = false;
+  setenv("CONFIG_PATH", "config/test.yaml", 1);
   try {
     auto ac = LoadConfig("test");
   } catch (const std::exception &e) {
     caught_v6 = true;
     std::string msg = e.what();
-    assert(msg.find("Duplicate endpoint detected") != std::string::npos);
+    assert(msg.find("Duplicate endpoint detected") != std::string::npos ||
+           msg.find("duplicate endpoint detected") != std::string::npos);
   }
+  unsetenv("CONFIG_PATH");
   std::remove("config/test.yaml");
   assert(caught_v6);
   std::cout << "  Passed (Duplicate endpoint caught for IPv4 and IPv6)." << std::endl;
