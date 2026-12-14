@@ -34,7 +34,9 @@ public:
     explicit DistConfig(const std::string& profile) {
         handle_ = DistConf_New(const_cast<char*>(profile.c_str()));
         if (handle_ == 0) {
-            throw std::runtime_error("Failed to initialize DistConf with profile: " + profile);
+            std::string detail = GetLastError();
+            throw std::runtime_error("Failed to initialize DistConf with profile: " + profile +
+                                     (detail.empty() ? "" : ": " + detail));
         }
     }
 
