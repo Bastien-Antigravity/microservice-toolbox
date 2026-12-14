@@ -123,7 +123,8 @@ void test_build_spec_from_config() {
         std::ofstream ofs(brainCfgPath);
         ofs << "common:\n  name: spec-brain-test\n"
             << "capabilities:\n"
-            << "  config_server:\n    ip: '127.0.0.1'\n    port: '9999'\n    rest_port: '9998'\n"
+            << "  log_server:\n    ip: '127.0.0.2'\n    port: '19997'\n"
+            << "  config_server:\n    ip: '127.0.0.2'\n    port: '19999'\n    rest_port: '19998'\n"
             << "  squad_agent:\n    target_brain_id: ''\n"
             << "  watchdog_agent:\n    brain_id: ''\n";
     }
@@ -351,10 +352,11 @@ int main() {
     g_defaultSpecCfgPath = "/tmp/mt_cpp_spec_test_" + std::to_string(MT_TEST_GETPID()) + ".yaml";
     {
         std::ofstream ofs(g_defaultSpecCfgPath);
-        ofs << "common:\n  name: spec-unit-test\n  public_ip: '127.0.0.1'\n"
+        ofs << "common:\n  name: spec-unit-test\n  public_ip: '127.0.0.2'\n"
             << "capabilities:\n"
-            << "  config_server:\n    ip: '127.0.0.1'\n    port: '19991'\n    rest_port: '19992'\n"
-            << "  web_interface:\n    ip: '127.0.0.1'\n    port: '19993'\n";
+            << "  log_server:\n    ip: '127.0.0.2'\n    port: '19990'\n"
+            << "  config_server:\n    ip: '127.0.0.2'\n    port: '19991'\n    rest_port: '19992'\n"
+            << "  web_interface:\n    ip: '127.0.0.2'\n    port: '19993'\n";
     }
     setenv("CONFIG_PATH", g_defaultSpecCfgPath.c_str(), 1);
 

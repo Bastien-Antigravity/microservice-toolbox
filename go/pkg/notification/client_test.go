@@ -173,12 +173,12 @@ func TestNotificationClient_AppConfigResolution(t *testing.T) {
 	require.NoError(t, err)
 
 	distCfg := distributed_config.New("standalone")
-	distCfg.Capabilities = map[string]interface{}{
+	distCfg.ReplaceCapabilities(map[string]interface{}{
 		"notif_server": map[string]interface{}{
 			"grpc_ip":   host,
 			"grpc_port": port,
 		},
-	}
+	})
 	appConfig := &config.AppConfig{
 		Config: distCfg,
 	}
@@ -199,7 +199,7 @@ func TestNotificationClient_AppConfigResolution(t *testing.T) {
 
 func TestNotificationClient_MissingCapabilityFailsFast(t *testing.T) {
 	distCfg := distributed_config.New("standalone")
-	distCfg.Capabilities = map[string]interface{}{}
+	distCfg.ReplaceCapabilities(map[string]interface{}{})
 	appConfig := &config.AppConfig{
 		Config: distCfg,
 	}

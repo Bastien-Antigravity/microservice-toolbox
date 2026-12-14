@@ -128,19 +128,18 @@ func TestResolveNatsConfig_LocalPlaintextVsRemoteAutoMTLS(t *testing.T) {
 	}
 
 	// 1. Local 127.0.0.1 target with tls.enabled=false remains plaintext even when cert files exist.
+	localCore := dcore.NewConfigWithCapabilities(map[string]interface{}{
+		"nats": map[string]interface{}{
+			"ip":      "127.0.0.1",
+			"port":    "4222",
+			"servers": []string{"nats://127.0.0.1:4222"},
+			"tls":     map[string]interface{}{"enabled": false},
+		},
+	})
+	localCore.Common = dcore.CommonConfig{Name: "watchdog-agent"}
 	localAC := &toolbox_config.AppConfig{
 		Config: &distributed_config.Config{
-			Config: &dcore.Config{
-				Common: dcore.CommonConfig{Name: "watchdog-agent"},
-				Capabilities: map[string]interface{}{
-					"nats": map[string]interface{}{
-						"ip":      "127.0.0.1",
-						"port":    "4222",
-						"servers": []string{"nats://127.0.0.1:4222"},
-						"tls":     map[string]interface{}{"enabled": false},
-					},
-				},
-			},
+			Config: localCore,
 		},
 		Local: map[string]interface{}{
 			"watchdog_agent": map[string]interface{}{
@@ -159,18 +158,17 @@ func TestResolveNatsConfig_LocalPlaintextVsRemoteAutoMTLS(t *testing.T) {
 	assert.Equal(t, certPath, localCfg.TLS.CertFile)
 
 	// 2. Non-loopback Docker/Mesh target auto-activates mTLS when service-private certs exist on disk.
+	remoteCore := dcore.NewConfigWithCapabilities(map[string]interface{}{
+		"nats": map[string]interface{}{
+			"ip":      "nats-server",
+			"port":    "4222",
+			"servers": []string{"nats://nats-server:4222"},
+		},
+	})
+	remoteCore.Common = dcore.CommonConfig{Name: "watchdog-agent"}
 	remoteAC := &toolbox_config.AppConfig{
 		Config: &distributed_config.Config{
-			Config: &dcore.Config{
-				Common: dcore.CommonConfig{Name: "watchdog-agent"},
-				Capabilities: map[string]interface{}{
-					"nats": map[string]interface{}{
-						"ip":      "nats-server",
-						"port":    "4222",
-						"servers": []string{"nats://nats-server:4222"},
-					},
-				},
-			},
+			Config: remoteCore,
 		},
 		Local: map[string]interface{}{
 			"tls": map[string]interface{}{

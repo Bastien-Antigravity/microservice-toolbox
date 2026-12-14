@@ -135,7 +135,7 @@ func ConfigureFromConfig(serviceName string, appConfig *config.AppConfig) {
 	}
 	initialEnabled := rawEnabled == "" || strings.EqualFold(rawEnabled, "true")
 
-	for capName := range appConfig.Config.Capabilities {
+	for _, capName := range appConfig.Config.CapabilityNames() {
 		normCap := NormalizeServiceID(capName)
 		if addr, err := appConfig.GetListenAddr(capName); err == nil {
 			registerAddrPort(addr, normCap)

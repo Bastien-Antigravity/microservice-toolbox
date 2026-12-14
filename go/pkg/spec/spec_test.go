@@ -63,15 +63,12 @@ capabilities:
 func TestBuildSpecFromConfigValid(t *testing.T) {
 	appConfig := loadIsolatedSpecTestConfig(t)
 
-	if appConfig.Capabilities == nil {
-		appConfig.Capabilities = make(map[string]interface{})
-	}
-	appConfig.Capabilities["config_server"] = map[string]interface{}{
+	appConfig.SetCapability("config_server", map[string]interface{}{
 		"ip":        "127.0.0.1",
 		"port":      13306,
 		"grpc_port": 13307,
 		"rest_port": 13308,
-	}
+	})
 
 	base := ServiceSpec{
 		Name:        "Config Server",
@@ -258,11 +255,8 @@ func TestPublishSyncFailFast(t *testing.T) {
 
 	// 2. web_interface capability missing
 	appConfig := loadIsolatedSpecTestConfig(t)
-	if appConfig.Capabilities == nil {
-		appConfig.Capabilities = make(map[string]interface{})
-	}
-	appConfig.Capabilities["config_server"] = map[string]interface{}{"ip": "127.0.0.1", "port": 3306}
-	delete(appConfig.Capabilities, "web_interface")
+	appConfig.SetCapability("config_server", map[string]interface{}{"ip": "127.0.0.1", "port": 3306})
+	appConfig.DeleteCapability("web_interface")
 
 	err = PublishSync(context.Background(), appConfig, nil, "config_server", validBase)
 	if err == nil {
@@ -352,15 +346,12 @@ func TestServiceSpecPublishSync(t *testing.T) {
 
 func TestBuildSpecFromConfig_BrainIDResolution(t *testing.T) {
 	appConfig := loadIsolatedSpecTestConfig(t)
-	if appConfig.Capabilities == nil {
-		appConfig.Capabilities = make(map[string]interface{})
-	}
-	delete(appConfig.Capabilities, "squad_agent")
-	delete(appConfig.Capabilities, "watchdog_agent")
-	appConfig.Capabilities["config_server"] = map[string]interface{}{
+	appConfig.DeleteCapability("squad_agent")
+	appConfig.DeleteCapability("watchdog_agent")
+	appConfig.SetCapability("config_server", map[string]interface{}{
 		"ip":   "127.0.0.1",
 		"port": 13306,
-	}
+	})
 
 	validBase := ServiceSpec{
 		Name:        "Config Server",
@@ -419,9 +410,9 @@ func TestBuildSpecFromConfig_BrainIDResolution(t *testing.T) {
 	}
 
 	// 4. watchdog_agent.brain_id takes precedence over BRAIN_ID and TARGET_BRAIN_ID
-	appConfig.Capabilities["watchdog_agent"] = map[string]interface{}{
+	appConfig.SetCapability("watchdog_agent", map[string]interface{}{
 		"brain_id": "watchdog-brain",
-	}
+	})
 	specWatchdog, err := BuildSpecFromConfig(appConfig, "config_server", validBase)
 	if err != nil {
 		t.Fatalf("BuildSpecFromConfig failed: %v", err)
@@ -431,9 +422,9 @@ func TestBuildSpecFromConfig_BrainIDResolution(t *testing.T) {
 	}
 
 	// 5. squad_agent.target_brain_id takes precedence over watchdog_agent.brain_id and env vars
-	appConfig.Capabilities["squad_agent"] = map[string]interface{}{
+	appConfig.SetCapability("squad_agent", map[string]interface{}{
 		"target_brain_id": "squad-brain",
-	}
+	})
 	specSquad, err := BuildSpecFromConfig(appConfig, "config_server", validBase)
 	if err != nil {
 		t.Fatalf("BuildSpecFromConfig failed: %v", err)

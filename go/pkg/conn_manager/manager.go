@@ -395,8 +395,8 @@ func (nm *NetworkManager) ConnectCapability(capability string, mode ConnectionMo
 	}
 
 	profile := "auto"
-	if nm.AppConfig.Config != nil && nm.AppConfig.Config.Capabilities != nil {
-		if capMap, ok := nm.AppConfig.Config.Capabilities[capability].(map[string]interface{}); ok {
+	if nm.AppConfig.Config != nil && nm.AppConfig.Config.HasCapabilities() {
+		if capMap, ok := nm.AppConfig.Config.LookupCapabilityMap(capability); ok {
 			if p, ok := capMap["profile"].(string); ok && p != "" {
 				profile = p
 			}
