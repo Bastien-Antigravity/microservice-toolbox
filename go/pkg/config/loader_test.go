@@ -25,23 +25,28 @@ import (
 	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/connectivity"
 	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/logger"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestAppConfig_LoadConfigFactory(t *testing.T) {
 	yamlContent := `
 common:
   name: factory-app
+capabilities:
+  log_server:
+    ip: "127.0.0.2"
+    port: "19020"
+  config_server:
+    ip: "127.0.0.2"
+    port: "19306"
 `
 	yamlPath := filepath.Join(t.TempDir(), "test.yaml")
 	err := os.WriteFile(yamlPath, []byte(yamlContent), 0644)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	t.Setenv("CONFIG_PATH", yamlPath)
 
 	ac, err := LoadConfig("test", nil)
-	if err != nil {
-		t.Skip("Skipping: depends on distributed-config environment")
-		return
-	}
+	require.NoError(t, err)
 
 	assert.NotNil(t, ac)
 	assert.Equal(t, "test", ac.Profile)
@@ -52,6 +57,12 @@ func TestAppConfig_AddressResolution(t *testing.T) {
 common:
   name: test-app
 capabilities:
+  log_server:
+    ip: "127.0.0.2"
+    port: "19020"
+  config_server:
+    ip: "127.0.0.2"
+    port: "19306"
   test-service:
     ip: 1.2.3.4
     port: "8080"
@@ -67,14 +78,11 @@ capabilities:
 `
 	yamlPath := filepath.Join(t.TempDir(), "test.yaml")
 	err := os.WriteFile(yamlPath, []byte(yamlContent), 0644)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	t.Setenv("CONFIG_PATH", yamlPath)
 
 	ac, err := LoadConfig("test", nil)
-	if err != nil {
-		t.Skip("Skipping: depends on distributed-config environment")
-		return
-	}
+	require.NoError(t, err)
 
 	addr, err := ac.GetListenAddr("test-service")
 	assert.NoError(t, err)
@@ -143,9 +151,7 @@ func TestAppConfig_EnsurePath(t *testing.T) {
 	}
 
 	ac.ensurePath("capabilities.new-service")
-	assert.NotNil(t, ac.Capabilities["new-service"])
-
-	_, ok := ac.Capabilities["new-service"].(map[string]interface{})
+	_, ok := ac.LookupCapabilityMap("new-service")
 	assert.True(t, ok)
 }
 
@@ -181,7 +187,8 @@ capabilities:
 	assert.NotNil(t, ac)
 
 	// Verify it remains encrypted in the raw config
-	caps := ac.Config.Capabilities["db"].(map[string]interface{})
+	caps, ok := ac.Config.LookupCapabilityMap("db")
+	assert.True(t, ok)
 	assert.Equal(t, "ENC(dummy)", caps["password"])
 
 	// For the sake of this unit test, we just want to ensure DecryptSecret can be called.
@@ -330,20 +337,23 @@ func TestAppConfig_GRPCMissingReturnsError(t *testing.T) {
 	// Create config with no grpc_ip/grpc_port
 	yamlContent := `
 capabilities:
+  log_server:
+    ip: "127.0.0.2"
+    port: "19020"
+  config_server:
+    ip: "127.0.0.2"
+    port: "19306"
   svc:
     ip: 1.2.3.4
     port: "8080"
 `
 	yamlPath := filepath.Join(t.TempDir(), "test.yaml")
 	err := os.WriteFile(yamlPath, []byte(yamlContent), 0644)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	t.Setenv("CONFIG_PATH", yamlPath)
 
 	ac, err := LoadConfig("test", nil)
-	if err != nil {
-		t.Skip("Skipping: depends on distributed-config environment")
-		return
-	}
+	require.NoError(t, err)
 
 	addr, err := ac.GetGRPCListenAddr("svc")
 	assert.Error(t, err, "gRPC should return error when grpc_port is missing")
@@ -366,6 +376,12 @@ func TestAppConfig_CLIOverrideScope(t *testing.T) {
 common:
   name: my-svc
 capabilities:
+  log_server:
+    ip: "127.0.0.2"
+    port: "19020"
+  config_server:
+    ip: "127.0.0.2"
+    port: "19306"
   my-svc:
     ip: "0.0.0.0"
     port: "9000"
@@ -375,7 +391,7 @@ capabilities:
 `
 	yamlPath := filepath.Join(t.TempDir(), "test.yaml")
 	err := os.WriteFile(yamlPath, []byte(yamlContent), 0644)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	t.Setenv("CONFIG_PATH", yamlPath)
 
 	oldArgs := os.Args
@@ -383,10 +399,7 @@ capabilities:
 	os.Args = []string{"cmd", "--name", "my-svc", "--host", "10.0.0.1", "--port", "5555"}
 
 	ac, err := LoadConfig("test", nil)
-	if err != nil {
-		t.Skip("Skipping: depends on distributed-config environment")
-		return
-	}
+	require.NoError(t, err)
 
 	// Target capability (my-svc from common.name) should be overridden
 	addr, err := ac.GetListenAddr("my-svc")
@@ -404,6 +417,12 @@ func TestAppConfig_DuplicatePorts(t *testing.T) {
 common:
   name: test-app
 capabilities:
+  log_server:
+    ip: "127.0.0.2"
+    port: "19020"
+  config_server:
+    ip: "127.0.0.2"
+    port: "19306"
   svc1:
     ip: "127.0.0.1"
     port: "8080"
@@ -425,6 +444,12 @@ capabilities:
 common:
   name: test-app-v6
 capabilities:
+  log_server:
+    ip: "127.0.0.2"
+    port: "19020"
+  config_server:
+    ip: "127.0.0.2"
+    port: "19306"
   svc1:
     ip: "[::]"
     port: "8090"
@@ -520,14 +545,14 @@ func TestAppConfig_GetLocalTLSConfig(t *testing.T) {
 
 	t.Run("ignores capabilities section", func(t *testing.T) {
 		dist := distconf.New("standalone")
-		dist.Capabilities = map[string]interface{}{
+		dist.ReplaceCapabilities(map[string]interface{}{
 			"tele-remote": map[string]interface{}{
 				"tls": map[string]interface{}{
 					"cert_file": "/bad/from-capabilities.crt",
 					"key_file":  "/bad/from-capabilities.key",
 				},
 			},
-		}
+		})
 		ac := &AppConfig{Config: dist}
 
 		cfg := ac.GetLocalTLSConfig("tele-remote")
@@ -628,4 +653,42 @@ capabilities:
 	peerREST, err := peerAC.GetRESTAddr("notif_server")
 	assert.NoError(t, err)
 	assert.Equal(t, "100.64.0.22:1029", peerREST)
+}
+
+func TestAppConfig_ProductionProfileBootAgainstSeededServer_NoPortCollision(t *testing.T) {
+	yamlContent := `
+common:
+  name: web-interface
+capabilities:
+  log_server:
+    ip: "127.0.0.1"
+    port: "19020"
+  config_server:
+    ip: "127.0.0.1"
+    port: "13306"
+  web_interface:
+    ip: "127.0.0.1"
+    port: "15000"
+  rag_engine:
+    ip: "127.0.0.1"
+    port: "18090"
+`
+	yamlPath := filepath.Join(t.TempDir(), "clean.yaml")
+	require.NoError(t, os.WriteFile(yamlPath, []byte(yamlContent), 0644))
+	t.Setenv("CONFIG_PATH", yamlPath)
+
+	oldArgs := os.Args
+	defer func() { os.Args = oldArgs }()
+	os.Args = []string{"web-interface"}
+
+	ac, err := LoadConfig("standalone", nil)
+	require.NoError(t, err)
+	defer func() { _ = ac.Close() }()
+
+	// Adding a bracketed IPv6 wildcard on an already-claimed port must fail via distributed-config delegation.
+	ac.Config.SetCapability("svc1", map[string]interface{}{"ip": "[::]", "port": "18090"})
+	err = ac.ValidateUniquePorts()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "duplicate endpoint detected")
+	assert.NotContains(t, err.Error(), "[[::]]", "bracketed IPv6 host must not be double-bracketed")
 }

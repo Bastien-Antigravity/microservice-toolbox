@@ -188,7 +188,7 @@ func TestGenerateMenuJSON_WithPriorityAndOrder(t *testing.T) {
 
 func TestTeleClient_ConfigureFromAppConfig_LocalTLSAndPolicy(t *testing.T) {
 	dist := distconf.New("standalone")
-	dist.Capabilities = map[string]interface{}{
+	dist.ReplaceCapabilities(map[string]interface{}{
 		"tele_remote": map[string]interface{}{
 			"tls_enabled":      true,
 			"tls_mode":         "auto",
@@ -204,7 +204,7 @@ func TestTeleClient_ConfigureFromAppConfig_LocalTLSAndPolicy(t *testing.T) {
 				"ca_file":   "/ignored/cap-service-ca.crt",
 			},
 		},
-	}
+	})
 	ac := &toolbox_config.AppConfig{
 		Config: dist,
 		Local: map[string]interface{}{
@@ -265,13 +265,13 @@ func TestTeleClient_ConfigureFromAppConfig_LocalTLSAndPolicy(t *testing.T) {
 
 	t.Run("fail fast when DecryptSecret fails on ENC auth_token", func(t *testing.T) {
 		badDist := distconf.New("standalone")
-		badDist.Capabilities = map[string]interface{}{
+		badDist.ReplaceCapabilities(map[string]interface{}{
 			"tele_remote": map[string]interface{}{
 				"tls_enabled": "true",
 				"tls_mode":    "auto",
 				"auth_token":  "ENC(not-valid-base64-or-key)",
 			},
-		}
+		})
 		badAC := &toolbox_config.AppConfig{Config: badDist}
 		badClient := NewTeleClient("MyService", "10.0.0.5", 1863, nil)
 		err := badClient.ConfigureFromAppConfig(badAC, "my_service")

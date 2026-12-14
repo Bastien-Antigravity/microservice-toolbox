@@ -75,7 +75,10 @@ func LoadConfigWithLogger(profile string, l logger.Logger, specificFlags []strin
 
 	// Phase 1: Base Configuration (Initialize Distributed Config)
 	// This loads the base YAML and performs initial Remote Sync if necessary.
-	dConf := distributed_config.New(actualProfile)
+	dConf, err := distributed_config.NewE(actualProfile)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load distributed config for profile %s: %w", actualProfile, err)
+	}
 	if dConf == nil {
 		return nil, fmt.Errorf("failed to load distributed config for profile: %s", actualProfile)
 	}
@@ -189,9 +192,9 @@ func (ac *AppConfig) applyFileOverride(filename string) {
 	if caps, ok := raw["capabilities"].(map[string]interface{}); ok {
 		if isSeedFallback {
 			// Preserve server-synced scalar values as authoritative while hydrating any missing nested sub-maps
-			ac.Config.Capabilities = DeepMerge(caps, ac.Config.Capabilities)
+			ac.Config.MergeCapabilitiesDefaults(caps)
 		} else {
-			ac.Config.Capabilities = DeepMerge(ac.Config.Capabilities, caps)
+			ac.Config.MergeCapabilities(caps)
 		}
 	}
 	if comm, ok := raw["common"].(map[string]interface{}); ok {
@@ -227,18 +230,25 @@ func (ac *AppConfig) applyCLIOverrides(args *CLIArgs) {
 
 	if args.Host != "" || args.Port != 0 {
 		ac.ensurePath("capabilities." + target)
-		cap := ac.Config.Capabilities[target].(map[string]interface{})
+		capMap, _ := ac.Config.LookupCapabilityMap(target)
+		if capMap == nil {
+			capMap = make(map[string]interface{})
+		}
 		updates := make(map[string]string)
 		if args.Host != "" {
-			cap["ip"] = args.Host
+			capMap["ip"] = args.Host
 			updates["ip"] = args.Host
 		}
 		if args.Port != 0 {
 			portStr := fmt.Sprintf("%d", args.Port)
-			cap["port"] = portStr
+			capMap["port"] = portStr
 			updates["port"] = portStr
 		}
-		_ = ac.Config.Set(map[string]map[string]string{target: updates})
+		ac.Config.SetCapability(target, capMap)
+		if err := ac.Config.Set(map[string]map[string]string{target: updates}); err != nil {
+			// Process-local CLI overrides must still take effect locally during offline cloud boot
+			_, _ = ac.Config.SetLocalOnly(map[string]map[string]string{target: updates})
+		}
 	}
 }
 
@@ -253,24 +263,31 @@ func (ac *AppConfig) applyCLIGRPCOverrides(args *CLIArgs) {
 
 	if args.GRPCHost != "" || args.GRPCPort != 0 {
 		ac.ensurePath("capabilities." + target)
-		cap := ac.Config.Capabilities[target].(map[string]interface{})
+		capMap, _ := ac.Config.LookupCapabilityMap(target)
+		if capMap == nil {
+			capMap = make(map[string]interface{})
+		}
 		updates := make(map[string]string)
 		if args.GRPCHost != "" {
-			cap["grpc_ip"] = args.GRPCHost
+			capMap["grpc_ip"] = args.GRPCHost
 			updates["grpc_ip"] = args.GRPCHost
 		}
 		if args.GRPCPort != 0 {
 			portStr := fmt.Sprintf("%d", args.GRPCPort)
-			cap["grpc_port"] = portStr
+			capMap["grpc_port"] = portStr
 			updates["grpc_port"] = portStr
 		}
-		_ = ac.Config.Set(map[string]map[string]string{target: updates})
+		ac.Config.SetCapability(target, capMap)
+		if err := ac.Config.Set(map[string]map[string]string{target: updates}); err != nil {
+			// Process-local CLI gRPC overrides must still take effect locally during offline cloud boot
+			_, _ = ac.Config.SetLocalOnly(map[string]map[string]string{target: updates})
+		}
 	}
 }
 
 func (ac *AppConfig) ensurePath(path string) {
-	if ac.Config.Capabilities == nil {
-		ac.Config.Capabilities = make(map[string]interface{})
+	if ac.Config == nil {
+		return
 	}
 	parts := strings.Split(path, ".")
 	if len(parts) < 2 {
@@ -279,8 +296,8 @@ func (ac *AppConfig) ensurePath(path string) {
 	// Currently we only support capabilities.NAME
 	if parts[0] == "capabilities" {
 		target := parts[1]
-		if _, ok := ac.Config.Capabilities[target].(map[string]interface{}); !ok {
-			ac.Config.Capabilities[target] = make(map[string]interface{})
+		if _, ok := ac.Config.LookupCapabilityMap(target); !ok {
+			ac.Config.SetCapability(target, make(map[string]interface{}))
 		}
 	}
 }

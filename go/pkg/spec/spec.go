@@ -175,10 +175,10 @@ func ResolveMFEURL(appConfig *toolbox_config.AppConfig, rawURL string) string {
 }
 
 func resolveCapabilityString(appConfig *toolbox_config.AppConfig, capName, key string) string {
-	if appConfig == nil || appConfig.Config == nil || appConfig.Capabilities == nil {
+	if appConfig == nil || appConfig.Config == nil {
 		return ""
 	}
-	rawCap, ok := appConfig.Capabilities[capName]
+	rawCap, ok := appConfig.LookupCapabilityRaw(capName)
 	if !ok || rawCap == nil {
 		return ""
 	}

@@ -18,8 +18,6 @@ package config
 
 import (
 	"fmt"
-	"net"
-	"strconv"
 	"strings"
 
 	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/logger"
@@ -318,83 +316,11 @@ func (ac *AppConfig) GetRESTAddr(capability string) (string, error) {
 
 // -----------------------------------------------------------------------------
 
-type endpointKey struct {
-	IP   string
-	Port int
-}
-
-func normalizeIP(ip string) string {
-	ip = strings.TrimSpace(strings.Trim(ip, "[]"))
-	ip = strings.ToLower(ip)
-	if ip == "localhost" {
-		return "127.0.0.1"
-	}
-	return ip
-}
-
-func isWildcardIP(ip string) bool {
-	return ip == "0.0.0.0" || ip == "::"
-}
-
-// -----------------------------------------------------------------------------
-
 // ValidateUniquePorts enforces that no two configured ecosystem capabilities collide on the same IP:Port.
+// Delegates to distributed-config's canonical core.Config.ValidateUniquePorts implementation.
 func (ac *AppConfig) ValidateUniquePorts() error {
-	if ac.Config == nil || ac.Config.Capabilities == nil {
+	if ac == nil || ac.Config == nil {
 		return nil
 	}
-
-	seen := make(map[endpointKey]string)
-
-	checkAndAdd := func(addr, desc string) error {
-		if addr == "" {
-			return nil
-		}
-		var ip, portStr string
-		if h, p, err := net.SplitHostPort(addr); err == nil {
-			ip = h
-			portStr = p
-		} else {
-			idx := strings.LastIndex(addr, ":")
-			if idx == -1 {
-				return nil
-			}
-			ip = addr[:idx]
-			portStr = addr[idx+1:]
-		}
-		port, err := strconv.Atoi(strings.TrimSpace(portStr))
-		if err != nil || port <= 0 {
-			return nil
-		}
-
-		nip := normalizeIP(ip)
-		for seenKey, seenDesc := range seen {
-			if seenKey.Port == port {
-				if nip == seenKey.IP || isWildcardIP(nip) || isWildcardIP(seenKey.IP) {
-					return fmt.Errorf("duplicate endpoint detected: %s:%d for %s conflicts with %s:%d for %s", ip, port, desc, seenKey.IP, seenKey.Port, seenDesc)
-				}
-			}
-		}
-		seen[endpointKey{IP: nip, Port: port}] = desc
-		return nil
-	}
-
-	for capName := range ac.Config.Capabilities {
-		if addr, err := ac.GetListenAddr(capName); err == nil {
-			if err := checkAndAdd(addr, fmt.Sprintf("%s (TCP)", capName)); err != nil {
-				return err
-			}
-		}
-		if addr, err := ac.GetGRPCListenAddr(capName); err == nil {
-			if err := checkAndAdd(addr, fmt.Sprintf("%s (gRPC)", capName)); err != nil {
-				return err
-			}
-		}
-		if addr, err := ac.GetRESTAddr(capName); err == nil {
-			if err := checkAndAdd(addr, fmt.Sprintf("%s (REST)", capName)); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return ac.Config.ValidateUniquePorts()
 }

@@ -89,7 +89,7 @@ func newIsolatedTestDistConf(t *testing.T, caps map[string]interface{}) *distrib
 	}
 	t.Setenv("CONFIG_PATH", tmpPath)
 	dConf := distributed_config.New("standalone")
-	dConf.Capabilities = caps
+	dConf.ReplaceCapabilities(caps)
 	return dConf
 }
 
@@ -312,11 +312,11 @@ func TestRealWorld_DynamicFailover_And_3TryReload(t *testing.T) {
 	time.Sleep(10 * time.Millisecond)
 
 	// 7. Update AppConfig capability to point to Server 2 (simulating config-server dynamic capability update / self-registration)
-	dConf.Capabilities["trade-engine"] = map[string]interface{}{
+	dConf.SetCapability("trade-engine", map[string]interface{}{
 		"ip":      "127.0.0.1",
 		"port":    server2Port,
 		"profile": "tcp",
-	}
+	})
 
 	// 8. Write payload 2 to the same ManagedConnection.
 	// Since Server 1 is dead, the write fails and triggers hot-path recovery:

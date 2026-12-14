@@ -62,8 +62,11 @@ def test_app_config_loading_and_addresses(tmp_path):
         os.chdir(old_cwd)
 
 
-def test_app_config_missing_file():
+def test_app_config_missing_file(tmp_path, monkeypatch):
     """Verify FileNotFoundError on missing profile (no bridge fallback)."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CONFIG_PATH", raising=False)
+    monkeypatch.delenv("SHARED_CONFIG_PATH", raising=False)
     with pytest.raises(FileNotFoundError):
         load_config("non-existent-profile", input_args=[])
 
