@@ -103,7 +103,7 @@ The `conn_manager` provides polyglot connection resilience (Go, Python, Rust, C+
 #### Lock-Free Atomic Endpoint Pointer Architecture
 - **Immutable Precalculated `Endpoint`**: Target coordinates (`IP`, `Port`, `PublicIP`, `Profile`, and `Address`) are encapsulated into an immutable `Endpoint` pointer structure constructed once on the cold path.
 - **Zero Hot-Path Overhead & Paranoia**: Eliminates all defensive nil-checks (`if mc.publicIP != nil`), string formatting (`fmt.Sprintf`), and string trims on hot paths.
-- **Lock-Free Hot-Path Execution**: Active transmission loops (`Write()`, `send()`, coordinate reads) load endpoints and sockets via atomic pointer loads (`atomic.Pointer[Endpoint]` and `atomic.Pointer[io.WriteCloser]` in Go, `std::shared_ptr<const Endpoint>` in C++, GIL-atomic reference assignment in Python, `Arc<RwLock<Endpoint>>` in Rust) with **zero mutex locks** on active paths.
+- **Low-Contention Hot-Path Execution**: Active transmission loops (`Write()`, `send()`, coordinate reads) load endpoints and sockets via lock-free atomic pointers in Go (`atomic.Pointer[Endpoint]` and `atomic.Pointer[io.WriteCloser]`) and C++ (`std::atomic_load` on `std::shared_ptr<const Endpoint>`), GIL-atomic reference reads in Python, and shared reader locks (`Arc<RwLock<Endpoint>>`) in Rust.
 
 #### Direct `AppConfig` Resolution on Reconnect
 - When an active connection drops or fails, `ManagedConnection` clears the severed socket via `CompareAndSwap` and initiates reconnection with exponential backoff and randomized jitter.

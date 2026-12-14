@@ -3,10 +3,10 @@ microservice: microservice-toolbox
 type: session-state
 status: active
 tags:
-  - '#service/microservice-toolbox'
-  - '#type/session-state'
-  - '#state/active'
-  - '#zone/3-fleet'
+- '#service/microservice-toolbox'
+- '#type/session-state'
+- '#state/active'
+- '#zone/3-fleet'
 ---
 
 # AI Session State: microservice-toolbox
@@ -114,3 +114,12 @@ Status: Active / Ready
   - Migrated `go/pkg/config/loader.go` to `distributed_config.NewE()`, added explicit `SetLocalOnly()` fallback in `applyCLIOverrides` / `applyCLIGRPCOverrides` when offline cloud boot rejects remote `Set()`, and deduplicated `AppConfig.ValidateUniquePorts()` (`go/pkg/config/accessors.go`) to delegate directly to `distributed-config`'s canonical `core.Config.ValidateUniquePorts()`.
   - Isolated `go/pkg/config/loader_test.go` (`127.0.0.2:19306` / `19020`, removing 4 silent `t.Skip` guards), `cpp/tests/test_spec.cpp`, and `python/tests/test_config.py` (`monkeypatch.chdir(tmp_path)`).
   - Verified: Go (`go test -race ./go/...`), Python (`101/101`), Rust (`cargo test`), C++ (`make test`), and `validate-compliance --strict-imports --strict-lean` (`ALL CLEAR`).
+
+
+---
+
+## 2026-12-14 (UTC) — Code-vs-Documentation Parity & Zero-Overclaim Alignment (Mission: `CODE-DOC-PARITY-2026-12-14`)
+- **Role**: `DocMaintainer` / `Sentinel` / `FleetCommander`
+- **Summary**: Aligned `README.md`, `AGENTS.md`, and `quick-overview/Features-Behavior.md` with actual implementation truth:
+  - Removed the `"100% lock-free ... Arc<RwLock<...>>"` overclaim in `conn_manager` documentation (accurately separating lock-free atomic loads in Go/C++, GIL-atomic reads in Python, and `Arc<RwLock<...>>` read locks in Rust).
+  - Updated `README.md` to reflect `distributed_config.NewE`, `(IP, Port)` uniqueness validation across Go/Python/Rust/C++, C++ `UnmarshalLocal` support (VBA `GetLocal`), and C++ CI coverage under `master-ci.yml@develop`.

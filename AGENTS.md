@@ -1,4 +1,13 @@
-# AGENTS.md: microservice-toolbox
+---
+microservice: obsidian-brain
+type: note
+status: active
+tags:
+- '#service/obsidian-brain'
+- '#type/note'
+- '#state/active'
+- '#zone/3-fleet'
+---# AGENTS.md: microservice-toolbox
 
 ## Service Mission & Architecture Role
 `microservice-toolbox` is the canonical, cross-language developer framework and facade for the Bastien-Antigravity ecosystem. It standardizes service initialization (`BootstrapService`), configuration loading (wrapping `distributed-config`), logging setup (wrapping `universal-logger`), lifecycle management, and inter-service client connectivity across Go, Python, Rust, C++, and VBA.
@@ -53,7 +62,7 @@ cd cpp && make test
 7. **L1 Resilience, Connectivity & Self-Healing Contract**:
    - All inter-service connections must leverage `conn_manager`, `teleremote`, or `messaging` with infinite retries (`MaxRetries: -1` in `NewCriticalStrategy`) and exponential backoff with randomized jitter (`GetNextDelay`). Infinite retry is a design requirement for autonomous recovery.
    - **Unified NetworkManager & AppConfig Binding**: Initialize `NetworkManager` via `NewNetworkManager(appConfig, logger)` (Go), `new_network_manager(app_config, logger)` (Python), `NetworkManager::New(app_config, logger)` (C++), or `new_network_manager(app_config, logger)` (Rust). Call `ConnectCapability(cap, mode)` to bind capability resolution directly to `AppConfig`.
-   - **Lock-Free Atomic Endpoint Pointer Architecture**: Destination coordinates (`IP`, `Port`, `PublicIP`, `Profile`, `Address`) are encapsulated into an immutable `Endpoint` pointer structure constructed once on the cold path. The hot path (`Write()`, `send()`, endpoint reads) is 100% lock-free via atomic pointer loads (`atomic.Pointer[Endpoint]` and `atomic.Pointer[io.WriteCloser]` with `CompareAndSwap` in Go, `std::atomic_load`/`std::atomic_store` on `shared_ptr<const Endpoint>` in C++, GIL-atomic reference assignment in Python, `Arc<RwLock<Arc<Endpoint>>>` in Rust) with zero defensive nil checks and zero local temporary variable unpacking.
+   - **Atomic Endpoint Pointer Architecture**: Destination coordinates (`IP`, `Port`, `PublicIP`, `Profile`, `Address`) are encapsulated into an immutable `Endpoint` pointer structure constructed once on the cold path. The hot path (`Write()`, `send()`, endpoint reads) uses lock-free atomic loads in Go (`atomic.Pointer[Endpoint]` and `atomic.Pointer[io.WriteCloser]` with `CompareAndSwap`) and C++ (`std::atomic_load`/`std::atomic_store` on `shared_ptr<const Endpoint>`), GIL-atomic reference assignment in Python, and reader-writer locks (`Arc<RwLock<Arc<Endpoint>>>`) in Rust — with zero defensive nil checks and zero local temporary variable unpacking.
    - **Direct `AppConfig` Resolution on Reconnect**: On severed sockets, `ManagedConnection` resolves the target capability directly from `AppConfig` (`LiveConfig` atomic pointer updated automatically by `config-server` broadcasts). If the target service restarted on a new port or a fallback registered its address, `ManagedConnection` atomically swaps its `Endpoint` pointer and reconnects immediately without requiring microservice restarts.
    - Non-blocking execution (`ModeNonBlocking`) is mandatory for peripheral discovery and registration hooks (such as OpenMFE) so microservice boot never hangs on offline downstream dependencies.
    - Address resolution must utilize `connectivity.Resolver` / `appConfig.GetListenAddr(...)`, which preserves the IP, hostname, and port configured in `AppConfig` verbatim (failing fast if empty) and never rewrites configured addresses to `0.0.0.0`. Inside Docker (`DOCKER_ENV=true`), `config` CLI Docker Guard ignores `--host`/`--port`/`--grpc_host`/`--grpc_port` flags so container YAML DNS config is preserved.

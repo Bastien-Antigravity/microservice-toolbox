@@ -29,7 +29,7 @@ The `microservice-toolbox` provides common operational patterns for the Bastien-
 ## Core Features
 
 ### 1. Smart Configuration Loader
-Implements the fleet's single authoritative configuration contract (wrapping `distributed-config`, with zero silent hardcoded capability fallbacks):
+Implements the fleet's single authoritative configuration contract (wrapping `distributed-config` via `distributed_config.NewE` in Go and `libdistconf` FFI across Python/Rust/C++/VBA, with zero silent hardcoded capability fallbacks and strict cold-path `(IP, Port)` uniqueness enforcement — Go delegates `ValidateUniquePorts()` directly to `distributed-config`, while Python/Rust/C++ combine `libdistconf` validation with post-CLI `validate_unique_ports` checks):
 1.  **Command Line Overrides** (`--key`, `--host`, `--port`, `--grpc_host`, `--grpc_port`, `--conf`): Highest priority on native hosts; network flags are suppressed inside containers (`DOCKER_ENV=true`) by the **CLI Docker Guard**.
 2.  **Explicit Config Path Overrides** (`CONFIG_PATH`, `SHARED_CONFIG_PATH`): Direct file or directory pointer to the authoritative YAML profile (fails fast if an explicit `CONFIG_PATH` does not exist).
 3.  **Local YAML Static Profile & `${VAR:default}` Expansion** (`<profile>.yaml` / `standalone.yaml`): Authoritative source for static `common`, `capabilities`, and non-shared `local:` settings (re-applied over static sections via `applyFileOverride` in non-standalone modes), with OS environment variable expansion (`${VAR:default}`, `BASTIEN_PRIVATE_KEY_PATH`).
@@ -40,7 +40,7 @@ Implements the fleet's single authoritative configuration contract (wrapping `di
 
 ### 2. Local Configuration Namespace (`Local`)
 Every implementation supports the `local:` YAML section for service-specific settings that are **never** synchronized to the fleet.
-- **Go/Python/Rust**: Support `UnmarshalLocal()` to map settings directly to language-native structures.
+- **Go/Python/Rust/C++**: Support `UnmarshalLocal()` to map settings directly to language-native structures (VBA exposes `GetLocal(key)`).
 - **Error Transparency (v0.0.1+)**: All toolboxes support raw error pass-through via the `GetLastError()` API.
 
 ### 3. RSA Secret Management (v0.0.1+)
@@ -179,7 +179,7 @@ chmod +x integration/run_tests.sh
 
 ### CI/CD
 All pull requests and pushes to `main` or `develop` are automatically validated via GitHub Actions in `.github/workflows/ci.yml`. This includes:
-- Parallel Test & Linting for Go, Python, and Rust.
+- Parallel Test & Linting for Go, Python, Rust, and C++ (delegated to centralized `master-ci.yml@develop`).
 - Execution of the cross-language integration suite.
 
 ## Security Best Practices
