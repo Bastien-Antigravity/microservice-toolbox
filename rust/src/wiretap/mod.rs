@@ -1,16 +1,17 @@
 // -----------------------------------------------------------------------------
 // ESSENTIAL PROCESS:
-// High-performance, lock-free WireTap transport telemetry engine for Rust.
-// Aggregates inter-service and external network connections and segregated
-// information channels with cache-line padded atomics and branch-free power-of-two sampling.
-// Periodically flushes snapshots to web-interface topology hub and syncs toggle state.
+// High-performance WireTap transport telemetry engine for Rust using RwLock-backed
+// bounded registries and cache-line aligned atomic counters. Aggregates inter-service
+// and external network connections, enforces cardinality bounds, isolates per-reporter
+// remote snapshots with TTL expiration, and flushes to web-interface with M2M auth.
 //
 // DATA FLOW:
 // Hot path packet -> relaxed atomic check -> bitmask sampling -> relaxed fetch_add -> background HTTP flush
 //
 // KEY PARAMETERS:
 // - ENABLED: AtomicBool global switch (default true, configurable via AppConfig).
-// - CACHE_LINE: 64 bytes cache-line alignment to eliminate False Sharing.
+// - MAX_EDGES / MAX_CHANNELS_PER_EDGE: Hard cardinality bounds with _overflow bucket.
+// - REPORTER_TTL_MS: Stale remote reporter expiration window (default 15s).
 // -----------------------------------------------------------------------------
 
 use crate::config::loader::AppConfig;
@@ -19,14 +20,15 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Once, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub mod models;
 pub use models::{
-    AtomicChannelEntry, AtomicEdgeEntry, ChannelMetric, EdgeReport, IngestPayload, IngestResponse,
-    MAX_PAYLOAD_SUMMARY_BYTES, sanitize_payload_summary,
+    AtomicChannelEntry, AtomicEdgeEntry, ChannelMetric, DEFAULT_REPORTER_TTL_MS, EdgeReport,
+    IngestPayload, IngestResponse, MAX_CHANNELS_PER_EDGE, MAX_EDGES, MAX_PAYLOAD_SUMMARY_BYTES,
+    OVERFLOW_CHANNEL_NAME, sanitize_payload_summary,
 };
 
 // -----------------------------------------------------------------------------
@@ -35,6 +37,40 @@ pub use models::{
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static REPORTER_ONCE: Once = Once::new();
+static REPORTER_TTL_MS: AtomicI64 = AtomicI64::new(DEFAULT_REPORTER_TTL_MS);
+
+struct RemoteReporterState {
+    last_seen_ms: i64,
+    edges: Vec<EdgeReport>,
+}
+
+fn get_remote_reporters() -> &'static RwLock<HashMap<String, RemoteReporterState>> {
+    static REMOTES: OnceLock<RwLock<HashMap<String, RemoteReporterState>>> = OnceLock::new();
+    REMOTES.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn get_auth_token_lock() -> &'static RwLock<String> {
+    static AUTH_TOKEN: OnceLock<RwLock<String>> = OnceLock::new();
+    AUTH_TOKEN.get_or_init(|| RwLock::new(String::new()))
+}
+
+pub fn set_reporter_ttl(ttl: Duration) {
+    let ms = ttl.as_millis() as i64;
+    REPORTER_TTL_MS.store(ms.max(0), Ordering::Relaxed);
+}
+
+pub fn set_auth_token(token: &str) {
+    if let Ok(mut lock) = get_auth_token_lock().write() {
+        *lock = token.trim().to_string();
+    }
+}
+
+pub fn get_auth_token() -> String {
+    get_auth_token_lock()
+        .read()
+        .map(|l| l.clone())
+        .unwrap_or_default()
+}
 
 thread_local! {
     static SAMPLE_COUNTER: Cell<u32> = const { Cell::new(0) };
@@ -160,6 +196,28 @@ pub fn configure_from_config(service_name: &str, app_config: &AppConfig) {
         }
     }
 
+    let raw_tok = app_config
+        .get_local("wiretap_token")
+        .map(yaml_scalar_to_string)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("BASTIEN_M2M_TOKEN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
+    if !raw_tok.is_empty() {
+        let resolved = if raw_tok.starts_with("ENC(") {
+            app_config.decrypt_secret(&raw_tok).unwrap_or_default()
+        } else {
+            raw_tok
+        };
+        if !resolved.is_empty() {
+            set_auth_token(&resolved);
+        }
+    }
+
     if get_local_service() != "web_interface" {
         REPORTER_ONCE.call_once(|| {
             let _ = std::thread::Builder::new()
@@ -171,10 +229,11 @@ pub fn configure_from_config(service_name: &str, app_config: &AppConfig) {
 
 fn post_ingest_once(hub_url: &str, body_json: &str) -> Option<IngestResponse> {
     let trimmed = hub_url.trim().trim_end_matches('/');
-    let rest = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .unwrap_or(trimmed);
+    if trimmed.to_ascii_lowercase().starts_with("https://") {
+        // Explicit security policy: refuse silent HTTPS -> plaintext TCP downgrade.
+        return None;
+    }
+    let rest = trimmed.strip_prefix("http://").unwrap_or(trimmed);
     let (host_port, base_path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, ""),
@@ -184,10 +243,18 @@ fn post_ingest_once(hub_url: &str, body_json: &str) -> Option<IngestResponse> {
     }
 
     let path = format!("{}/api/v1/system/wiretap/ingest", base_path.trim_end_matches('/'));
+    let auth_tok = get_auth_token();
+    let auth_hdr = if auth_tok.is_empty() {
+        String::new()
+    } else {
+        format!("Authorization: Bearer {}\r\n", auth_tok)
+    };
     let request = format!(
-        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nX-Bastien-Service: {}\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
         path,
         host_port,
+        get_local_service(),
+        auth_hdr,
         body_json.len(),
         body_json
     );
@@ -211,7 +278,11 @@ fn reporter_loop() {
             continue;
         }
 
-        let current_edges = if is_enabled() { snapshot() } else { Vec::new() };
+        let current_edges = if is_enabled() {
+            local_edges_snapshot()
+        } else {
+            Vec::new()
+        };
         let payload = IngestPayload {
             reporter: get_local_service(),
             timestamp: chrono::Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
@@ -335,17 +406,30 @@ pub fn record_event_with_conn_delta(
         } else {
             drop(read_guard);
             let mut write_guard = registry.write().unwrap();
-            write_guard
-                .entry(edge_key)
-                .or_insert_with(|| {
-                    Arc::new(AtomicEdgeEntry::new(
-                        src_norm,
-                        tgt_norm,
-                        proto_upper,
-                        frame_format.to_string(),
-                    ))
-                })
-                .clone()
+            if let Some(edge) = write_guard.get(&edge_key) {
+                edge.clone()
+            } else {
+                if write_guard.len() >= MAX_EDGES {
+                    let oldest_inactive = write_guard
+                        .iter()
+                        .filter(|(_, e)| e.active_conns.load(Ordering::Relaxed) == 0)
+                        .min_by_key(|(_, e)| e.last_seen_ms.load(Ordering::Relaxed))
+                        .map(|(k, _)| k.clone());
+                    if let Some(evict_key) = oldest_inactive {
+                        write_guard.remove(&evict_key);
+                    } else {
+                        return;
+                    }
+                }
+                let created = Arc::new(AtomicEdgeEntry::new(
+                    src_norm,
+                    tgt_norm,
+                    proto_upper,
+                    frame_format.to_string(),
+                ));
+                write_guard.insert(edge_key, created.clone());
+                created
+            }
         }
     };
 
@@ -393,11 +477,16 @@ pub fn record_event_with_conn_delta(
         } else {
             drop(ch_read);
             let mut ch_write = edge_arc.channels.write().unwrap();
+            let effective_ch = if !ch_write.contains_key(&ch_name) && ch_write.len() >= MAX_CHANNELS_PER_EDGE {
+                OVERFLOW_CHANNEL_NAME.to_string()
+            } else {
+                ch_name
+            };
             ch_write
-                .entry(ch_name.clone())
+                .entry(effective_ch.clone())
                 .or_insert_with(|| {
                     Arc::new(AtomicChannelEntry::new(
-                        ch_name,
+                        effective_ch,
                         cat_name.to_string(),
                         dir_name.to_string(),
                     ))
@@ -410,7 +499,7 @@ pub fn record_event_with_conn_delta(
 }
 
 // -----------------------------------------------------------------------------
-// Snapshot Generation & Merge
+// Snapshot Generation & Per-Reporter Aggregation
 // -----------------------------------------------------------------------------
 
 fn format_iso(ms: i64) -> String {
@@ -425,7 +514,7 @@ fn format_iso(ms: i64) -> String {
     }
 }
 
-pub fn snapshot() -> Vec<EdgeReport> {
+fn local_edges_snapshot() -> Vec<EdgeReport> {
     let registry = get_edges_registry();
     let read_guard = registry.read().unwrap();
     let mut reports = Vec::with_capacity(read_guard.len());
@@ -480,6 +569,139 @@ pub fn snapshot() -> Vec<EdgeReport> {
         });
     }
 
+    reports
+}
+
+struct ChAccum {
+    metric: ChannelMetric,
+    lat_weight: u64,
+    lat_sum: f64,
+}
+
+struct EdgeAccum {
+    report: EdgeReport,
+    channels: HashMap<String, ChAccum>,
+}
+
+fn merge_batch_into(merged: &mut HashMap<String, EdgeAccum>, batch: &[EdgeReport]) {
+    for rep in batch {
+        let key = format!("{}|{}|{}", rep.source, rep.target, rep.protocol);
+        let acc = merged.entry(key).or_insert_with(|| EdgeAccum {
+            report: EdgeReport {
+                source: rep.source.clone(),
+                target: rep.target.clone(),
+                protocol: rep.protocol.clone(),
+                framing: rep.framing.clone(),
+                active_conns: 0,
+                total_frames: 0,
+                total_bytes: 0,
+                total_errors: 0,
+                last_seen: rep.last_seen.clone(),
+                is_external: rep.is_external,
+                channels: Vec::new(),
+            },
+            channels: HashMap::new(),
+        });
+
+        if !rep.framing.is_empty() && (acc.report.framing.is_empty() || acc.report.framing == "raw") {
+            acc.report.framing = rep.framing.clone();
+        }
+        if rep.is_external {
+            acc.report.is_external = true;
+        }
+        if rep.active_conns > 0 {
+            acc.report.active_conns += rep.active_conns;
+        }
+        acc.report.total_frames += rep.total_frames;
+        acc.report.total_bytes += rep.total_bytes;
+        acc.report.total_errors += rep.total_errors;
+        if rep.last_seen > acc.report.last_seen {
+            acc.report.last_seen = rep.last_seen.clone();
+        }
+
+        for ch in &rep.channels {
+            if ch.channel.is_empty() {
+                continue;
+            }
+            let non_overflow_count = acc.channels.len()
+                - usize::from(acc.channels.contains_key(OVERFLOW_CHANNEL_NAME));
+            let effective_ch = if ch.channel != OVERFLOW_CHANNEL_NAME
+                && !acc.channels.contains_key(&ch.channel)
+                && non_overflow_count >= MAX_CHANNELS_PER_EDGE
+            {
+                OVERFLOW_CHANNEL_NAME.to_string()
+            } else {
+                ch.channel.clone()
+            };
+            let c_acc = acc.channels.entry(effective_ch.clone()).or_insert_with(|| ChAccum {
+                metric: ChannelMetric {
+                    channel: effective_ch,
+                    category: ch.category.clone(),
+                    direction: ch.direction.clone(),
+                    frames: 0,
+                    bytes: 0,
+                    errors: 0,
+                    avg_latency_ms: 0.0,
+                    last_seen: ch.last_seen.clone(),
+                    last_payload: ch.last_payload.clone(),
+                },
+                lat_weight: 0,
+                lat_sum: 0.0,
+            });
+            c_acc.metric.frames += ch.frames;
+            c_acc.metric.bytes += ch.bytes;
+            c_acc.metric.errors += ch.errors;
+            if ch.avg_latency_ms > 0.0 {
+                let w = if ch.frames > 0 { ch.frames } else { 1 };
+                c_acc.lat_sum += ch.avg_latency_ms * (w as f64);
+                c_acc.lat_weight += w;
+            }
+            if ch.last_seen >= c_acc.metric.last_seen {
+                if !ch.last_seen.is_empty() {
+                    c_acc.metric.last_seen = ch.last_seen.clone();
+                }
+                if ch.last_payload.as_deref().is_some_and(|p| !p.is_empty()) {
+                    c_acc.metric.last_payload = ch.last_payload.clone();
+                }
+            }
+        }
+    }
+}
+
+pub fn snapshot() -> Vec<EdgeReport> {
+    let mut merged: HashMap<String, EdgeAccum> = HashMap::new();
+    let local = local_edges_snapshot();
+    merge_batch_into(&mut merged, &local);
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let ttl_ms = REPORTER_TTL_MS.load(Ordering::Relaxed);
+
+    if let Ok(remotes) = get_remote_reporters().read() {
+        for st in remotes.values() {
+            if ttl_ms > 0 && now_ms - st.last_seen_ms > ttl_ms {
+                continue;
+            }
+            merge_batch_into(&mut merged, &st.edges);
+        }
+    }
+
+    let mut reports = Vec::with_capacity(merged.len());
+    for (_, mut acc) in merged {
+        let mut ch_list = Vec::with_capacity(acc.channels.len());
+        for (_, mut c_acc) in acc.channels {
+            if c_acc.lat_weight > 0 {
+                c_acc.metric.avg_latency_ms = c_acc.lat_sum / (c_acc.lat_weight as f64);
+            }
+            ch_list.push(c_acc.metric);
+        }
+        ch_list.sort_by(|a, b| a.channel.cmp(&b.channel));
+        acc.report.channels = ch_list;
+        reports.push(acc.report);
+    }
+
     reports.sort_by(|a, b| {
         a.source
             .cmp(&b.source)
@@ -490,7 +712,136 @@ pub fn snapshot() -> Vec<EdgeReport> {
     reports
 }
 
-/// Merges a batch of remote EdgeReports pushed from a microservice into the local store.
+fn normalize_remote_edges(incoming: &[EdgeReport], now_ms: i64) -> Vec<EdgeReport> {
+    let now_iso = format_iso(now_ms);
+    let mut normalized = Vec::with_capacity(incoming.len().min(MAX_EDGES));
+
+    for rep in incoming {
+        if normalized.len() >= MAX_EDGES {
+            break;
+        }
+        let src_norm = normalize_service_id(&rep.source);
+        let tgt_norm = normalize_service_id(&rep.target);
+        let proto_upper = rep.protocol.trim().to_uppercase();
+        if src_norm.is_empty() || tgt_norm.is_empty() || proto_upper.is_empty() {
+            continue;
+        }
+        let framing = if rep.framing.is_empty() {
+            "raw".to_string()
+        } else {
+            rep.framing.clone()
+        };
+        let active_conns = rep.active_conns.max(0);
+        let edge_last_seen = if rep.last_seen.is_empty() {
+            now_iso.clone()
+        } else {
+            rep.last_seen.clone()
+        };
+
+        let mut ch_map: HashMap<String, ChannelMetric> = HashMap::new();
+        for ch in &rep.channels {
+            if ch.channel.is_empty() {
+                continue;
+            }
+            let ch_name = if !ch_map.contains_key(&ch.channel) && ch_map.len() >= MAX_CHANNELS_PER_EDGE {
+                OVERFLOW_CHANNEL_NAME.to_string()
+            } else {
+                ch.channel.clone()
+            };
+            let sanitized_payload = ch
+                .last_payload
+                .as_deref()
+                .filter(|p| !p.is_empty())
+                .map(sanitize_payload_summary);
+            let ch_last_seen = if ch.last_seen.is_empty() {
+                now_iso.clone()
+            } else {
+                ch.last_seen.clone()
+            };
+            if let Some(existing) = ch_map.get_mut(&ch_name) {
+                existing.frames += ch.frames;
+                existing.bytes += ch.bytes;
+                existing.errors += ch.errors;
+                if ch.avg_latency_ms > 0.0 {
+                    existing.avg_latency_ms = ch.avg_latency_ms;
+                }
+                existing.last_seen = ch_last_seen;
+                if sanitized_payload.is_some() {
+                    existing.last_payload = sanitized_payload;
+                }
+            } else {
+                ch_map.insert(
+                    ch_name.clone(),
+                    ChannelMetric {
+                        channel: ch_name,
+                        category: ch.category.clone(),
+                        direction: ch.direction.clone(),
+                        frames: ch.frames,
+                        bytes: ch.bytes,
+                        errors: ch.errors,
+                        avg_latency_ms: ch.avg_latency_ms,
+                        last_seen: ch_last_seen,
+                        last_payload: sanitized_payload,
+                    },
+                );
+            }
+        }
+        let mut ch_list: Vec<ChannelMetric> = ch_map.into_values().collect();
+        ch_list.sort_by(|a, b| a.channel.cmp(&b.channel));
+
+        normalized.push(EdgeReport {
+            source: src_norm,
+            target: tgt_norm,
+            protocol: proto_upper,
+            framing,
+            active_conns,
+            total_frames: rep.total_frames,
+            total_bytes: rep.total_bytes,
+            total_errors: rep.total_errors,
+            last_seen: edge_last_seen,
+            is_external: rep.is_external,
+            channels: ch_list,
+        });
+    }
+    normalized
+}
+
+/// Replaces the authoritative snapshot for a single reporting process instance.
+pub fn merge_remote_payload(payload: IngestPayload) {
+    if !is_enabled() {
+        return;
+    }
+    let reporter = {
+        let norm = normalize_service_id(&payload.reporter);
+        if norm.is_empty() {
+            "_legacy_remote".to_string()
+        } else {
+            norm
+        }
+    };
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let normalized = normalize_remote_edges(&payload.edges, now_ms);
+    let ttl_ms = REPORTER_TTL_MS.load(Ordering::Relaxed);
+
+    if let Ok(mut remotes) = get_remote_reporters().write() {
+        if ttl_ms > 0 {
+            remotes.retain(|_, st| now_ms - st.last_seen_ms <= ttl_ms);
+        }
+        remotes.insert(
+            reporter,
+            RemoteReporterState {
+                last_seen_ms: now_ms,
+                edges: normalized,
+            },
+        );
+    }
+}
+
+/// Merges a batch of remote EdgeReports pushed from an anonymous remote caller into
+/// the "_legacy_remote" bucket, upserting each edge key faithfully (including active_conns == 0).
 pub fn merge_remote_snapshot(incoming: &[EdgeReport]) {
     if !is_enabled() {
         return;
@@ -499,108 +850,26 @@ pub fn merge_remote_snapshot(incoming: &[EdgeReport]) {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
+    let normalized = normalize_remote_edges(incoming, now_ms);
 
-    for rep in incoming {
-        let src_norm = normalize_service_id(&rep.source);
-        let tgt_norm = normalize_service_id(&rep.target);
-        let proto_upper = rep.protocol.trim().to_uppercase();
-        if src_norm.is_empty() || tgt_norm.is_empty() || proto_upper.is_empty() {
-            continue;
-        }
-        let edge_key = format!("{}|{}|{}", src_norm, tgt_norm, proto_upper);
-
-        let edge_arc = {
-            let registry = get_edges_registry();
-            let read_guard = registry.read().unwrap();
-            if let Some(edge) = read_guard.get(&edge_key) {
-                edge.clone()
-            } else {
-                drop(read_guard);
-                let mut write_guard = registry.write().unwrap();
-                write_guard
-                    .entry(edge_key)
-                    .or_insert_with(|| {
-                        Arc::new(AtomicEdgeEntry::new(
-                            src_norm,
-                            tgt_norm,
-                            proto_upper,
-                            if rep.framing.is_empty() {
-                                "raw".to_string()
-                            } else {
-                                rep.framing.clone()
-                            },
-                        ))
-                    })
-                    .clone()
-            }
-        };
-
-        if !rep.framing.is_empty() {
-            if let Ok(mut fguard) = edge_arc.framing.write() {
-                *fguard = rep.framing.clone();
+    if let Ok(mut remotes) = get_remote_reporters().write() {
+        let mut by_key: HashMap<String, EdgeReport> = HashMap::new();
+        if let Some(existing) = remotes.get("_legacy_remote") {
+            for e in &existing.edges {
+                by_key.insert(format!("{}|{}|{}", e.source, e.target, e.protocol), e.clone());
             }
         }
-        if rep.is_external {
-            edge_arc.is_external.store(true, Ordering::Relaxed);
+        for e in normalized {
+            by_key.insert(format!("{}|{}|{}", e.source, e.target, e.protocol), e);
         }
-        if rep.active_conns > 0 {
-            edge_arc.active_conns.store(rep.active_conns, Ordering::Relaxed);
-        }
-        if rep.total_frames > edge_arc.total_frames.load(Ordering::Relaxed) {
-            edge_arc.total_frames.store(rep.total_frames, Ordering::Relaxed);
-        }
-        if rep.total_bytes >= edge_arc.total_bytes.load(Ordering::Relaxed) {
-            edge_arc.total_bytes.store(rep.total_bytes, Ordering::Relaxed);
-        }
-        edge_arc.total_errors.store(rep.total_errors, Ordering::Relaxed);
-        edge_arc.last_seen_ms.store(now_ms, Ordering::Relaxed);
-
-        for ch in &rep.channels {
-            if ch.channel.is_empty() {
-                continue;
-            }
-            let ch_arc = {
-                let ch_read = edge_arc.channels.read().unwrap();
-                if let Some(existing) = ch_read.get(&ch.channel) {
-                    existing.clone()
-                } else {
-                    drop(ch_read);
-                    let mut ch_write = edge_arc.channels.write().unwrap();
-                    ch_write
-                        .entry(ch.channel.clone())
-                        .or_insert_with(|| {
-                            Arc::new(AtomicChannelEntry::new(
-                                ch.channel.clone(),
-                                ch.category.clone(),
-                                ch.direction.clone(),
-                            ))
-                        })
-                        .clone()
-                }
-            };
-            if ch.frames >= ch_arc.frames.load(Ordering::Relaxed) {
-                ch_arc.frames.store(ch.frames, Ordering::Relaxed);
-            }
-            if ch.bytes >= ch_arc.bytes.load(Ordering::Relaxed) {
-                ch_arc.bytes.store(ch.bytes, Ordering::Relaxed);
-            }
-            ch_arc.errors.store(ch.errors, Ordering::Relaxed);
-            if ch.avg_latency_ms > 0.0 {
-                ch_arc
-                    .total_lat_us
-                    .store((ch.avg_latency_ms * 1000.0) as u64, Ordering::Relaxed);
-                ch_arc.lat_samples.store(1, Ordering::Relaxed);
-            }
-            ch_arc.last_seen_ms.store(now_ms, Ordering::Relaxed);
-            if let Some(ref lp) = ch.last_payload {
-                if !lp.is_empty() {
-                    let sanitized = sanitize_payload_summary(lp);
-                    if let Ok(mut guard) = ch_arc.last_payload.write() {
-                        *guard = Some(sanitized);
-                    }
-                }
-            }
-        }
+        let merged: Vec<EdgeReport> = by_key.into_values().take(MAX_EDGES).collect();
+        remotes.insert(
+            "_legacy_remote".to_string(),
+            RemoteReporterState {
+                last_seen_ms: now_ms,
+                edges: merged,
+            },
+        );
     }
 }
 
@@ -608,4 +877,7 @@ pub fn reset() {
     let registry = get_edges_registry();
     let mut write_guard = registry.write().unwrap();
     write_guard.clear();
+    if let Ok(mut remotes) = get_remote_reporters().write() {
+        remotes.clear();
+    }
 }

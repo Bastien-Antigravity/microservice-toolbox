@@ -1,14 +1,16 @@
 // -----------------------------------------------------------------------------
 // ESSENTIAL PROCESS:
-// High-performance lock-free transport telemetry aggregator (WireTap) in C++17.
-// Aggregates inter-service network connections and segregated information channels
-// with 64-byte cache-line alignment, power-of-two sampling, and periodic HTTP hub sync.
+// High-performance WireTap transport telemetry aggregator in C++17 using
+// shared_mutex-backed bounded registries and 64-byte cache-line aligned atomic
+// counters. Supports per-reporter remote aggregation with TTL eviction,
+// expanded credential redaction, and M2M-authenticated hub reporting.
 //
 // DATA FLOW:
 // Hot path packet -> relaxed atomic check -> bitmask sampling -> relaxed fetch_add -> background HTTP flush
 //
 // KEY PARAMETERS:
 // - GlobalEnabled(): std::atomic<bool> (default true, configurable via AppConfig)
+// - kMaxEdges / kMaxChannelsPerEdge: Hard cardinality bounds with "_overflow" bucket.
 // -----------------------------------------------------------------------------
 
 #pragma once
@@ -18,10 +20,12 @@
 #include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <ctime>
 #include <iomanip>
 #include <memory>
 #include <mutex>
+#include <regex>
 #include <shared_mutex>
 #include <sstream>
 #include <string>
@@ -215,10 +219,14 @@ struct IngestResponse {
 };
 
 // -----------------------------------------------------------------------------
-// Lock-Free Cache-Padded Atomic Structures
+// Bounded Cardinality, Sanitization & Cache-Padded Atomic Structures
 // -----------------------------------------------------------------------------
 
 static constexpr size_t kMaxPayloadSummaryBytes = 256;
+static constexpr size_t kMaxEdges = 512;
+static constexpr size_t kMaxChannelsPerEdge = 128;
+static constexpr const char* kOverflowChannelName = "_overflow";
+static constexpr int64_t kDefaultReporterTTLMs = 15000;
 static constexpr const char* kRedactedENCToken = "ENC([REDACTED])";
 
 inline std::string SanitizePayloadSummary(const std::string& raw) {
@@ -246,8 +254,50 @@ inline std::string SanitizePayloadSummary(const std::string& raw) {
     } else {
         s = raw;
     }
+
+    static const std::regex kBearerRe(
+        R"(\bbearer\s+[A-Za-z0-9\-._~+/=]+)",
+        std::regex_constants::ECMAScript | std::regex_constants::icase
+    );
+    static const std::regex kKvSecretRe(
+        R"(\b(password|passwd|secret|api_key|apikey|token|authorization)(\s*[:=]\s*)([^\s,&;"']+))",
+        std::regex_constants::ECMAScript | std::regex_constants::icase
+    );
+
+    s = std::regex_replace(s, kBearerRe, "Bearer [REDACTED]");
+
+    std::string redacted_kv;
+    redacted_kv.reserve(s.size());
+    auto begin = std::sregex_iterator(s.begin(), s.end(), kKvSecretRe);
+    auto end = std::sregex_iterator();
+    size_t last_pos = 0;
+    for (auto it = begin; it != end; ++it) {
+        const std::smatch& m = *it;
+        const size_t match_pos = static_cast<size_t>(m.position(0));
+        redacted_kv.append(s, last_pos, match_pos - last_pos);
+        const std::string val = m.str(3);
+        std::string low_val = val;
+        std::transform(low_val.begin(), low_val.end(), low_val.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (val.rfind("ENC(", 0) == 0 || val.rfind("[REDACTED]", 0) == 0 || low_val == "bearer") {
+            redacted_kv.append(m.str(0));
+        } else {
+            redacted_kv.append(m.str(1));
+            redacted_kv.append(m.str(2));
+            redacted_kv.append("[REDACTED]");
+        }
+        last_pos = match_pos + static_cast<size_t>(m.length(0));
+    }
+    redacted_kv.append(s, last_pos, s.size() - last_pos);
+    s = std::move(redacted_kv);
+
     if (s.size() > kMaxPayloadSummaryBytes) {
-        return s.substr(0, kMaxPayloadSummaryBytes - 3) + "...";
+        size_t cut = kMaxPayloadSummaryBytes - 3;
+        while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80) {
+            --cut;
+        }
+        return s.substr(0, cut) + "...";
     }
     return s;
 }
@@ -387,12 +437,54 @@ inline std::string& GetWebHubURLRef() {
     return url;
 }
 
+inline std::string& GetAuthTokenRef() {
+    static std::string tok;
+    return tok;
+}
+
+inline std::atomic<int64_t>& GetReporterTTLMs() noexcept {
+    static std::atomic<int64_t> ttl{kDefaultReporterTTLMs};
+    return ttl;
+}
+
+struct RemoteReporterState {
+    int64_t last_seen_ms{0};
+    std::vector<EdgeReport> edges;
+};
+
+inline std::shared_mutex& GetRemoteReportersMutex() noexcept {
+    static std::shared_mutex m;
+    return m;
+}
+
+inline std::unordered_map<std::string, RemoteReporterState>& GetRemoteReporters() noexcept {
+    static std::unordered_map<std::string, RemoteReporterState> map;
+    return map;
+}
+
 inline std::once_flag& GetReporterOnceFlag() noexcept {
     static std::once_flag flag;
     return flag;
 }
 
 } // namespace detail
+
+inline void SetReporterTTL(std::chrono::milliseconds ttl) noexcept {
+    detail::GetReporterTTLMs().store(ttl.count() > 0 ? ttl.count() : 0, std::memory_order_relaxed);
+}
+
+inline void SetAuthToken(const std::string& token) {
+    std::string clean = token;
+    while (!clean.empty() && std::isspace(static_cast<unsigned char>(clean.front()))) clean.erase(clean.begin());
+    while (!clean.empty() && std::isspace(static_cast<unsigned char>(clean.back()))) clean.pop_back();
+    std::unique_lock<std::shared_mutex> lock(detail::GetStateMutex());
+    detail::GetAuthTokenRef() = std::move(clean);
+}
+
+inline std::string GetAuthToken() {
+    std::shared_lock<std::shared_mutex> lock(detail::GetStateMutex());
+    return detail::GetAuthTokenRef();
+}
 
 inline void SetLocalService(const std::string& serviceName) {
     std::string norm = NormalizeServiceID(serviceName);
@@ -503,11 +595,34 @@ inline void RecordEventWithConnDelta(
     }
     if (!edge_ptr) {
         std::unique_lock<std::shared_mutex> wlock(GetRegistryMutex());
-        auto& slot = GetEdgeRegistry()[edge_key];
-        if (!slot) {
-            slot = std::make_shared<AtomicEdgeEntry>(src_norm, tgt_norm, proto_upper, framing.empty() ? "raw" : framing);
+        auto& reg = GetEdgeRegistry();
+        auto existing = reg.find(edge_key);
+        if (existing != reg.end()) {
+            edge_ptr = existing->second;
+        } else {
+            if (reg.size() >= kMaxEdges) {
+                std::string evict_key;
+                int64_t oldest_ms = INT64_MAX;
+                bool found = false;
+                for (const auto& kv : reg) {
+                    if (kv.second->active_conns.load(std::memory_order_relaxed) == 0) {
+                        int64_t ms = kv.second->last_seen_ms.load(std::memory_order_relaxed);
+                        if (!found || ms < oldest_ms) {
+                            found = true;
+                            oldest_ms = ms;
+                            evict_key = kv.first;
+                        }
+                    }
+                }
+                if (found) {
+                    reg.erase(evict_key);
+                } else {
+                    return;
+                }
+            }
+            edge_ptr = std::make_shared<AtomicEdgeEntry>(src_norm, tgt_norm, proto_upper, framing.empty() ? "raw" : framing);
+            reg.emplace(edge_key, edge_ptr);
         }
-        edge_ptr = slot;
     }
 
     if (!framing.empty() && framing != "raw") {
@@ -553,10 +668,15 @@ inline void RecordEventWithConnDelta(
     }
     if (!ch_ptr) {
         std::unique_lock<std::shared_mutex> wlock(edge_ptr->channels_mutex);
-        auto& slot = edge_ptr->channels[ch_name];
+        std::string effective_ch = ch_name;
+        if (edge_ptr->channels.find(effective_ch) == edge_ptr->channels.end() &&
+            edge_ptr->channels.size() >= kMaxChannelsPerEdge) {
+            effective_ch = kOverflowChannelName;
+        }
+        auto& slot = edge_ptr->channels[effective_ch];
         if (!slot) {
             slot = std::make_shared<AtomicChannelEntry>(
-                ch_name,
+                effective_ch,
                 category.empty() ? "data" : category,
                 direction.empty() ? "outbound" : direction
             );
@@ -628,7 +748,7 @@ inline std::string FormatIso(int64_t ms) {
     return ss.str();
 }
 
-inline std::vector<EdgeReport> Snapshot() {
+inline std::vector<EdgeReport> LocalEdgesSnapshot() {
     std::vector<EdgeReport> reports;
     std::shared_lock<std::shared_mutex> rlock(GetRegistryMutex());
 
@@ -677,6 +797,115 @@ inline std::vector<EdgeReport> Snapshot() {
         reports.push_back(std::move(r));
     }
 
+    return reports;
+}
+
+inline std::vector<EdgeReport> Snapshot() {
+    struct ChAccum {
+        ChannelMetric metric;
+        uint64_t lat_weight{0};
+        double lat_sum{0.0};
+    };
+    struct EdgeAccum {
+        EdgeReport report;
+        std::unordered_map<std::string, ChAccum> channels;
+    };
+
+    std::unordered_map<std::string, EdgeAccum> merged;
+    auto merge_batch = [&](const std::vector<EdgeReport>& batch) {
+        for (const auto& rep : batch) {
+            std::string key = rep.source + "|" + rep.target + "|" + rep.protocol;
+            auto it = merged.find(key);
+            if (it == merged.end()) {
+                EdgeAccum acc;
+                acc.report.source = rep.source;
+                acc.report.target = rep.target;
+                acc.report.protocol = rep.protocol;
+                acc.report.framing = rep.framing;
+                acc.report.last_seen = rep.last_seen;
+                acc.report.is_external = rep.is_external;
+                it = merged.emplace(std::move(key), std::move(acc)).first;
+            }
+            EdgeAccum& acc = it->second;
+            if (!rep.framing.empty() && (acc.report.framing.empty() || acc.report.framing == "raw")) {
+                acc.report.framing = rep.framing;
+            }
+            if (rep.is_external) acc.report.is_external = true;
+            if (rep.active_conns > 0) acc.report.active_conns += rep.active_conns;
+            acc.report.total_frames += rep.total_frames;
+            acc.report.total_bytes += rep.total_bytes;
+            acc.report.total_errors += rep.total_errors;
+            if (rep.last_seen > acc.report.last_seen) acc.report.last_seen = rep.last_seen;
+
+            for (const auto& ch : rep.channels) {
+                if (ch.channel.empty()) continue;
+                std::string eff_ch = ch.channel;
+                size_t non_overflow = acc.channels.size()
+                    - (acc.channels.find(kOverflowChannelName) != acc.channels.end() ? 1 : 0);
+                if (eff_ch != kOverflowChannelName &&
+                    acc.channels.find(eff_ch) == acc.channels.end() &&
+                    non_overflow >= kMaxChannelsPerEdge) {
+                    eff_ch = kOverflowChannelName;
+                }
+                auto cit = acc.channels.find(eff_ch);
+                if (cit == acc.channels.end()) {
+                    ChAccum ca;
+                    ca.metric.channel = eff_ch;
+                    ca.metric.category = ch.category;
+                    ca.metric.direction = ch.direction;
+                    ca.metric.last_seen = ch.last_seen;
+                    ca.metric.last_payload = ch.last_payload;
+                    cit = acc.channels.emplace(eff_ch, std::move(ca)).first;
+                }
+                ChAccum& ca = cit->second;
+                ca.metric.frames += ch.frames;
+                ca.metric.bytes += ch.bytes;
+                ca.metric.errors += ch.errors;
+                if (ch.avg_latency_ms > 0.0) {
+                    uint64_t w = ch.frames > 0 ? ch.frames : 1;
+                    ca.lat_sum += ch.avg_latency_ms * static_cast<double>(w);
+                    ca.lat_weight += w;
+                }
+                if (ch.last_seen >= ca.metric.last_seen) {
+                    if (!ch.last_seen.empty()) ca.metric.last_seen = ch.last_seen;
+                    if (!ch.last_payload.empty()) ca.metric.last_payload = ch.last_payload;
+                }
+            }
+        }
+    };
+
+    merge_batch(LocalEdgesSnapshot());
+
+    auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    int64_t ttl_ms = detail::GetReporterTTLMs().load(std::memory_order_relaxed);
+    {
+        std::shared_lock<std::shared_mutex> rlock(detail::GetRemoteReportersMutex());
+        for (const auto& kv : detail::GetRemoteReporters()) {
+            if (ttl_ms > 0 && now_ms - kv.second.last_seen_ms > ttl_ms) {
+                continue;
+            }
+            merge_batch(kv.second.edges);
+        }
+    }
+
+    std::vector<EdgeReport> reports;
+    reports.reserve(merged.size());
+    for (auto& kv : merged) {
+        EdgeAccum& acc = kv.second;
+        acc.report.channels.reserve(acc.channels.size());
+        for (auto& ckv : acc.channels) {
+            if (ckv.second.lat_weight > 0) {
+                ckv.second.metric.avg_latency_ms = ckv.second.lat_sum / static_cast<double>(ckv.second.lat_weight);
+            }
+            acc.report.channels.push_back(std::move(ckv.second.metric));
+        }
+        std::sort(acc.report.channels.begin(), acc.report.channels.end(), [](const ChannelMetric& a, const ChannelMetric& b) {
+            return a.channel < b.channel;
+        });
+        reports.push_back(std::move(acc.report));
+    }
+
     std::sort(reports.begin(), reports.end(), [](const EdgeReport& a, const EdgeReport& b) {
         if (a.source != b.source) return a.source < b.source;
         if (a.target != b.target) return a.target < b.target;
@@ -690,12 +919,15 @@ inline std::vector<EdgeReport> snapshot() {
     return Snapshot();
 }
 
-inline void MergeRemoteSnapshot(const std::vector<EdgeReport>& incoming) {
-    if (!IsEnabled()) return;
-    auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
+namespace detail {
+
+inline std::vector<EdgeReport> NormalizeRemoteEdges(const std::vector<EdgeReport>& incoming, int64_t now_ms) {
+    const std::string now_iso = FormatIso(now_ms);
+    std::vector<EdgeReport> normalized;
+    normalized.reserve(std::min(incoming.size(), kMaxEdges));
 
     for (const auto& rep : incoming) {
+        if (normalized.size() >= kMaxEdges) break;
         std::string src_norm = NormalizeServiceID(rep.source);
         std::string tgt_norm = NormalizeServiceID(rep.target);
         std::string proto_upper = rep.protocol;
@@ -704,72 +936,117 @@ inline void MergeRemoteSnapshot(const std::vector<EdgeReport>& incoming) {
         });
         if (src_norm.empty() || tgt_norm.empty() || proto_upper.empty()) continue;
 
-        std::string edge_key = src_norm + "|" + tgt_norm + "|" + proto_upper;
-        std::shared_ptr<AtomicEdgeEntry> edge_ptr;
-        {
-            std::shared_lock<std::shared_mutex> rlock(GetRegistryMutex());
-            auto it = GetEdgeRegistry().find(edge_key);
-            if (it != GetEdgeRegistry().end()) edge_ptr = it->second;
-        }
-        if (!edge_ptr) {
-            std::unique_lock<std::shared_mutex> wlock(GetRegistryMutex());
-            auto& slot = GetEdgeRegistry()[edge_key];
-            if (!slot) {
-                slot = std::make_shared<AtomicEdgeEntry>(src_norm, tgt_norm, proto_upper, rep.framing.empty() ? "raw" : rep.framing);
-            }
-            edge_ptr = slot;
-        }
+        EdgeReport out;
+        out.source = std::move(src_norm);
+        out.target = std::move(tgt_norm);
+        out.protocol = std::move(proto_upper);
+        out.framing = rep.framing.empty() ? "raw" : rep.framing;
+        out.active_conns = rep.active_conns < 0 ? 0 : rep.active_conns;
+        out.total_frames = rep.total_frames;
+        out.total_bytes = rep.total_bytes;
+        out.total_errors = rep.total_errors;
+        out.last_seen = rep.last_seen.empty() ? now_iso : rep.last_seen;
+        out.is_external = rep.is_external;
 
-        if (!rep.framing.empty()) {
-            std::unique_lock<std::shared_mutex> flock(edge_ptr->framing_mutex);
-            edge_ptr->framing = rep.framing;
-        }
-        if (rep.is_external) edge_ptr->is_external.store(true, std::memory_order_relaxed);
-        if (rep.active_conns > 0) edge_ptr->active_conns.store(rep.active_conns, std::memory_order_relaxed);
-        if (rep.total_frames > edge_ptr->total_frames.load(std::memory_order_relaxed)) {
-            edge_ptr->total_frames.store(rep.total_frames, std::memory_order_relaxed);
-        }
-        if (rep.total_bytes >= edge_ptr->total_bytes.load(std::memory_order_relaxed)) {
-            edge_ptr->total_bytes.store(rep.total_bytes, std::memory_order_relaxed);
-        }
-        edge_ptr->total_errors.store(rep.total_errors, std::memory_order_relaxed);
-        edge_ptr->last_seen_ms.store(now_ms, std::memory_order_relaxed);
-
+        std::unordered_map<std::string, ChannelMetric> ch_map;
         for (const auto& ch : rep.channels) {
             if (ch.channel.empty()) continue;
-            std::shared_ptr<AtomicChannelEntry> ch_ptr;
-            {
-                std::shared_lock<std::shared_mutex> rlock(edge_ptr->channels_mutex);
-                auto it = edge_ptr->channels.find(ch.channel);
-                if (it != edge_ptr->channels.end()) ch_ptr = it->second;
+            std::string ch_name = ch.channel;
+            if (ch_map.find(ch_name) == ch_map.end() && ch_map.size() >= kMaxChannelsPerEdge) {
+                ch_name = kOverflowChannelName;
             }
-            if (!ch_ptr) {
-                std::unique_lock<std::shared_mutex> wlock(edge_ptr->channels_mutex);
-                auto& slot = edge_ptr->channels[ch.channel];
-                if (!slot) {
-                    slot = std::make_shared<AtomicChannelEntry>(ch.channel, ch.category, ch.direction);
-                }
-                ch_ptr = slot;
+            std::string sanitized_payload = ch.last_payload.empty() ? "" : SanitizePayloadSummary(ch.last_payload);
+            std::string ch_last_seen = ch.last_seen.empty() ? now_iso : ch.last_seen;
+            auto it = ch_map.find(ch_name);
+            if (it != ch_map.end()) {
+                it->second.frames += ch.frames;
+                it->second.bytes += ch.bytes;
+                it->second.errors += ch.errors;
+                if (ch.avg_latency_ms > 0.0) it->second.avg_latency_ms = ch.avg_latency_ms;
+                it->second.last_seen = ch_last_seen;
+                if (!sanitized_payload.empty()) it->second.last_payload = sanitized_payload;
+            } else {
+                ChannelMetric cm;
+                cm.channel = ch_name;
+                cm.category = ch.category;
+                cm.direction = ch.direction;
+                cm.frames = ch.frames;
+                cm.bytes = ch.bytes;
+                cm.errors = ch.errors;
+                cm.avg_latency_ms = ch.avg_latency_ms;
+                cm.last_seen = std::move(ch_last_seen);
+                cm.last_payload = std::move(sanitized_payload);
+                ch_map.emplace(ch_name, std::move(cm));
             }
-            if (ch.frames >= ch_ptr->frames.load(std::memory_order_relaxed)) {
-                ch_ptr->frames.store(ch.frames, std::memory_order_relaxed);
-            }
-            if (ch.bytes >= ch_ptr->bytes.load(std::memory_order_relaxed)) {
-                ch_ptr->bytes.store(ch.bytes, std::memory_order_relaxed);
-            }
-            ch_ptr->errors.store(ch.errors, std::memory_order_relaxed);
-            if (ch.avg_latency_ms > 0.0) {
-                ch_ptr->total_lat_us.store(static_cast<uint64_t>(ch.avg_latency_ms * 1000.0), std::memory_order_relaxed);
-                ch_ptr->lat_samples.store(1, std::memory_order_relaxed);
-            }
-            ch_ptr->last_seen_ms.store(now_ms, std::memory_order_relaxed);
-            if (!ch.last_payload.empty()) {
-                const std::string sanitized = SanitizePayloadSummary(ch.last_payload);
-                std::unique_lock<std::shared_mutex> plock(ch_ptr->payload_mutex);
-                ch_ptr->last_payload = sanitized;
+        }
+        out.channels.reserve(ch_map.size());
+        for (auto& kv : ch_map) {
+            out.channels.push_back(std::move(kv.second));
+        }
+        std::sort(out.channels.begin(), out.channels.end(), [](const ChannelMetric& a, const ChannelMetric& b) {
+            return a.channel < b.channel;
+        });
+        normalized.push_back(std::move(out));
+    }
+    return normalized;
+}
+
+} // namespace detail
+
+inline void MergeRemotePayload(const IngestPayload& payload) {
+    if (!IsEnabled()) return;
+    std::string reporter = NormalizeServiceID(payload.reporter);
+    if (reporter.empty()) reporter = "_legacy_remote";
+
+    auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    auto normalized = detail::NormalizeRemoteEdges(payload.edges, now_ms);
+    int64_t ttl_ms = detail::GetReporterTTLMs().load(std::memory_order_relaxed);
+
+    std::unique_lock<std::shared_mutex> wlock(detail::GetRemoteReportersMutex());
+    auto& remotes = detail::GetRemoteReporters();
+    if (ttl_ms > 0) {
+        for (auto it = remotes.begin(); it != remotes.end(); ) {
+            if (now_ms - it->second.last_seen_ms > ttl_ms) {
+                it = remotes.erase(it);
+            } else {
+                ++it;
             }
         }
     }
+    remotes[reporter] = detail::RemoteReporterState{now_ms, std::move(normalized)};
+}
+
+inline void merge_remote_payload(const IngestPayload& payload) {
+    MergeRemotePayload(payload);
+}
+
+inline void MergeRemoteSnapshot(const std::vector<EdgeReport>& incoming) {
+    if (!IsEnabled()) return;
+    auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    auto normalized = detail::NormalizeRemoteEdges(incoming, now_ms);
+
+    std::unique_lock<std::shared_mutex> wlock(detail::GetRemoteReportersMutex());
+    auto& remotes = detail::GetRemoteReporters();
+    std::unordered_map<std::string, EdgeReport> by_key;
+    auto existing_it = remotes.find("_legacy_remote");
+    if (existing_it != remotes.end()) {
+        for (const auto& e : existing_it->second.edges) {
+            by_key[e.source + "|" + e.target + "|" + e.protocol] = e;
+        }
+    }
+    for (auto& e : normalized) {
+        std::string k = e.source + "|" + e.target + "|" + e.protocol;
+        by_key[std::move(k)] = std::move(e);
+    }
+    std::vector<EdgeReport> merged;
+    merged.reserve(std::min(by_key.size(), kMaxEdges));
+    for (auto& kv : by_key) {
+        if (merged.size() >= kMaxEdges) break;
+        merged.push_back(std::move(kv.second));
+    }
+    remotes["_legacy_remote"] = detail::RemoteReporterState{now_ms, std::move(merged)};
 }
 
 inline void merge_remote_snapshot(const std::vector<EdgeReport>& incoming) {
@@ -777,8 +1054,14 @@ inline void merge_remote_snapshot(const std::vector<EdgeReport>& incoming) {
 }
 
 inline void Reset() {
-    std::unique_lock<std::shared_mutex> wlock(GetRegistryMutex());
-    GetEdgeRegistry().clear();
+    {
+        std::unique_lock<std::shared_mutex> wlock(GetRegistryMutex());
+        GetEdgeRegistry().clear();
+    }
+    {
+        std::unique_lock<std::shared_mutex> wlock(detail::GetRemoteReportersMutex());
+        detail::GetRemoteReporters().clear();
+    }
 }
 
 inline void reset() {
@@ -793,8 +1076,15 @@ namespace detail {
 
 inline bool PostIngestHttp(const std::string& hubUrl, const std::string& payloadJson, IngestResponse& respOut) {
     std::string target = hubUrl;
-    if (target.rfind("http://", 0) == 0) target = target.substr(7);
-    else if (target.rfind("https://", 0) == 0) target = target.substr(8);
+    std::string low_prefix = target.substr(0, std::min<size_t>(8, target.size()));
+    std::transform(low_prefix.begin(), low_prefix.end(), low_prefix.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    if (low_prefix == "https://") {
+        // Explicit security policy: refuse silent HTTPS -> plaintext TCP downgrade.
+        return false;
+    }
+    if (low_prefix.rfind("http://", 0) == 0) target = target.substr(7);
 
     std::string basePath;
     auto slashPos = target.find('/');
@@ -848,11 +1138,16 @@ inline bool PostIngestHttp(const std::string& hubUrl, const std::string& payload
     freeaddrinfo(res);
 
     std::string path = basePath + "/api/v1/system/wiretap/ingest";
+    std::string authTok = GetAuthToken();
     std::ostringstream req;
     req << "POST " << path << " HTTP/1.1\r\n"
         << "Host: " << target << "\r\n"
         << "Content-Type: application/json\r\n"
-        << "Content-Length: " << payloadJson.size() << "\r\n"
+        << "X-Bastien-Service: " << GetLocalService() << "\r\n";
+    if (!authTok.empty()) {
+        req << "Authorization: Bearer " << authTok << "\r\n";
+    }
+    req << "Content-Length: " << payloadJson.size() << "\r\n"
         << "Connection: close\r\n\r\n"
         << payloadJson;
     std::string reqStr = req.str();
@@ -902,7 +1197,7 @@ inline void ReporterLoop() {
         payload.timestamp = FormatIso(now_ms);
         payload.enabled = IsEnabled();
         if (payload.enabled) {
-            payload.edges = Snapshot();
+            payload.edges = LocalEdgesSnapshot();
         }
 
         IngestResponse resp;
@@ -941,6 +1236,24 @@ inline void ConfigureFromConfig(const std::string& serviceName, const config::Ap
         }
     } catch (...) {
         // Explicit failure to resolve web_interface leaves hub URL unset if omitted in isolated unit tests
+    }
+
+    std::string rawTok = appConfig.GetLocal("wiretap_token");
+    if (rawTok.empty()) {
+        const char* envTok = std::getenv("BASTIEN_M2M_TOKEN");
+        if (envTok && *envTok) rawTok = envTok;
+    }
+    if (!rawTok.empty()) {
+        if (rawTok.rfind("ENC(", 0) == 0) {
+            try {
+                rawTok = appConfig.DecryptSecret(rawTok);
+            } catch (...) {
+                rawTok.clear();
+            }
+        }
+        if (!rawTok.empty()) {
+            SetAuthToken(rawTok);
+        }
     }
 
     if (GetLocalService() != "web_interface") {

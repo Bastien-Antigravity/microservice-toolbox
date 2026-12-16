@@ -115,8 +115,15 @@ func DisplayAddress(addr string) string {
 	return clean
 }
 
-// NewContractsEnvelope wraps microservice-owned contracts with UTC generation metadata.
-func NewContractsEnvelope(service, version, source string, contracts []ExchangeContract) ContractsEnvelope {
+// EnvelopeOptions controls the truthfulness flags emitted in a ContractsEnvelope.
+type EnvelopeOptions struct {
+	Reliable   bool
+	Exhaustive bool
+}
+
+// NewContractsEnvelopeWithOptions wraps microservice-owned contracts with explicit
+// reliability and exhaustiveness declarations instead of unconditional assertions.
+func NewContractsEnvelopeWithOptions(service, version, source string, contracts []ExchangeContract, opts EnvelopeOptions) ContractsEnvelope {
 	if contracts == nil {
 		contracts = []ExchangeContract{}
 	}
@@ -127,23 +134,119 @@ func NewContractsEnvelope(service, version, source string, contracts []ExchangeC
 	return ContractsEnvelope{
 		Service:     service,
 		Version:     version,
-		Reliable:    true,
-		Exhaustive:  true,
+		Reliable:    opts.Reliable,
+		Exhaustive:  opts.Exhaustive,
 		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
 		Source:      source,
 		Contracts:   contracts,
 	}
 }
 
+// NewContractsEnvelope wraps microservice-owned contracts with UTC generation metadata.
+func NewContractsEnvelope(service, version, source string, contracts []ExchangeContract) ContractsEnvelope {
+	return NewContractsEnvelopeWithOptions(service, version, source, contracts, EnvelopeOptions{
+		Reliable:   true,
+		Exhaustive: true,
+	})
+}
+
 // -----------------------------------------------------------------------------
 
 var (
-	protoPkgRE     = regexp.MustCompile(`(?m)^\s*package\s+([A-Za-z0-9_.]+)\s*;`)
-	protoSvcHeadRE = regexp.MustCompile(`(?s)\bservice\s+([A-Za-z0-9_]+)\s*\{`)
-	protoRPCRE     = regexp.MustCompile(`rpc\s+([A-Za-z0-9_]+)\s*\(\s*(stream\s+)?([A-Za-z0-9_.]+)\s*\)\s+returns\s*\(\s*(stream\s+)?([A-Za-z0-9_.]+)\s*\)`)
-	capnpStructRE  = regexp.MustCompile(`(?s)struct\s+([A-Za-z0-9_]+)\s*\{([^}]*)\}`)
-	capnpEnumRE    = regexp.MustCompile(`(?s)enum\s+([A-Za-z0-9_]+)\s*\{([^}]*)\}`)
+	protoPkgRE        = regexp.MustCompile(`(?m)^\s*package\s+([A-Za-z0-9_.]+)\s*;`)
+	protoSvcHeadRE    = regexp.MustCompile(`(?s)\bservice\s+([A-Za-z0-9_]+)\s*\{`)
+	protoRPCRE        = regexp.MustCompile(`rpc\s+([A-Za-z0-9_]+)\s*\(\s*(stream\s+)?([A-Za-z0-9_.]+)\s*\)\s+returns\s*\(\s*(stream\s+)?([A-Za-z0-9_.]+)\s*\)`)
+	capnpEnumHeadRE   = regexp.MustCompile(`\benum\s+([A-Za-z0-9_]+)\s*\{`)
+	capnpStructHeadRE = regexp.MustCompile(`\bstruct\s+([A-Za-z0-9_]+)\s*\{`)
 )
+
+func stripCStyleComments(text string) string {
+	var b strings.Builder
+	b.Grow(len(text))
+	inString := false
+	inLineComment := false
+	inBlockComment := false
+
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if inLineComment {
+			if c == '\n' {
+				inLineComment = false
+				b.WriteByte('\n')
+			}
+			continue
+		}
+		if inBlockComment {
+			if c == '*' && i+1 < len(text) && text[i+1] == '/' {
+				inBlockComment = false
+				i++
+			} else if c == '\n' {
+				b.WriteByte('\n')
+			}
+			continue
+		}
+		if inString {
+			b.WriteByte(c)
+			if c == '\\' && i+1 < len(text) {
+				i++
+				b.WriteByte(text[i])
+			} else if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		if c == '"' {
+			inString = true
+			b.WriteByte(c)
+		} else if c == '/' && i+1 < len(text) && text[i+1] == '/' {
+			inLineComment = true
+			i++
+		} else if c == '/' && i+1 < len(text) && text[i+1] == '*' {
+			inBlockComment = true
+			i++
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+func stripHashComments(text string) string {
+	var b strings.Builder
+	b.Grow(len(text))
+	inString := false
+	inComment := false
+
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if inComment {
+			if c == '\n' {
+				inComment = false
+				b.WriteByte('\n')
+			}
+			continue
+		}
+		if inString {
+			b.WriteByte(c)
+			if c == '\\' && i+1 < len(text) {
+				i++
+				b.WriteByte(text[i])
+			} else if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		if c == '"' {
+			inString = true
+			b.WriteByte(c)
+		} else if c == '#' {
+			inComment = true
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
 
 func extractMatchingBraceBody(text string, openBraceIdx int) (string, int, bool) {
 	if openBraceIdx < 0 || openBraceIdx >= len(text) || text[openBraceIdx] != '{' {
@@ -163,22 +266,74 @@ func extractMatchingBraceBody(text string, openBraceIdx int) (string, int, bool)
 	return "", 0, false
 }
 
-// ExtractProtoTextOperations parses RPC declarations directly from an embedded .proto file.
-func ExtractProtoTextOperations(protoText string) []ContractOperation {
+// ExtractProtoDescriptorOperations authoritatively extracts RPC operations from a
+// compiled protoreflect FileDescriptor without text heuristics.
+func ExtractProtoDescriptorOperations(fd protoreflect.FileDescriptor) []ContractOperation {
+	if fd == nil {
+		return nil
+	}
 	var ops []ContractOperation
 	pkgPrefix := ""
-	if m := protoPkgRE.FindStringSubmatch(protoText); len(m) == 2 {
+	if pkg := string(fd.Package()); pkg != "" {
+		pkgPrefix = pkg + "."
+	}
+	services := fd.Services()
+	for i := 0; i < services.Len(); i++ {
+		svc := services.Get(i)
+		svcName := string(svc.Name())
+		methods := svc.Methods()
+		for j := 0; j < methods.Len(); j++ {
+			m := methods.Get(j)
+			rpcName := string(m.Name())
+			inStream := m.IsStreamingClient()
+			outStream := m.IsStreamingServer()
+			kind := "RPC"
+			if inStream && outStream {
+				kind = "BIDI_STREAM"
+			} else if outStream {
+				kind = "SERVER_STREAM"
+			} else if inStream {
+				kind = "CLIENT_STREAM"
+			}
+			inPrefix := ""
+			if inStream {
+				inPrefix = "stream "
+			}
+			outPrefix := ""
+			if outStream {
+				outPrefix = "stream "
+			}
+			ops = append(ops, ContractOperation{
+				Name:        rpcName,
+				Kind:        kind,
+				Target:      pkgPrefix + svcName + "/" + rpcName,
+				Input:       inPrefix + string(m.Input().Name()),
+				Output:      outPrefix + string(m.Output().Name()),
+				Description: svcName + "." + rpcName,
+			})
+		}
+	}
+	return ops
+}
+
+// ExtractProtoTextOperations parses RPC declarations directly from an embedded .proto file,
+// stripping // and /* */ comments before matching service and RPC blocks.
+func ExtractProtoTextOperations(protoText string) []ContractOperation {
+	var ops []ContractOperation
+	clean := stripCStyleComments(protoText)
+	pkgPrefix := ""
+	if m := protoPkgRE.FindStringSubmatch(clean); len(m) == 2 {
 		pkgPrefix = m[1] + "."
 	}
 	pos := 0
-	for pos < len(protoText) {
-		loc := protoSvcHeadRE.FindStringSubmatchIndex(protoText[pos:])
+	for pos < len(clean) {
+		loc := protoSvcHeadRE.FindStringSubmatchIndex(clean[pos:])
 		if loc == nil {
 			break
 		}
-		svcName := protoText[pos+loc[2] : pos+loc[3]]
+		svcName := clean[pos+loc[2] : pos+loc[3]]
 		openBrace := pos + loc[1] - 1
-		body, closeBrace, ok := extractMatchingBraceBody(protoText, openBrace)
+		body, closeBrace, ok := extractMatchingBraceBody(clean, openBrace)
 		if !ok {
 			break
 		}
@@ -218,31 +373,44 @@ func ExtractProtoTextOperations(protoText string) []ContractOperation {
 	return ops
 }
 
-// ExtractCapnpOperations extracts structs and enums directly from an embedded .capnp file.
+// ExtractCapnpOperations extracts structs and enums from an embedded .capnp file
+// using comment stripping and balanced-brace scanning for nested blocks.
 func ExtractCapnpOperations(capnpText string) []ContractOperation {
 	var ops []ContractOperation
-	for _, em := range capnpEnumRE.FindAllStringSubmatch(capnpText, -1) {
-		enumName := em[1]
-		lines := compactNonCommentLines(em[2])
-		ops = append(ops, ContractOperation{
-			Name:        enumName,
-			Kind:        "ENUM",
-			Target:      "enum " + enumName,
-			Output:      strings.Join(lines, ", "),
-			Description: "Cap'n Proto enum definition",
-		})
+	clean := stripHashComments(capnpText)
+
+	extractBlocks := func(re *regexp.Regexp, kind, targetPfx string, isOutput bool, desc string) {
+		pos := 0
+		for pos < len(clean) {
+			loc := re.FindStringSubmatchIndex(clean[pos:])
+			if loc == nil {
+				break
+			}
+			name := clean[pos+loc[2] : pos+loc[3]]
+			openBrace := pos + loc[1] - 1
+			body, closeBrace, ok := extractMatchingBraceBody(clean, openBrace)
+			if !ok {
+				break
+			}
+			lines := compactNonCommentLines(body)
+			op := ContractOperation{
+				Name:        name,
+				Kind:        kind,
+				Target:      targetPfx + name,
+				Description: desc,
+			}
+			if isOutput {
+				op.Output = strings.Join(lines, ", ")
+			} else {
+				op.Input = strings.Join(lines, "; ")
+			}
+			ops = append(ops, op)
+			pos = closeBrace + 1
+		}
 	}
-	for _, sm := range capnpStructRE.FindAllStringSubmatch(capnpText, -1) {
-		structName := sm[1]
-		lines := compactNonCommentLines(sm[2])
-		ops = append(ops, ContractOperation{
-			Name:        structName,
-			Kind:        "STRUCT",
-			Target:      "struct " + structName,
-			Input:       strings.Join(lines, "; "),
-			Description: "Cap'n Proto wire struct definition",
-		})
-	}
+
+	extractBlocks(capnpEnumHeadRE, "ENUM", "enum ", true, "Cap'n Proto enum definition")
+	extractBlocks(capnpStructHeadRE, "STRUCT", "struct ", false, "Cap'n Proto wire struct definition")
 	return ops
 }
 

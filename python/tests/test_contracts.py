@@ -109,6 +109,41 @@ struct Packet {
         self.assertEqual(len(d.get("contracts", [])), 1)
         self.assertEqual(d["contracts"][0]["id"], "rest")
 
+    def test_comment_stripping_and_envelope_truthfulness_flags(self) -> None:
+        proto = """
+syntax = "proto3";
+package demo_pkg;
+// service Ignored { rpc Fake(A) returns (B); }
+service LiveService {
+  // rpc CommentedLine(A) returns (B);
+  /* rpc CommentedBlock(A) returns (B); */
+  rpc RealOp(Req) returns (stream Resp);
+}
+"""
+        ops = extract_proto_operations(proto)
+        self.assertEqual(len(ops), 1)
+        self.assertEqual(ops[0].name, "RealOp")
+        self.assertEqual(ops[0].kind, "SERVER_STREAM")
+
+        capnp = """
+# struct CommentedStruct { ghost @0 :Text; }
+struct Outer {
+  id @0 :Text;
+  payload :union { a @1 :Void; b @2 :Text; }
+  tail @3 :UInt64;
+}
+"""
+        cap_ops = extract_capnp_operations(capnp)
+        self.assertEqual(len(cap_ops), 1)
+        self.assertEqual(cap_ops[0].name, "Outer")
+        self.assertIn("tail @3 :UInt64", cap_ops[0].input)
+
+        env = build_contracts_envelope(
+            "manual_svc", "1.0.0", "manual", [], reliable=True, exhaustive=False
+        )
+        self.assertTrue(env["reliable"])
+        self.assertFalse(env["exhaustive"])
+
 
 if __name__ == "__main__":
     utMain()

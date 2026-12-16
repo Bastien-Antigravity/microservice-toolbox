@@ -102,6 +102,90 @@ inline bool IsIdentChar(char c) {
     return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '.';
 }
 
+inline std::string StripCStyleComments(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    bool inString = false;
+    bool inLine = false;
+    bool inBlock = false;
+    for (size_t i = 0; i < text.size(); ++i) {
+        char c = text[i];
+        if (inLine) {
+            if (c == '\n') {
+                inLine = false;
+                out.push_back('\n');
+            }
+            continue;
+        }
+        if (inBlock) {
+            if (c == '*' && i + 1 < text.size() && text[i + 1] == '/') {
+                inBlock = false;
+                ++i;
+            } else if (c == '\n') {
+                out.push_back('\n');
+            }
+            continue;
+        }
+        if (inString) {
+            out.push_back(c);
+            if (c == '\\' && i + 1 < text.size()) {
+                out.push_back(text[++i]);
+            } else if (c == '"') {
+                inString = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            inString = true;
+            out.push_back(c);
+        } else if (c == '/' && i + 1 < text.size() && text[i + 1] == '/') {
+            inLine = true;
+            ++i;
+        } else if (c == '/' && i + 1 < text.size() && text[i + 1] == '*') {
+            inBlock = true;
+            ++i;
+        } else {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+inline std::string StripHashComments(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    bool inString = false;
+    bool inComment = false;
+    for (size_t i = 0; i < text.size(); ++i) {
+        char c = text[i];
+        if (inComment) {
+            if (c == '\n') {
+                inComment = false;
+                out.push_back('\n');
+            }
+            continue;
+        }
+        if (inString) {
+            out.push_back(c);
+            if (c == '\\' && i + 1 < text.size()) {
+                out.push_back(text[++i]);
+            } else if (c == '"') {
+                inString = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            inString = true;
+            out.push_back(c);
+        } else if (c == '#') {
+            inComment = true;
+        } else {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
 inline std::string ParseStreamingType(const std::string& raw, bool& isStream) {
     std::string t = TrimStr(raw);
     isStream = false;
@@ -386,32 +470,48 @@ inline ContractsEnvelope NewContractsEnvelope(
     const std::string& service,
     const std::string& version,
     const std::string& source,
-    const std::vector<ExchangeContract>& contracts) {
+    const std::vector<ExchangeContract>& contracts,
+    bool reliable = true,
+    bool exhaustive = true) {
     ContractsEnvelope env;
     env.service = service;
     env.version = detail::TrimStr(version);
-    env.reliable = true;
-    env.exhaustive = true;
+    env.reliable = reliable;
+    env.exhaustive = exhaustive;
     env.generatedAt = CurrentUtcTimestampIso8601();
     env.source = detail::TrimStr(source).empty() ? (service + " runtime") : source;
     env.contracts = contracts;
     return env;
 }
 
+inline ContractsEnvelope NewContractsEnvelopeWithOptions(
+    const std::string& service,
+    const std::string& version,
+    const std::string& source,
+    const std::vector<ExchangeContract>& contracts,
+    bool reliable,
+    bool exhaustive) {
+    return NewContractsEnvelope(service, version, source, contracts, reliable, exhaustive);
+}
+
 inline ContractsEnvelope BuildContractsEnvelope(
     const std::string& service,
     const std::string& version,
     const std::string& source,
-    const std::vector<ExchangeContract>& contracts) {
-    return NewContractsEnvelope(service, version, source, contracts);
+    const std::vector<ExchangeContract>& contracts,
+    bool reliable = true,
+    bool exhaustive = true) {
+    return NewContractsEnvelope(service, version, source, contracts, reliable, exhaustive);
 }
 
 inline ContractsEnvelope build_contracts_envelope(
     const std::string& service,
     const std::string& version,
     const std::string& source,
-    const std::vector<ExchangeContract>& contracts) {
-    return NewContractsEnvelope(service, version, source, contracts);
+    const std::vector<ExchangeContract>& contracts,
+    bool reliable = true,
+    bool exhaustive = true) {
+    return NewContractsEnvelope(service, version, source, contracts, reliable, exhaustive);
 }
 
 // -----------------------------------------------------------------------------
@@ -422,15 +522,14 @@ inline ContractsEnvelope build_contracts_envelope(
 inline std::vector<ContractOperation> ExtractProtoTextOperations(const std::string& protoText) {
     std::vector<ContractOperation> ops;
     if (protoText.empty()) return ops;
+    const std::string clean = detail::StripCStyleComments(protoText);
 
     // 1. Resolve package prefix if declared.
     std::string pkgPrefix;
     {
-        std::istringstream iss(protoText);
+        std::istringstream iss(clean);
         std::string line;
         while (std::getline(iss, line)) {
-            size_t cpos = line.find("//");
-            if (cpos != std::string::npos) line = line.substr(0, cpos);
             std::string t = detail::TrimStr(line);
             if (t.compare(0, 7, "package") == 0 && (t.size() > 7 && std::isspace(static_cast<unsigned char>(t[7])))) {
                 size_t semi = t.find(';');
@@ -445,30 +544,30 @@ inline std::vector<ContractOperation> ExtractProtoTextOperations(const std::stri
 
     // 2. Scan top-level "service <Name> { ... }" blocks.
     size_t pos = 0;
-    while (pos < protoText.size()) {
-        size_t kw = protoText.find("service", pos);
+    while (pos < clean.size()) {
+        size_t kw = clean.find("service", pos);
         if (kw == std::string::npos) break;
-        bool boundaryBefore = (kw == 0 || !detail::IsIdentChar(protoText[kw - 1]));
-        bool boundaryAfter = (kw + 7 < protoText.size() && std::isspace(static_cast<unsigned char>(protoText[kw + 7])));
+        bool boundaryBefore = (kw == 0 || !detail::IsIdentChar(clean[kw - 1]));
+        bool boundaryAfter = (kw + 7 < clean.size() && std::isspace(static_cast<unsigned char>(clean[kw + 7])));
         if (!boundaryBefore || !boundaryAfter) {
             pos = kw + 7;
             continue;
         }
         size_t nameStart = kw + 7;
-        while (nameStart < protoText.size() && std::isspace(static_cast<unsigned char>(protoText[nameStart]))) ++nameStart;
+        while (nameStart < clean.size() && std::isspace(static_cast<unsigned char>(clean[nameStart]))) ++nameStart;
         size_t nameEnd = nameStart;
-        while (nameEnd < protoText.size() && detail::IsIdentChar(protoText[nameEnd])) ++nameEnd;
-        std::string svcName = protoText.substr(nameStart, nameEnd - nameStart);
-        size_t braceOpen = protoText.find('{', nameEnd);
+        while (nameEnd < clean.size() && detail::IsIdentChar(clean[nameEnd])) ++nameEnd;
+        std::string svcName = clean.substr(nameStart, nameEnd - nameStart);
+        size_t braceOpen = clean.find('{', nameEnd);
         if (svcName.empty() || braceOpen == std::string::npos) {
             pos = nameEnd + 1;
             continue;
         }
         size_t braceClose = 0;
-        if (!detail::FindMatchingBraceBlock(protoText, braceOpen, braceClose)) {
+        if (!detail::FindMatchingBraceBlock(clean, braceOpen, braceClose)) {
             break;
         }
-        std::string body = protoText.substr(braceOpen + 1, braceClose - braceOpen - 1);
+        std::string body = clean.substr(braceOpen + 1, braceClose - braceOpen - 1);
 
         // 3. Scan "rpc <Name>(<Req>) returns (<Resp>)" within the service body.
         size_t rpos = 0;
@@ -546,34 +645,35 @@ inline std::vector<ContractOperation> extract_proto_operations(const std::string
 inline std::vector<ContractOperation> ExtractCapnpOperations(const std::string& capnpText) {
     std::vector<ContractOperation> ops;
     if (capnpText.empty()) return ops;
+    const std::string clean = detail::StripHashComments(capnpText);
 
     auto extractBlocks = [&](const std::string& keyword, const std::string& opKind, const std::string& targetPrefix, bool isOutput, const std::string& desc) {
         size_t pos = 0;
         size_t kwLen = keyword.size();
-        while (pos < capnpText.size()) {
-            size_t kw = capnpText.find(keyword, pos);
+        while (pos < clean.size()) {
+            size_t kw = clean.find(keyword, pos);
             if (kw == std::string::npos) break;
-            bool beforeOk = (kw == 0 || !detail::IsIdentChar(capnpText[kw - 1]));
-            bool afterOk = (kw + kwLen < capnpText.size() && std::isspace(static_cast<unsigned char>(capnpText[kw + kwLen])));
+            bool beforeOk = (kw == 0 || !detail::IsIdentChar(clean[kw - 1]));
+            bool afterOk = (kw + kwLen < clean.size() && std::isspace(static_cast<unsigned char>(clean[kw + kwLen])));
             if (!beforeOk || !afterOk) {
                 pos = kw + kwLen;
                 continue;
             }
             size_t nStart = kw + kwLen;
-            while (nStart < capnpText.size() && std::isspace(static_cast<unsigned char>(capnpText[nStart]))) ++nStart;
+            while (nStart < clean.size() && std::isspace(static_cast<unsigned char>(clean[nStart]))) ++nStart;
             size_t nEnd = nStart;
-            while (nEnd < capnpText.size() && detail::IsIdentChar(capnpText[nEnd])) ++nEnd;
-            std::string itemName = capnpText.substr(nStart, nEnd - nStart);
-            size_t bOpen = capnpText.find('{', nEnd);
+            while (nEnd < clean.size() && detail::IsIdentChar(clean[nEnd])) ++nEnd;
+            std::string itemName = clean.substr(nStart, nEnd - nStart);
+            size_t bOpen = clean.find('{', nEnd);
             if (itemName.empty() || bOpen == std::string::npos) {
                 pos = nEnd + 1;
                 continue;
             }
             size_t bClose = 0;
-            if (!detail::FindMatchingBraceBlock(capnpText, bOpen, bClose)) {
+            if (!detail::FindMatchingBraceBlock(clean, bOpen, bClose)) {
                 break;
             }
-            std::string body = capnpText.substr(bOpen + 1, bClose - bOpen - 1);
+            std::string body = clean.substr(bOpen + 1, bClose - bOpen - 1);
             std::vector<std::string> lines = detail::CompactNonCommentLines(body, '#');
 
             ContractOperation op;

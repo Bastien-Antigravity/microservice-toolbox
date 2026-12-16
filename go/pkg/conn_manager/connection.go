@@ -204,6 +204,31 @@ func (mc *ManagedConnection) Write(p []byte) (n int, err error) {
 	return 0, ErrWriteFailed
 }
 
+// Receive reads the next framed message from the active connection without holding
+// any lock that could block concurrent Write() or Close() calls.
+func (mc *ManagedConnection) Receive() ([]byte, error) {
+	connPtr := mc.currentConn.Load()
+	if connPtr == nil || *connPtr == nil {
+		return nil, ErrNoConnection
+	}
+	raw := *connPtr
+	if sock, ok := raw.(interface{ Receive() ([]byte, error) }); ok {
+		return sock.Receive()
+	}
+	if framed, ok := raw.(interface{ ReadMessage() ([]byte, error) }); ok {
+		return framed.ReadMessage()
+	}
+	if rdr, ok := raw.(io.Reader); ok {
+		buf := make([]byte, 65536)
+		n, err := rdr.Read(buf)
+		if err != nil {
+			return nil, err
+		}
+		return buf[:n], nil
+	}
+	return nil, errors.New("ManagedConnection: underlying transport does not support Receive")
+}
+
 func (mc *ManagedConnection) isClosing() bool {
 	if mc.closing == nil {
 		return false

@@ -1,5 +1,5 @@
 # [FLEET-ARCHITECT] Fleet Polyglot Release
-# Sync-ID: 2026-05-11-GLOBAL-001
+# Sync-ID: 2026-12-16-GLOBAL-002
 name: Fleet Release
 
 on:
@@ -44,44 +44,61 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.25'
+          go-version: '1.25.8'
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
-      - name: Resolve Sibling Dependencies
+      - name: Set up Rust
+        if: matrix.os != 'windows-latest'
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+
+      - name: Configure Private Go Module Auth
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.FLEET_ACCESS_TOKEN }}
         run: |
-          if [ -f "go.mod" ]; then
-            dropped_replace=false
-            while IFS= read -r line; do
-              target=$(echo "$line" | awk '{print $NF}')
-              mod=$(echo "$line" | awk '{print $1}')
-              repo_dir=$(basename "$target")
-              if [ ! -d "$target" ]; then
-                echo "Cloning missing sibling dependency: $repo_dir into $target..."
-                git clone --depth 1 "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/Bastien-Antigravity/$repo_dir.git" "$target" 2>/dev/null || true
-              fi
-              if [ ! -d "$target" ]; then
-                echo "Target $target still missing, dropping replace directive for $mod"
-                go mod edit -dropreplace "$mod"
-                dropped_replace=true
-              fi
-            done < <(grep -E '=> \.\./' go.mod || true)
-            if [ "$dropped_replace" = true ]; then
-              GOWORK=off go mod tidy
-            fi
+          if [ -n "$GH_TOKEN" ]; then
+            git config --global url."https://x-access-token:${GH_TOKEN}@github.com/Bastien-Antigravity/".insteadOf "https://github.com/Bastien-Antigravity/"
           fi
 
-      - name: Build Shared Libraries
+      - name: Build Pinned Native FFI Libraries (fleet-ffi.lock)
+        if: matrix.os != 'windows-latest'
         shell: bash
         run: |
-          if grep -q "^build-all:" Makefile; then
-            make build-all
-          elif grep -q "^build:" Makefile; then
-            make build
+          mkdir -p "$HOME/.bastien/lib"
+          EXT="so"
+          if [ "${{ matrix.os }}" = "macos-latest" ]; then
+            EXT="dylib"
+            echo "DYLD_LIBRARY_PATH=$HOME/.bastien/lib:${DYLD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          else
+            echo "LD_LIBRARY_PATH=$HOME/.bastien/lib:${LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          fi
+          if [ -f fleet-ffi.lock ]; then
+            set -a
+            . ./fleet-ffi.lock
+            set +a
+            build_pinned_ffi() {
+              local repo="$1" sha="$2" base="$3" pkg="$4"
+              if [ -z "$sha" ]; then return 0; fi
+              local tmpdir
+              tmpdir=$(mktemp -d)
+              git init "$tmpdir"
+              git -C "$tmpdir" fetch --depth 1 "https://github.com/Bastien-Antigravity/${repo}.git" "$sha"
+              git -C "$tmpdir" checkout FETCH_HEAD
+              (
+                cd "$tmpdir"
+                GOWORK=off go mod download
+                GOWORK=off go mod verify
+                GOWORK=off CGO_ENABLED=1 go build -buildmode=c-shared -o "$HOME/.bastien/lib/${base}.${EXT}" "$pkg"
+              )
+              rm -rf "$tmpdir"
+            }
+            build_pinned_ffi "distributed-config" "${DISTRIBUTED_CONFIG_SHA:-}" "libdistconf" "./cmd/libdistconf"
+            build_pinned_ffi "universal-logger" "${UNIVERSAL_LOGGER_SHA:-}" "libunilog" "./src/cgo_bridge"
+            build_pinned_ffi "safe-socket" "${SAFE_SOCKET_SHA:-}" "libsafesocket" "./cmd/libsafesocket"
           fi
 
       - name: Package Python SDK
@@ -101,15 +118,27 @@ jobs:
           python -m pip install --upgrade pip build setuptools wheel
           python -m build --wheel
 
-      - name: Run Unit & Import Smoke Tests
+      - name: Run Authoritative Polyglot Release Verification
         shell: bash
         run: |
-          GOWORK=off go test ./go/pkg/version ./go/pkg/serializers ./go/pkg/business ./go/pkg/config ./go/pkg/connectivity ./go/pkg/spec ./go/pkg/wiretap
+          GOWORK=off go vet ./go/...
+          GOWORK=off go test -count=1 ./go/...
           if [ "${{ matrix.os }}" = "ubuntu-latest" ]; then
-            python -m pip install pytest
+            python -m pip install pytest ruff
             python -m pip install --force-reinstall python/dist/*.whl
             python -c "import microservice_toolbox; print('microservice_toolbox import smoke OK')"
-            python -m pytest python/tests/test_version.py python/tests/test_spec.py python/tests/test_contracts.py python/tests/test_wiretap.py python/tests/test_business_models.py python/tests/test_serializers.py python/tests/test_connectivity.py python/tests/test_ensure_safe_logger.py python/tests/test_lifecycle.py python/tests/test_lib_loader.py
+            ruff check --select F811,F821 python/
+            python -m pytest -v python/tests
+            cargo check --manifest-path rust/Cargo.toml --all-targets --locked
+            cargo test --manifest-path rust/Cargo.toml --locked
+            cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release
+            cmake --build cpp/build --parallel
+            ctest --test-dir cpp/build --output-on-failure
+          elif [ "${{ matrix.os }}" = "macos-latest" ]; then
+            cargo test --manifest-path rust/Cargo.toml --locked
+            cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release
+            cmake --build cpp/build --parallel
+            ctest --test-dir cpp/build --output-on-failure
           fi
 
       - name: Upload artifacts

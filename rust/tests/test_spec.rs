@@ -246,6 +246,38 @@ struct Packet {
     assert_eq!(notifier_ops.len(), 1);
     assert_eq!(notifier_ops[0].name, "NotifierMsg");
     assert_eq!(notifier_ops[0].kind, "STRUCT");
+
+    // Comment stripping & explicit reliability/exhaustiveness options
+    let commented_proto = r#"
+syntax = "proto3";
+package demo.v1;
+// service GhostSvc { rpc Fake (A) returns (B); }
+service LiveSvc {
+  // rpc IgnoredLine (A) returns (B);
+  /* rpc IgnoredBlock (A) returns (B); */
+  rpc ActiveOp (Req) returns (stream Resp);
+}
+"#;
+    let clean_ops = extract_proto_operations(commented_proto);
+    assert_eq!(clean_ops.len(), 1);
+    assert_eq!(clean_ops[0].name, "ActiveOp");
+    assert_eq!(clean_ops[0].kind, "SERVER_STREAM");
+
+    let commented_capnp = r#"
+# struct GhostStruct { a @0 :Text; }
+struct Outer {
+  id @0 :Text;
+  body :union { a @1 :Void; b @2 :Text; }
+  tail @3 :UInt64;
+}
+"#;
+    let clean_cap = extract_capnp_operations(commented_capnp);
+    assert_eq!(clean_cap.len(), 1);
+    assert_eq!(clean_cap[0].name, "Outer");
+    assert!(clean_cap[0].input.contains("tail @3 :UInt64"));
+
+    let partial = new_contracts_envelope_with_options("partial_rs", "1.0.0", "manual", vec![], true, false);
+    assert!(partial.reliable && !partial.exhaustive);
 }
 
 #[test]

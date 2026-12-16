@@ -485,3 +485,83 @@ def test_split_bind_and_advertise_host_discovery(tmp_path):
         assert peer_ac.get_capability("notif_server")["ip"] == "100.64.0.22"
     finally:
         os.chdir(old_cwd)
+
+
+def test_explicit_missing_config_path_and_malformed_yaml_fail_fast(tmp_path, monkeypatch):
+    missing = tmp_path / "does_not_exist.yaml"
+    monkeypatch.setenv("CONFIG_PATH", str(missing))
+    with pytest.raises(FileNotFoundError, match="Explicit CONFIG_PATH"):
+        load_config("standalone", input_args=[])
+
+    bad_yaml = tmp_path / "malformed.yaml"
+    bad_yaml.write_text("capabilities:\n  svc:\n    ip: [unterminated\n", encoding="utf-8")
+    monkeypatch.setenv("CONFIG_PATH", str(bad_yaml))
+    with pytest.raises(ValueError, match="Failed to parse YAML"):
+        load_config("standalone", input_args=[])
+
+
+def test_port_validation_rejects_non_numeric_and_out_of_range(tmp_path, monkeypatch):
+    monkeypatch.delenv("CONFIG_PATH", raising=False)
+    monkeypatch.delenv("SHARED_CONFIG_PATH", raising=False)
+
+    bad_alpha = tmp_path / "bad_alpha.yaml"
+    bad_alpha.write_text("capabilities:\n  svc:\n    ip: '127.0.0.1'\n    port: 'abc'\n", encoding="utf-8")
+    monkeypatch.setenv("CONFIG_PATH", str(bad_alpha))
+    with pytest.raises(ValueError, match="Invalid port"):
+        load_config("standalone", input_args=[])
+
+    bad_range = tmp_path / "bad_range.yaml"
+    bad_range.write_text("capabilities:\n  svc:\n    ip: '127.0.0.1'\n    port: '70000'\n", encoding="utf-8")
+    monkeypatch.setenv("CONFIG_PATH", str(bad_range))
+    with pytest.raises(ValueError, match="out of TCP/UDP range"):
+        load_config("standalone", input_args=[])
+
+
+def test_production_requires_ffi_bridge_without_explicit_fallback(tmp_path, monkeypatch):
+    from microservice_toolbox.config import loader as cfg_loader
+
+    cfg_file = tmp_path / "production.yaml"
+    cfg_file.write_text("common:\n  name: prod-svc\n", encoding="utf-8")
+    monkeypatch.setenv("CONFIG_PATH", str(cfg_file))
+    monkeypatch.delenv("BASTIEN_ALLOW_NATIVE_CONFIG_FALLBACK", raising=False)
+    monkeypatch.setattr(cfg_loader, "lib", None)
+
+    with pytest.raises(RuntimeError, match="libdistconf FFI bridge is mandatory"):
+        load_config("production", input_args=[])
+
+    monkeypatch.setenv("BASTIEN_ALLOW_NATIVE_CONFIG_FALLBACK", "true")
+    ac = load_config("production", input_args=[])
+    assert ac.get_service_name() == "prod-svc"
+
+
+def test_sync_from_bridge_replaces_deleted_remote_keys_atomically(monkeypatch):
+    import json
+    from unittest.mock import MagicMock
+    from microservice_toolbox.config import loader as cfg_loader
+
+    ac = object.__new__(AppConfig)
+    ac._handle = 42
+    ac.logger = MagicMock()
+    ac.data = {
+        "common": {"name": "svc", "removed_key": "stale"},
+        "capabilities": {
+            "svc_a": {"ip": "127.0.0.1", "port": "8000"},
+            "removed_svc": {"ip": "127.0.0.1", "port": "8001"},
+        },
+        "local": {"private_flag": True},
+    }
+
+    bridge_payload = json.dumps({
+        "common": {"name": "svc"},
+        "capabilities": {"svc_a": {"ip": "127.0.0.1", "port": "8000"}},
+    })
+    fake_lib = MagicMock()
+    fake_lib.DistConf_GetFullConfig.return_value = bridge_payload
+    monkeypatch.setattr(cfg_loader, "lib", fake_lib)
+    monkeypatch.setattr(cfg_loader, "ffi_ptr_to_str", lambda _lib, val: val)
+
+    ac._sync_from_bridge()
+
+    assert "removed_svc" not in ac.data["capabilities"]
+    assert "removed_key" not in ac.data["common"]
+    assert ac.data["local"]["private_flag"] is True

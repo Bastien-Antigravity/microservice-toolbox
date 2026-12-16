@@ -20,13 +20,13 @@ def test_network_manager_connect_blocking():
 
 
 def test_network_manager_retry_logic():
-    nm = new_network_manager(max_retries=2, base_delay_ms=10)
+    nm = new_network_manager(max_retries=3, base_delay_ms=10)
 
-    # Mock establish_connection to fail twice then succeed
+    # Mock establish_connection to fail twice then succeed on the 3rd attempt
     mock_conn = MagicMock()
     nm.establish_connection = MagicMock(side_effect=[Exception("Fail 1"), Exception("Fail 2"), mock_conn])
 
-    # This should succeed on the 3rd attempt (after 2 retries)
+    # max_retries == max_attempts (Go parity): 3 attempts allows 2 failures + 1 success
     mc = nm.connect_blocking("127.0.0.1", "8080", "1.2.3.4", "test")
     assert mc.current_conn == mock_conn
     assert nm.establish_connection.call_count == 3
@@ -163,10 +163,10 @@ def test_managed_connection_reconnect_max_retries():
     with pytest.raises(MaxRetriesReachedError):
         mc.write(b"hello")
 
-    # First reconnect() inside connect_blocking: i=0 (fail), i=1 (fail), i=2 (raises, caught in connect_blocking)
-    # Second reconnect() inside write(): i=0 (fail), i=1 (fail), i=2 (raises)
-    # Total calls: 6
-    assert nm.establish_connection.call_count == 6
+    # First reconnect() inside connect_blocking: 2 attempts (i=0, i=1) -> raises, caught in connect_blocking
+    # Second reconnect() inside write(): 2 attempts (i=0, i=1) -> raises MaxRetriesReachedError
+    # Total calls: 4 (1:1 parity with Go reconnectWithLimit)
+    assert nm.establish_connection.call_count == 4
 
 
 def test_network_manager_connect_capability_resolution():
@@ -331,6 +331,71 @@ def test_infinite_retry_write_fast_fails_and_recovers_in_background():
     assert mc.current_conn is mock_conn
     assert mc.write(b"hello") == 5
     mc.close()
+
+
+def test_establish_connection_propagates_local_tls_config(monkeypatch):
+    from microservice_toolbox.config.local_tls import LocalTLSConfig
+    from microservice_toolbox.conn_manager import manager as cm_mgr
+
+    captured = {}
+
+    class DummySocketConfig:
+        def __init__(self, **kwargs):
+            captured["cfg"] = kwargs
+
+    class DummySafeSocketModule:
+        SocketConfig = DummySocketConfig
+
+        @staticmethod
+        def create_with_config(profile, address, config, socket_type, auto_connect):
+            captured["call"] = (profile, address, socket_type, auto_connect)
+            return MagicMock()
+
+    monkeypatch.setattr(cm_mgr, "safesocket", DummySafeSocketModule)
+
+    mock_ac = MagicMock()
+    mock_ac.get_service_name.return_value = "trade-svc"
+    mock_ac.get_local_tls_config.return_value = LocalTLSConfig(
+        cert_file="/etc/tls/trade.crt",
+        key_file="/etc/tls/trade.key",
+        ca_file="/etc/tls/ca.crt",
+        verify_client=True,
+    )
+    mock_ac.get_local.return_value = "strict"
+
+    nm = new_network_manager(app_config=mock_ac, connect_timeout_ms=1500)
+    nm.establish_connection("127.0.0.1", "9020", "198.51.100.2", "standalone")
+
+    assert captured["call"] == ("auto", "127.0.0.1:9020", "client", True)
+    assert captured["cfg"]["cert_file"] == "/etc/tls/trade.crt"
+    assert captured["cfg"]["key_file"] == "/etc/tls/trade.key"
+    assert captured["cfg"]["ca_file"] == "/etc/tls/ca.crt"
+    assert captured["cfg"]["tls_mode"] == "strict"
+    assert captured["cfg"]["verify_client"] is True
+    assert captured["cfg"]["handshake_timeout_ms"] == 1500
+
+
+def test_managed_connection_partial_write_does_not_replay():
+    from microservice_toolbox.conn_manager.errors import WriteFailedError
+
+    class PartialWriteError(OSError):
+        def __init__(self, msg, bytes_written):
+            super().__init__(msg)
+            self.bytes_written = bytes_written
+
+    nm = new_network_manager(max_retries=3, base_delay_ms=5)
+    mock_conn = MagicMock()
+    mock_conn.send.side_effect = PartialWriteError("broken pipe mid-frame", bytes_written=4)
+    nm.establish_connection = MagicMock(return_value=mock_conn)
+
+    mc = nm.connect_blocking("127.0.0.1", "9020", "", "auto")
+    with pytest.raises(WriteFailedError, match="partial write"):
+        mc.write(b"framed-message")
+
+    assert mock_conn.send.call_count == 1
+    assert nm.establish_connection.call_count == 1
+    assert mock_conn.close.called
+    assert mc.current_conn is None
 
 
 

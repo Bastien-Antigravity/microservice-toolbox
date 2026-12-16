@@ -10,9 +10,14 @@
 // -----------------------------------------------------------------------------
 
 #include <cassert>
+#include <chrono>
+#include <cstdlib>
+#include <fstream>
 #include <iostream>
-#include <vector>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "../include/microservice_toolbox/connectivity/Resolver.hpp"
 #include "../include/microservice_toolbox/lifecycle/LifecycleManager.hpp"
@@ -76,7 +81,47 @@ void test_lifecycle_manager_lifo() {
     assert(executed.size() == 3);
     assert(executed[0] == "third" && executed[1] == "second" && executed[2] == "first");
 
-    std::cout << "  Passed (Hooks registered and LIFO executed)." << std::endl;
+    // Pre-wait RequestShutdown must not be wiped out when Wait() starts
+    bool pre_wait_ran = false;
+    lifecycle::LifecycleManager lm_pre;
+    lm_pre.Register("pre_wait", [&]() { pre_wait_ran = true; });
+    lifecycle::LifecycleManager::RequestShutdown();
+    lm_pre.Wait();
+    assert(pre_wait_ran);
+
+    // Bounded per-hook timeout must advance past hung hooks
+    lifecycle::LifecycleManager lm_timeout(nullptr, std::chrono::milliseconds(40));
+    std::mutex mu;
+    std::vector<std::string> timeout_order;
+    lm_timeout.Register("first_surviving", [&]() {
+        std::lock_guard<std::mutex> lk(mu);
+        timeout_order.push_back("first_surviving");
+    });
+    lm_timeout.Register("second_hung", [&]() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            timeout_order.push_back("second_hung_started");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    });
+    lm_timeout.Register("third_fast", [&]() {
+        std::lock_guard<std::mutex> lk(mu);
+        timeout_order.push_back("third_fast");
+    });
+    auto start = std::chrono::steady_clock::now();
+    lm_timeout.ExecuteCleanups();
+    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start).count();
+    assert(elapsed_ms < 350);
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        assert(timeout_order.size() == 3);
+        assert(timeout_order[0] == "third_fast");
+        assert(timeout_order[1] == "second_hung_started");
+        assert(timeout_order[2] == "first_surviving");
+    }
+
+    std::cout << "  Passed (Hooks registered, pre-wait shutdown, timeout & LIFO executed)." << std::endl;
 }
 
 void test_business_models() {
@@ -234,10 +279,57 @@ void test_wiretap() {
     assert(resp.status == "ok" && !resp.enabled);
 
     assert(SanitizePayloadSummary("secret=ENC(abc123xyz)") == "secret=ENC([REDACTED])");
+    std::string cred = SanitizePayloadSummary("Authorization: Bearer tok_xyz password=hunter2 api_key=ENC(abc) secret:top");
+    assert(cred.find("Bearer [REDACTED]") != std::string::npos);
+    assert(cred.find("password=[REDACTED]") != std::string::npos);
+    assert(cred.find("api_key=ENC([REDACTED])") != std::string::npos);
+    assert(cred.find("secret:[REDACTED]") != std::string::npos);
+    assert(cred.find("tok_xyz") == std::string::npos && cred.find("hunter2") == std::string::npos);
+
     std::string long_payload(300, 'A');
     std::string sanitized_long = SanitizePayloadSummary(long_payload);
     assert(sanitized_long.size() == 256);
     assert(sanitized_long.substr(253) == "...");
+
+    // Multi-reporter summation, restart reset & active_conns == 0 + _overflow channel cap
+    Reset();
+    IngestPayload pa{"worker-a", "2026-12-16T00:00:00Z", true, {}};
+    EdgeReport ea;
+    ea.source = "worker"; ea.target = "log-server"; ea.protocol = "SAFESOCKET";
+    ea.framing = "SafeSocket"; ea.active_conns = 2; ea.total_frames = 100; ea.total_bytes = 1000;
+    pa.edges.push_back(ea);
+    MergeRemotePayload(pa);
+
+    IngestPayload pb{"worker-b", "2026-12-16T00:00:00Z", true, {}};
+    EdgeReport eb = ea;
+    eb.active_conns = 1; eb.total_frames = 80; eb.total_bytes = 800;
+    pb.edges.push_back(eb);
+    MergeRemotePayload(pb);
+
+    auto agg = Snapshot();
+    assert(agg.size() == 1);
+    assert(agg[0].total_frames == 180);
+    assert(agg[0].active_conns == 3);
+
+    pa.edges[0].active_conns = 0;
+    pa.edges[0].total_frames = 5;
+    MergeRemotePayload(pa);
+    auto agg2 = Snapshot();
+    assert(agg2[0].total_frames == 85);
+    assert(agg2[0].active_conns == 1);
+
+    Reset();
+    for (size_t i = 0; i < kMaxChannelsPerEdge + 5; ++i) {
+        RecordEvent("cap-src", "cap-dst", "SAFESOCKET", "SafeSocket", "ch-" + std::to_string(i));
+    }
+    auto cap_snap = Snapshot();
+    assert(cap_snap.size() == 1);
+    assert(cap_snap[0].channels.size() == kMaxChannelsPerEdge + 1);
+    bool found_overflow = false;
+    for (const auto& ch : cap_snap[0].channels) {
+        if (ch.channel == kOverflowChannelName && ch.frames == 5) found_overflow = true;
+    }
+    assert(found_overflow);
 
     Reset();
     std::cout << "  Passed." << std::endl;
@@ -275,12 +367,19 @@ void test_conn_manager_reload() {
 
 void test_conn_manager_app_config_binding() {
     std::cout << "Testing ConnManager AppConfig attachment..." << std::endl;
+    const std::string tmp_yaml = "/tmp/mtb_cpp_test_modules_standalone.yaml";
+    {
+        std::ofstream out(tmp_yaml);
+        out << "common:\n  name: cpp-modules-test\n  public_ip: 127.0.0.1\ncapabilities:\n  log_server:\n    ip: 127.0.0.1\n    port: '19020'\n";
+    }
+    setenv("CONFIG_PATH", tmp_yaml.c_str(), 1);
     auto ac = config::LoadConfigWithLogger("standalone", std::make_shared<utils::StdOutLogger>());
     assert(ac != nullptr);
 
     auto nm = conn_manager::NetworkManager::NewWithConfig(std::move(ac));
     assert(nm->app_config != nullptr);
     assert(nm->app_config->GetProfile() == "standalone");
+    assert(nm->max_retries == -1);
 
     // Test missing capability throws cleanly
     bool threw = false;

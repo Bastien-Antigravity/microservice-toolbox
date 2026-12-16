@@ -268,6 +268,9 @@ def new_contracts_envelope(
     version: str,
     source: str,
     contracts: typeSequence[typeAny],
+    *,
+    reliable: bool = True,
+    exhaustive: bool = True,
 ) -> ContractsEnvelope:
     ver = (version or "").strip()
     src = (source or "").strip() or f"{service} runtime"
@@ -275,8 +278,8 @@ def new_contracts_envelope(
     return ContractsEnvelope(
         service=service,
         version=ver,
-        reliable=True,
-        exhaustive=True,
+        reliable=bool(reliable),
+        exhaustive=bool(exhaustive),
         generated_at=gen_at,
         source=src,
         contracts=list(contracts or []),
@@ -288,8 +291,18 @@ def build_contracts_envelope(
     version: str,
     source: str,
     contracts: typeSequence[typeAny],
+    *,
+    reliable: bool = True,
+    exhaustive: bool = True,
 ) -> typeDict[str, typeAny]:
-    return new_contracts_envelope(service, version, source, contracts).to_dict()
+    return new_contracts_envelope(
+        service,
+        version,
+        source,
+        contracts,
+        reliable=reliable,
+        exhaustive=exhaustive,
+    ).to_dict()
 
 
 # -----------------------------------------------------------------------------------------------
@@ -359,12 +372,100 @@ def _extract_brace_body(text: str, open_idx: int) -> typeOptional[tuple[str, int
     return None
 
 
+def _strip_c_style_comments(text: str) -> str:
+    out: typeList[str] = []
+    in_string = False
+    in_line = False
+    in_block = False
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if in_line:
+            if c == "\n":
+                in_line = False
+                out.append("\n")
+            i += 1
+            continue
+        if in_block:
+            if c == "*" and i + 1 < n and text[i + 1] == "/":
+                in_block = False
+                i += 2
+                continue
+            if c == "\n":
+                out.append("\n")
+            i += 1
+            continue
+        if in_string:
+            out.append(c)
+            if c == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if c == '"':
+                in_string = False
+            i += 1
+            continue
+        if c == '"':
+            in_string = True
+            out.append(c)
+            i += 1
+        elif c == "/" and i + 1 < n and text[i + 1] == "/":
+            in_line = True
+            i += 2
+        elif c == "/" and i + 1 < n and text[i + 1] == "*":
+            in_block = True
+            i += 2
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def _strip_hash_comments(text: str) -> str:
+    out: typeList[str] = []
+    in_string = False
+    in_comment = False
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if in_comment:
+            if c == "\n":
+                in_comment = False
+                out.append("\n")
+            i += 1
+            continue
+        if in_string:
+            out.append(c)
+            if c == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if c == '"':
+                in_string = False
+            i += 1
+            continue
+        if c == '"':
+            in_string = True
+            out.append(c)
+            i += 1
+        elif c == "#":
+            in_comment = True
+            i += 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
 def extract_proto_operations(proto_text: str) -> typeList[ContractOperation]:
     """Parses protobuf service and rpc declarations from raw .proto IDL text."""
     ops: typeList[ContractOperation] = []
     if not proto_text:
         return ops
-    pkg_match = reSearch(r"^\s*package\s+([A-Za-z0-9_.]+)\s*;", proto_text, reMULTILINE)
+    clean = _strip_c_style_comments(proto_text)
+    pkg_match = reSearch(r"^\s*package\s+([A-Za-z0-9_.]+)\s*;", clean, reMULTILINE)
     pkg_prefix = f"{pkg_match.group(1)}." if pkg_match else ""
     svc_head_re = reCompile(r"\bservice\s+([A-Za-z0-9_]+)\s*\{")
     rpc_re = reCompile(
@@ -372,12 +473,12 @@ def extract_proto_operations(proto_text: str) -> typeList[ContractOperation]:
     )
 
     pos = 0
-    while pos < len(proto_text):
-        match = svc_head_re.search(proto_text, pos)
+    while pos < len(clean):
+        match = svc_head_re.search(clean, pos)
         if not match:
             break
         svc_name = match.group(1)
-        extracted = _extract_brace_body(proto_text, match.end() - 1)
+        extracted = _extract_brace_body(clean, match.end() - 1)
         if extracted is None:
             break
         body, close_idx = extracted
@@ -423,18 +524,19 @@ def extract_capnp_operations(capnp_text: str) -> typeList[ContractOperation]:
     ops: typeList[ContractOperation] = []
     if not capnp_text:
         return ops
+    clean = _strip_hash_comments(capnp_text)
     for kw, kind, target_pfx, is_output, desc in (
         ("enum", "ENUM", "enum ", True, "Cap'n Proto enum definition"),
         ("struct", "STRUCT", "struct ", False, "Cap'n Proto wire struct definition"),
     ):
         head_re = reCompile(rf"\b{kw}\s+([A-Za-z0-9_]+)\s*\{{")
         pos = 0
-        while pos < len(capnp_text):
-            match = head_re.search(capnp_text, pos)
+        while pos < len(clean):
+            match = head_re.search(clean, pos)
             if not match:
                 break
             name = match.group(1)
-            extracted = _extract_brace_body(capnp_text, match.end() - 1)
+            extracted = _extract_brace_body(clean, match.end() - 1)
             if extracted is None:
                 break
             body, close_idx = extracted

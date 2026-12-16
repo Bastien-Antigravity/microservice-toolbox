@@ -1,23 +1,28 @@
 // -----------------------------------------------------------------------------
 // ESSENTIAL PROCESS:
 // Defines WireTap JSON wire contracts, lock-free atomic edge/channel accumulator
-// structs, and ENC(...) secret-redacting payload summary sanitization.
+// structs, cardinality limits, and secret-redacting payload summary sanitization.
 //
 // DATA FLOW:
 // 1. Input: Raw payload summaries and telemetry metrics recorded on hot paths.
-// 2. Logic: Redacts ENC(...) blocks, truncates summaries to 256 bytes, and holds atomic counters.
+// 2. Logic: Redacts ENC(...), Bearer tokens, and credential key-value fragments,
+//    truncates UTF-8 safely to 256 bytes, and holds atomic counters.
 // 3. Output: Serializable EdgeReport, ChannelMetric, IngestPayload, and IngestResponse structs.
 //
 // KEY PARAMETERS:
 // - MaxPayloadSummaryBytes: Maximum byte length persisted per channel summary (256B).
+// - MaxEdges / MaxChannelsPerEdge: Hard telemetry cardinality caps preventing OOM.
 // -----------------------------------------------------------------------------
 
 package wiretap
 
 import (
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
+	"unicode/utf8"
 )
 
 // -----------------------------------------------------------------------------
@@ -82,17 +87,18 @@ type atomicChannelEntry struct {
 }
 
 type atomicEdgeEntry struct {
-	source      string
-	target      string
-	protocol    string
-	framing     atomic.Pointer[string]
-	activeConns atomic.Int64
-	totalFrames atomic.Uint64
-	totalBytes  atomic.Uint64
-	totalErrors atomic.Uint64
-	lastSeenMs  atomic.Int64
-	isExternal  atomic.Bool
-	channels    sync.Map // string(channel) -> *atomicChannelEntry
+	source       string
+	target       string
+	protocol     string
+	framing      atomic.Pointer[string]
+	activeConns  atomic.Int64
+	totalFrames  atomic.Uint64
+	totalBytes   atomic.Uint64
+	totalErrors  atomic.Uint64
+	lastSeenMs   atomic.Int64
+	isExternal   atomic.Bool
+	channelCount atomic.Int64
+	channels     sync.Map // string(channel) -> *atomicChannelEntry
 }
 
 // -----------------------------------------------------------------------------
@@ -100,11 +106,25 @@ type atomicEdgeEntry struct {
 const (
 	// MaxPayloadSummaryBytes is the maximum byte length stored for a WireTap channel payload summary.
 	MaxPayloadSummaryBytes = 256
-	redactedENCToken       = "ENC([REDACTED])"
+	// MaxEdges caps local tracked edges to prevent unbounded memory growth.
+	MaxEdges = 512
+	// MaxChannelsPerEdge caps distinct segregated channels per edge before routing to OverflowChannelName.
+	MaxChannelsPerEdge = 128
+	// OverflowChannelName aggregates metrics once an edge reaches MaxChannelsPerEdge.
+	OverflowChannelName = "_overflow"
+	// DefaultReporterTTL expires stale remote reporter snapshots when a service stops reporting.
+	DefaultReporterTTL = 15 * time.Second
+
+	redactedENCToken = "ENC([REDACTED])"
 )
 
-// SanitizePayloadSummary redacts any ENC(...) secret tokens and caps the summary length
-// to at most MaxPayloadSummaryBytes (256) bytes (appending "..." if truncated).
+var (
+	bearerSecretRE = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9\-._~+/=]+`)
+	kvSecretRE     = regexp.MustCompile(`(?i)\b(password|passwd|secret|api_key|apikey|token|authorization)(\s*[:=]\s*)([^\s,&;"']+)`)
+)
+
+// SanitizePayloadSummary redacts ENC(...), Bearer tokens, and sensitive credential
+// key-value fragments, and truncates UTF-8 safely to at most MaxPayloadSummaryBytes (256) bytes.
 func SanitizePayloadSummary(raw string) string {
 	if raw == "" {
 		return ""
@@ -132,8 +152,26 @@ func SanitizePayloadSummary(raw string) string {
 		}
 		s = b.String()
 	}
-	if len(s) > MaxPayloadSummaryBytes {
-		return s[:MaxPayloadSummaryBytes-3] + "..."
+
+	s = bearerSecretRE.ReplaceAllString(s, "Bearer [REDACTED]")
+	s = kvSecretRE.ReplaceAllStringFunc(s, func(match string) string {
+		sub := kvSecretRE.FindStringSubmatch(match)
+		if len(sub) != 4 {
+			return match
+		}
+		val := sub[3]
+		if strings.HasPrefix(val, "ENC(") || strings.HasPrefix(val, "[REDACTED]") || strings.EqualFold(val, "Bearer") {
+			return match
+		}
+		return sub[1] + sub[2] + "[REDACTED]"
+	})
+
+	if len(s) <= MaxPayloadSummaryBytes {
+		return s
 	}
-	return s
+	cut := MaxPayloadSummaryBytes - 3
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "..."
 }

@@ -69,11 +69,11 @@ Unified OpenMFE service registration and microservice-owned Exchange Contract de
 - **Polyglot Support**: Go (`go/pkg/spec`), Python (`microservice_toolbox.contracts` / `spec`), Rust (`rust/src/spec.rs` + `rust/src/lib.rs::contracts`), C++17 (`cpp/include/microservice_toolbox/spec/contracts.hpp` & `spec.hpp`), and pure C11/C99 (`cpp/include/microservice_toolbox/spec/contracts.h`).
 
 ### 7. Real-Time Transport WireTap (`wiretap`)
-Lock-free, real-time inter-service connection and segregated channel telemetry across **SafeSocket TCP**, **gRPC**, **NATS**, **HTTP REST**, and **External Gateways/MCP Clients** in **Go, Python, Rust, and C++17**:
-- **Atomic Switch**: Enabled by default and controlled via `common.wiretap_enabled` (or `local.wiretap_enabled`) in `AppConfig` (`SetEnabled(bool)` / `set_enabled(bool)`) with zero mutexes on the hot path and live runtime hot-reload.
-- **Segregated Channel Tracking**: Captures per-edge logical sub-channels (`RegisterService`, `SendEvent`, `DispatchNotification`, `mcp:tool:*`, NATS subjects) with live frame and byte counters (`EdgeReport`, `ChannelMetric` / `ChannelStat`).
-- **Payload Cap & Secret Redaction**: `SanitizePayloadSummary` automatically redacts any `ENC(...)` secret token (`ENC([REDACTED])`) and truncates payload summaries to at most 256 bytes (`...`) before storing or merging snapshots.
-- **Zero-Touch Mesh Integration**: Automatically initialized by `BootstrapService` (Go) and `init_microservice` (Python), or configured via `ConfigureFromConfig` / `configure_from_config` in C++ and Rust, streaming `EdgeReport` snapshots to `web-interface` (`/api/v1/system/wiretap/ingest`).
+Switchable, low-overhead real-time inter-service connection and segregated channel telemetry across **SafeSocket TCP**, **gRPC**, **NATS**, **HTTP REST**, and **External Gateways/MCP Clients** in **Go, Python, Rust, and C++17**:
+- **Atomic Fast-Off & Per-Language Synchronization**: Controlled via `common.wiretap_enabled` (or `local.wiretap_enabled`) in `AppConfig` (`SetEnabled(bool)` / `set_enabled(bool)`) with zero-lock fast-off across all languages: lock-free `sync.Map` + atomics in Go, read-mostly `RwLock`/`shared_mutex` + cache-padded atomic counters in Rust and C++, and a thread-safe `threading.Lock` store in Python.
+- **Per-Reporter Aggregation & Bounded Cardinality**: Tracks per-edge logical sub-channels (`safesocket:lifecycle`, `safesocket:frame`, `RegisterService`, `mcp:tool:*`, NATS subjects) with hard cardinality caps (`MaxEdges = 512`, `MaxChannelsPerEdge = 128` + `_overflow` bucket) and instance-keyed `MergeRemotePayload` aggregation with TTL expiry, accurate `ActiveConns == 0` tracking, and service-restart counter handling.
+- **UTF-8 256-Byte Payload Cap & Secret Redaction**: `SanitizePayloadSummary` automatically redacts `ENC(...)` blocks (`ENC([REDACTED])`), `Bearer` tokens, and credential key-value pairs (`password=`, `secret=`, `api_key=`, `token=`), truncating strictly at UTF-8 codepoint boundaries to at most 256 bytes (`...`).
+- **Zero-Touch Mesh Integration**: Automatically initialized by `BootstrapService` (Go) and `init_microservice` (Python), or configured via `ConfigureFromConfig` / `configure_from_config` in C++ and Rust, streaming `EdgeReport` snapshots to `web-interface` (`/api/v1/system/wiretap/ingest`) with optional M2M Bearer authentication.
 
 ---
 

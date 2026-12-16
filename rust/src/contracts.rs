@@ -12,8 +12,8 @@
 
 pub use crate::spec::{
     build_contracts_envelope, display_address, extract_capnp_operations, extract_proto_operations,
-    new_contracts_envelope, read_schema_file, resolve_contract_port, ContractOperation,
-    ContractPeer, ContractsEnvelope, ExchangeContract,
+    new_contracts_envelope, new_contracts_envelope_with_options, read_schema_file,
+    resolve_contract_port, ContractOperation, ContractPeer, ContractsEnvelope, ExchangeContract,
 };
 
 //-----------------------------------------------------------------------------------------------

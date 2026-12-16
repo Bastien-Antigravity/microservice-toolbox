@@ -19,6 +19,7 @@ from threading import Lock as threadingLock, Thread as threadingThread
 from time import sleep as timeSleep
 from typing import TYPE_CHECKING as typeChecking, Any as typeAny, Optional as typeOptional, Tuple as typeTuple
 
+from .. import wiretap
 from .errors import MaxRetriesReachedError, NoConnectionError, WriteFailedError
 
 if typeChecking:
@@ -122,6 +123,52 @@ class ManagedConnection:
 
     # -----------------------------------------------------------------------------------------------
 
+    def _emit_wiretap_lifecycle(self, delta: int, summary: str) -> None:
+        if not wiretap.is_enabled():
+            return
+        ep = self.endpoint
+        target = self.capability or ep.address
+        prof = ep.profile if ep.profile not in ("", "standalone", "test", "staging", "production", "default") else "auto"
+        wiretap.record_event(
+            source=wiretap.get_local_service(),
+            target=target,
+            protocol="SAFESOCKET",
+            framing=f"SafeSocket/TCP ({prof})",
+            channel="safesocket:lifecycle",
+            category="lifecycle",
+            direction="outbound",
+            payload_summary=summary,
+            bytes_count=0,
+            is_err=False,
+            conn_delta=delta,
+        )
+
+    # -----------------------------------------------------------------------------------------------
+
+    def _emit_wiretap_io(self, direction: str, byte_count: int, is_err: bool) -> None:
+        if not wiretap.is_enabled():
+            return
+        ep = self.endpoint
+        target = self.capability or ep.address
+        prof = ep.profile if ep.profile not in ("", "standalone", "test", "staging", "production", "default") else "auto"
+        channel = "safesocket:heartbeat" if byte_count == 0 else "safesocket:frame"
+        category = "heartbeat" if byte_count == 0 else "frame"
+        wiretap.record_event(
+            source=wiretap.get_local_service(),
+            target=target,
+            protocol="SAFESOCKET",
+            framing=f"SafeSocket/TCP ({prof})",
+            channel=channel,
+            category=category,
+            direction=direction,
+            payload_summary=direction,
+            bytes_count=byte_count,
+            is_err=is_err,
+            conn_delta=0,
+        )
+
+    # -----------------------------------------------------------------------------------------------
+
     def _dial_once(self, ep: typeOptional[Endpoint] = None) -> Endpoint:
         """Performs a single serialized dial attempt without backoff sleep."""
         with self._dial_lock:
@@ -140,6 +187,7 @@ class ManagedConnection:
                         self.nm.logger.debug(f"{self.Name} : close after shutdown failed: {close_err}")
                     raise NoConnectionError(f"{self.Name} : connection closed during dial")
                 self.current_conn = conn
+            self._emit_wiretap_lifecycle(1, "connect")
             self.nm.logger.info(f"{self.Name} : Reconnected to {ep.address}")
             return ep
 
@@ -192,8 +240,28 @@ class ManagedConnection:
             raise WriteFailedError(f"{self.Name} : connection is unavailable before write")
 
         try:
-            return conn.send(data)
+            res = conn.send(data)
+            self._emit_wiretap_io("outbound", len(data), False)
+            return res
         except Exception as e:
+            self._emit_wiretap_io("outbound", 0, True)
+            partial_bytes = getattr(e, "bytes_written", 0) or 0
+            if partial_bytes > 0:
+                self.nm.logger.error(
+                    f"{self.Name} : Partial write ({partial_bytes}/{len(data)} bytes) failed ({e}). Closing stream without replay."
+                )
+                with self._lock:
+                    if self.current_conn is conn:
+                        try:
+                            self.current_conn.close()
+                        except Exception as close_err:
+                            self.nm.logger.debug(f"{self.Name} : failed closing partial socket: {close_err}")
+                        self.current_conn = None
+                        self._emit_wiretap_lifecycle(-1, "disconnect")
+                raise WriteFailedError(
+                    f"partial write ({partial_bytes}/{len(data)} bytes) cannot safely auto-retry: {e}"
+                ) from e
+
             self.nm.logger.warning("{0} : Write failed ({1}). Reconnecting...".format(self.Name, e))
 
             with self._lock:
@@ -203,6 +271,7 @@ class ManagedConnection:
                     except Exception as close_err:
                         self.nm.logger.debug(f"{self.Name} : failed closing stale socket: {close_err}")
                     self.current_conn = None
+                    self._emit_wiretap_lifecycle(-1, "disconnect")
 
             if self.nm is not None and self.nm.max_retries == -1:
                 try:
@@ -219,7 +288,41 @@ class ManagedConnection:
             conn = self.current_conn
             if conn is None:
                 raise WriteFailedError("reconnection succeeded but current_conn is still None")
-            return conn.send(data)
+            res = conn.send(data)
+            self._emit_wiretap_io("outbound", len(data), False)
+            return res
+
+    # -----------------------------------------------------------------------------------------------
+
+    def receive(self, max_length: int = 65535) -> bytes:
+        """Reads a framed message from the underlying SafeSocket connection."""
+        if self._closed:
+            raise NoConnectionError(f"{self.Name} : connection is closed")
+
+        conn = self.current_conn
+        if conn is None:
+            self.reconnect()
+            conn = self.current_conn
+        if conn is None:
+            raise NoConnectionError(f"{self.Name} : connection is unavailable before receive")
+
+        try:
+            payload = conn.receive(max_length)
+            self._emit_wiretap_io("inbound", len(payload) if payload else 0, False)
+            return payload
+        except Exception as e:
+            self._emit_wiretap_io("inbound", 0, True)
+            if self._closed:
+                raise NoConnectionError(f"{self.Name} : connection is closed") from e
+            with self._lock:
+                if self.current_conn is conn:
+                    try:
+                        self.current_conn.close()
+                    except Exception as close_err:
+                        self.nm.logger.debug(f"{self.Name} : failed closing socket after receive error: {close_err}")
+                    self.current_conn = None
+                    self._emit_wiretap_lifecycle(-1, "disconnect")
+            raise
 
     # -----------------------------------------------------------------------------------------------
 
@@ -227,13 +330,17 @@ class ManagedConnection:
         """
         Closes the underlying connection.
         """
+        had_conn = False
         with self._lock:
             self._closed = True
             if self.current_conn:
+                had_conn = True
                 try:
                     self.current_conn.close()
                 finally:
                     self.current_conn = None
+        if had_conn:
+            self._emit_wiretap_lifecycle(-1, "disconnect")
 
     # -----------------------------------------------------------------------------------------------
 
@@ -246,7 +353,8 @@ class ManagedConnection:
 
     def _reconnect_with_limit(self, max_retries: int) -> None:
         """
-        Attempts to reconnect with exponential backoff up to max_retries (-1 for infinite).
+        Attempts to reconnect with exponential backoff up to max_retries total attempts (-1 for infinite).
+        Matches Go reconnectWithLimit attempt counting (1:1 parity).
         """
         if self._closed:
             raise NoConnectionError(f"{self.Name} : connection is closed")
@@ -263,8 +371,9 @@ class ManagedConnection:
             timeSleep(0.05)
 
         i = 0
+        last_err: typeOptional[Exception] = None
 
-        while True:
+        while max_retries == -1 or i < max_retries:
             if self._closed:
                 with self._lock:
                     self._reconnecting = False
@@ -279,13 +388,7 @@ class ManagedConnection:
                     self._reconnecting = False
                 return
             except Exception as e:
-                if max_retries != -1 and i >= max_retries:
-                    with self._lock:
-                        self._reconnecting = False
-                    raise MaxRetriesReachedError(
-                        f"{self.Name} : reached max retries {max_retries} for {ep.address}"
-                    ) from e
-
+                last_err = e
                 if self.nm.on_error:
                     self.nm.on_error(
                         attempt, e, "NetworkManager", f"Failed to recover connection to {ep.address}"
@@ -297,4 +400,11 @@ class ManagedConnection:
                 delay = self.nm.get_next_delay(i)
                 timeSleep(delay)
                 i += 1
+
+        with self._lock:
+            self._reconnecting = False
+        ep = self._current_endpoint()
+        raise MaxRetriesReachedError(
+            f"{self.Name} : reached max retries {max_retries} for {ep.address}"
+        ) from last_err
 

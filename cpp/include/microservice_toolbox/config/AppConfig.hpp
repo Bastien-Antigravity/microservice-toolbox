@@ -349,13 +349,23 @@ public:
       if (host.front() != '[' && host.find(':') != std::string::npos) {
         return; // Unbracketed IPv6 literal without port
       }
+      std::string port_str = addr.substr(colon + 1);
       int p = 0;
       try {
-        p = std::stoi(addr.substr(colon + 1));
+        size_t consumed = 0;
+        p = std::stoi(port_str, &consumed);
+        if (consumed != port_str.size()) {
+          throw std::runtime_error("Invalid port '" + port_str + "' for " + desc + ": non-numeric characters");
+        }
+      } catch (const std::runtime_error &) {
+        throw;
       } catch (const std::exception &) {
-        return;
+        throw std::runtime_error("Invalid port '" + port_str + "' for " + desc + ": must be an integer in 1..65535");
       }
-      if (p > 0) check_and_add(host, p, desc);
+      if (p < 1 || p > 65535) {
+        throw std::runtime_error("Invalid port '" + port_str + "' for " + desc + ": out of TCP/UDP range 1..65535");
+      }
+      check_and_add(host, p, desc);
     };
 
     for (auto it = data_["capabilities"].begin(); it != data_["capabilities"].end(); ++it) {

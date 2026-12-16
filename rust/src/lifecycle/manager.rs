@@ -13,8 +13,12 @@
 use crate::utils::logger::{Logger, ensure_safe_logger};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::Notify;
+
+pub const DEFAULT_HOOK_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub type CleanupResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 pub type ShutdownFunc = Box<dyn Fn() -> Pin<Box<dyn Future<Output = CleanupResult> + Send>> + Send + Sync>;
@@ -27,6 +31,8 @@ struct CleanupEntry {
 pub struct LifecycleManager {
     cleanups: Arc<Mutex<Vec<CleanupEntry>>>,
     shutdown_notify: Arc<Notify>,
+    shutdown_requested: Arc<AtomicBool>,
+    pub hook_timeout: Duration,
     logger: Arc<dyn Logger>,
 }
 
@@ -35,8 +41,19 @@ impl LifecycleManager {
         Self {
             cleanups: Arc::new(Mutex::new(Vec::new())),
             shutdown_notify: Arc::new(Notify::new()),
+            shutdown_requested: Arc::new(AtomicBool::new(false)),
+            hook_timeout: DEFAULT_HOOK_TIMEOUT,
             logger: ensure_safe_logger(logger),
         }
+    }
+
+    pub fn with_hook_timeout(mut self, timeout: Duration) -> Self {
+        self.hook_timeout = timeout;
+        self
+    }
+
+    pub fn set_hook_timeout(&mut self, timeout: Duration) {
+        self.hook_timeout = timeout;
     }
 
     pub async fn register<F, Fut>(&self, name: &str, f: F)
@@ -61,12 +78,24 @@ impl LifecycleManager {
         }
     }
 
-    /// Wakes `wait()` programmatically to run cleanups.
+    /// Latches shutdown state atomically and wakes `wait()` (safe even before `wait()` starts).
     pub fn request_shutdown(&self) {
+        self.shutdown_requested.store(true, Ordering::SeqCst);
         self.shutdown_notify.notify_waiters();
     }
 
     pub async fn wait(&self) {
+        // Register waiter BEFORE checking latch so notifications between check and poll cannot be lost.
+        let notified = self.shutdown_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        if self.shutdown_requested.load(Ordering::SeqCst) {
+            self.logger.info("Lifecycle: Shutdown already requested. Initiating graceful shutdown...");
+            self.execute_cleanups().await;
+            return;
+        }
+
         let ctrl_c = tokio::signal::ctrl_c();
 
         #[cfg(unix)]
@@ -87,7 +116,7 @@ impl LifecycleManager {
             _ = terminate => {
                 self.logger.info("Lifecycle: Received SIGTERM. Initiating graceful shutdown...");
             }
-            _ = self.shutdown_notify.notified() => {
+            _ = &mut notified => {
                 self.logger.info("Lifecycle: Shutdown requested. Initiating graceful shutdown...");
             }
         }
@@ -106,7 +135,20 @@ impl LifecycleManager {
         // Execute cleanups in reverse order (LIFO) without holding the mutex across awaits
         while let Some(entry) = hooks.pop() {
             self.logger.info(&format!("Lifecycle: Running cleanup '{}'...", entry.name));
-            if let Err(e) = (entry.func)().await {
+            if !self.hook_timeout.is_zero() {
+                match tokio::time::timeout(self.hook_timeout, (entry.func)()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        self.logger.error(&format!("Lifecycle: Cleanup '{}' failed: {:?}", entry.name, e));
+                    }
+                    Err(_) => {
+                        self.logger.error(&format!(
+                            "Lifecycle: Cleanup '{}' timed out after {:?}; advancing to remaining hooks",
+                            entry.name, self.hook_timeout
+                        ));
+                    }
+                }
+            } else if let Err(e) = (entry.func)().await {
                 self.logger.error(&format!("Lifecycle: Cleanup '{}' failed: {:?}", entry.name, e));
             }
         }

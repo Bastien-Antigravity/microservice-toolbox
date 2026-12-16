@@ -20,3 +20,34 @@ def test_lifecycle_lifo_execution():
     lm.execute_cleanups()
     assert order == ["second", "first"]
 
+
+def test_lifecycle_hook_timeout_continues_lifo():
+    import threading
+    import time
+
+    lm = new_manager(hook_timeout=0.05)
+    assert lm.hook_timeout == 0.05
+    release = threading.Event()
+    executed = []
+
+    lm.register("first_surviving", lambda: executed.append("first_surviving"))
+    lm.register("second_hung", lambda: (executed.append("second_hung_started"), release.wait(2.0)))
+    lm.register("third_fast", lambda: executed.append("third_fast"))
+
+    start = time.monotonic()
+    lm.execute_cleanups()
+    elapsed = time.monotonic() - start
+    release.set()
+
+    assert elapsed < 0.5
+    assert executed == ["third_fast", "second_hung_started", "first_surviving"]
+
+
+def test_lifecycle_pre_wait_request_shutdown():
+    lm = new_manager()
+    done = []
+    lm.register("cleanup", lambda: done.append(True))
+    lm.request_shutdown()
+    lm.wait()
+    assert done == [True]
+

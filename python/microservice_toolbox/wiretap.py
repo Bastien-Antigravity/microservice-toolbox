@@ -4,49 +4,69 @@
 """
 ESSENTIAL PROCESS:
 Provides a distinct, switchable real-time transport telemetry wrapper ("WireTap")
-for Python microservices (gRPC, FastMCP/SSE, NATS, PostgreSQL/ChromaDB).
+for Python microservices (SafeSocket, gRPC, FastMCP/SSE, NATS, PostgreSQL/ChromaDB).
 Tracks inter-service and external client connections and segregated information
-channels under thread-safe synchronization, with power-of-two bitmask sampling.
+channels under thread-safe synchronization, with power-of-two bitmask sampling,
+bounded edge/channel cardinality, per-reporter remote aggregation, and credential redaction.
 
 DATA FLOW:
-1. Input: Transport wrappers (TeleClient, FastMCP tool/ASGI middleware, gRPC server).
-2. Logic: Lock-free boolean check (`is_enabled()`) + power-of-two `should_sample(mask)`.
-   When enabled, updates edge and segregated channel counters under `_lock`.
-3. Output: Periodic 2s non-blocking HTTP flush to web-interface (/api/v1/system/wiretap/ingest)
-   with automatic synchronization of the global runtime ON/OFF switch.
+1. Input: Transport wrappers (ManagedConnection, TeleClient, FastMCP ASGI/tool hooks).
+2. Logic: Lock-free boolean fast-off (`is_enabled()`) + power-of-two `should_sample(mask)`.
+   When enabled, updates bounded edge/channel stores under `_lock`.
+3. Output: Periodic 2s non-blocking HTTP/HTTPS flush to web-interface
+   (/api/v1/system/wiretap/ingest) with optional M2M Bearer auth and toggle sync.
 
 KEY PARAMETERS:
 - _enabled: Fast boolean switch modifiable via config or UI toggle.
-- _lock: Synchronizes `_edges` and channel mutations across worker threads.
+- _lock: Synchronizes `_edges`, `_remote_reporters`, and channel mutations across threads.
+- MAX_EDGES / MAX_CHANNELS_PER_EDGE: Hard cardinality bounds preventing OOM.
 """
 
 from datetime import datetime as dtDateTime, timezone as dtTimezone
 from json import dumps as jsonDumps, loads as jsonLoads
+from os import getenv as osGetenv
+from re import IGNORECASE as reIGNORECASE, compile as reCompile
 from threading import Lock as threadingLock, Thread as threadingThread, local as threadingLocal
 from time import sleep as timeSleep, time as timeTime
 from typing import Any as typeAny, Dict as typeDict, List as typeList
 from urllib.request import Request as urllibRequest, urlopen as urllibUrlopen
 
 # -----------------------------------------------------------------------------------------------
-# Switch, Thread-Safe Store & Bitmask Sampling State
+# Switch, Thread-Safe Store, Cardinality Caps & Bitmask Sampling State
 # -----------------------------------------------------------------------------------------------
 
 MAX_PAYLOAD_SUMMARY_BYTES = 256
+MAX_EDGES = 512
+MAX_CHANNELS_PER_EDGE = 128
+OVERFLOW_CHANNEL_NAME = "_overflow"
+DEFAULT_REPORTER_TTL_SEC = 15.0
 _REDACTED_ENC_TOKEN = "ENC([REDACTED])"
+
+_BEARER_SECRET_RE = reCompile(r"\bbearer\s+[A-Za-z0-9\-._~+/=]+", reIGNORECASE)
+_KV_SECRET_RE = reCompile(
+    r"\b(password|passwd|secret|api_key|apikey|token|authorization)(\s*[:=]\s*)([^\s,&;\"']+)",
+    reIGNORECASE,
+)
 
 _enabled: bool = True
 _local_service: str = "unknown_service"
 _web_hub_url: str = ""
+_auth_token: str = ""
+_reporter_ttl_sec: float = DEFAULT_REPORTER_TTL_SEC
 _reporter_started: bool = False
 _lock = threadingLock()
 _sample_tls = threadingLocal()
 
-# _edges maps "source|target|protocol" -> dict of edge metrics and channels dict
+# _edges maps "source|target|protocol" -> dict of local edge metrics and channels dict
 _edges: typeDict[str, typeDict[str, typeAny]] = {}
+# _remote_reporters maps reporter_id -> {"last_seen_ts": float, "edges": list[dict]}
+_remote_reporters: typeDict[str, typeDict[str, typeAny]] = {}
 
 
 def sanitize_payload_summary(raw: str) -> str:
-    """Redacts ENC(...) secret tokens and caps summary length to 256 bytes."""
+    """Redacts ENC(...), Bearer tokens, and sensitive credential key-value pairs,
+    then truncates UTF-8 safely to at most 256 bytes.
+    """
     if not raw:
         return ""
     s = raw
@@ -66,9 +86,22 @@ def sanitize_payload_summary(raw: str) -> str:
                 break
             rem = after_prefix[close_idx + 1 :]
         s = "".join(parts)
-    if len(s) > MAX_PAYLOAD_SUMMARY_BYTES:
-        return s[: MAX_PAYLOAD_SUMMARY_BYTES - 3] + "..."
-    return s
+
+    s = _BEARER_SECRET_RE.sub("Bearer [REDACTED]", s)
+
+    def _kv_replace(match: typeAny) -> str:
+        val = match.group(3)
+        if val.startswith("ENC(") or val.startswith("[REDACTED]") or val.lower() == "bearer":
+            return match.group(0)
+        return f"{match.group(1)}{match.group(2)}[REDACTED]"
+
+    s = _KV_SECRET_RE.sub(_kv_replace, s)
+
+    encoded = s.encode("utf-8")
+    if len(encoded) <= MAX_PAYLOAD_SUMMARY_BYTES:
+        return s
+    cut_bytes = encoded[: MAX_PAYLOAD_SUMMARY_BYTES - 3]
+    return cut_bytes.decode("utf-8", errors="ignore") + "..."
 
 
 def _format_iso_ts(ts: float) -> str:
@@ -108,14 +141,31 @@ def get_local_service() -> str:
 
 
 def set_web_hub_url(url: str) -> None:
-    """Sets the base HTTP URL for the central WireTap ingestion hub."""
+    """Sets the base HTTP/HTTPS URL for the central WireTap ingestion hub."""
     global _web_hub_url
     _web_hub_url = (url or "").strip().rstrip("/")
 
 
 def get_web_hub_url() -> str:
-    """Returns the configured base HTTP URL for the central WireTap ingestion hub."""
+    """Returns the configured base HTTP/HTTPS URL for the central WireTap ingestion hub."""
     return _web_hub_url
+
+
+def set_auth_token(token: str) -> None:
+    """Sets the optional M2M Bearer token sent to the WireTap ingestion hub."""
+    global _auth_token
+    _auth_token = (token or "").strip()
+
+
+def get_auth_token() -> str:
+    """Returns the configured M2M Bearer token."""
+    return _auth_token
+
+
+def set_reporter_ttl(seconds: float) -> None:
+    """Sets expiration TTL (seconds) for remote reporter snapshots (<= 0 disables expiry)."""
+    global _reporter_ttl_sec
+    _reporter_ttl_sec = max(0.0, float(seconds))
 
 
 def normalize_service_id(raw: str) -> str:
@@ -159,6 +209,17 @@ def configure_from_config(service_name: str, config: typeAny) -> None:
     web_addr = config.get_listen_addr("web_interface")
     set_web_hub_url(f"http://{web_addr}")
 
+    raw_tok = str(config.get_local("wiretap_token") or osGetenv("BASTIEN_M2M_TOKEN") or "").strip()
+    if raw_tok.startswith("ENC(") and raw_tok.endswith(")"):
+        decrypt_fn = getattr(config, "decrypt_secret", None)
+        if callable(decrypt_fn):
+            try:
+                raw_tok = str(decrypt_fn(raw_tok) or "").strip()
+            except Exception:
+                raw_tok = ""
+    if raw_tok:
+        set_auth_token(raw_tok)
+
     if not _reporter_started and get_local_service() != "web_interface":
         _reporter_started = True
         t = threadingThread(target=_reporter_loop, name="wiretap-reporter", daemon=True)
@@ -166,8 +227,23 @@ def configure_from_config(service_name: str, config: typeAny) -> None:
 
 
 # -----------------------------------------------------------------------------------------------
-# Hot-Path Event Recording (Zero-Lock Fast Exit When Disabled)
+# Hot-Path Event Recording (Fast Boolean Exit When Disabled; Bounded Cardinality)
 # -----------------------------------------------------------------------------------------------
+
+
+def _evict_oldest_inactive_edge_locked() -> bool:
+    oldest_key = None
+    oldest_ts = None
+    for k, edge in _edges.items():
+        if int(edge.get("active_conns", 0)) == 0:
+            ts = float(edge.get("last_seen_ts", 0.0))
+            if oldest_ts is None or ts < oldest_ts:
+                oldest_ts = ts
+                oldest_key = k
+    if oldest_key is not None:
+        del _edges[oldest_key]
+        return True
+    return False
 
 
 def record_event(
@@ -206,6 +282,8 @@ def record_event(
     with _lock:
         edge = _edges.get(edge_key)
         if edge is None:
+            if len(_edges) >= MAX_EDGES and not _evict_oldest_inactive_edge_locked():
+                return
             edge = {
                 "source": src_norm,
                 "target": tgt_norm,
@@ -240,6 +318,10 @@ def record_event(
         channels_map: typeDict[str, typeDict[str, typeAny]] = edge["channels"]
         ch_entry = channels_map.get(ch_name)
         if ch_entry is None:
+            if len(channels_map) >= MAX_CHANNELS_PER_EDGE:
+                ch_name = OVERFLOW_CHANNEL_NAME
+                ch_entry = channels_map.get(ch_name)
+        if ch_entry is None:
             ch_entry = {
                 "channel": ch_name,
                 "category": category or "data",
@@ -272,129 +354,262 @@ def record_event(
 record_event_with_conn_delta = record_event
 
 
-def snapshot() -> typeList[typeDict[str, typeAny]]:
-    """Returns a serializable list of EdgeReport dicts."""
+def _local_edges_snapshot_locked() -> typeList[typeDict[str, typeAny]]:
     out: typeList[typeDict[str, typeAny]] = []
-    with _lock:
-        edges_copy = list(_edges.values())
-        for edge in edges_copy:
-            ch_list = []
-            for ch in list(edge.get("channels", {}).values()):
-                ch_last_seen = _format_iso_ts(float(ch["last_seen_ts"])) if "last_seen_ts" in ch else str(ch.get("last_seen", ""))
-                item: typeDict[str, typeAny] = {
-                    "channel": ch["channel"],
-                    "category": ch["category"],
-                    "direction": ch["direction"],
-                    "frames": ch["frames"],
-                    "bytes": ch["bytes"],
-                    "errors": ch["errors"],
-                    "avg_latency_ms": ch["avg_latency_ms"],
-                    "last_seen": ch_last_seen,
-                }
-                if ch.get("last_payload"):
-                    item["last_payload"] = sanitize_payload_summary(str(ch["last_payload"]))
-                ch_list.append(item)
-            ch_list.sort(key=lambda x: x["channel"])
-            edge_last_seen = _format_iso_ts(float(edge["last_seen_ts"])) if "last_seen_ts" in edge else str(edge.get("last_seen", ""))
-            out.append({
-                "source": edge["source"],
-                "target": edge["target"],
-                "protocol": edge["protocol"],
-                "framing": edge["framing"],
-                "active_conns": edge["active_conns"],
-                "total_frames": edge["total_frames"],
-                "total_bytes": edge["total_bytes"],
-                "total_errors": edge["total_errors"],
-                "last_seen": edge_last_seen,
-                "is_external": edge["is_external"],
-                "channels": ch_list,
-            })
-    out.sort(key=lambda x: (x["source"], x["target"], x["protocol"]))
+    for edge in _edges.values():
+        ch_list = []
+        for ch in edge.get("channels", {}).values():
+            ch_last_seen = _format_iso_ts(float(ch["last_seen_ts"])) if "last_seen_ts" in ch else str(ch.get("last_seen", ""))
+            item: typeDict[str, typeAny] = {
+                "channel": ch["channel"],
+                "category": ch["category"],
+                "direction": ch["direction"],
+                "frames": ch["frames"],
+                "bytes": ch["bytes"],
+                "errors": ch["errors"],
+                "avg_latency_ms": ch["avg_latency_ms"],
+                "last_seen": ch_last_seen,
+            }
+            if ch.get("last_payload"):
+                item["last_payload"] = sanitize_payload_summary(str(ch["last_payload"]))
+            ch_list.append(item)
+        ch_list.sort(key=lambda x: x["channel"])
+        edge_last_seen = _format_iso_ts(float(edge["last_seen_ts"])) if "last_seen_ts" in edge else str(edge.get("last_seen", ""))
+        out.append({
+            "source": edge["source"],
+            "target": edge["target"],
+            "protocol": edge["protocol"],
+            "framing": edge["framing"],
+            "active_conns": edge["active_conns"],
+            "total_frames": edge["total_frames"],
+            "total_bytes": edge["total_bytes"],
+            "total_errors": edge["total_errors"],
+            "last_seen": edge_last_seen,
+            "is_external": edge["is_external"],
+            "channels": ch_list,
+        })
     return out
 
 
-def merge_remote_snapshot(incoming: typeList[typeDict[str, typeAny]]) -> None:
-    """Merges a batch of remote EdgeReport dicts into the local store."""
-    if not _enabled:
-        return
+def snapshot() -> typeList[typeDict[str, typeAny]]:
+    """Returns a deterministic list of EdgeReport dicts aggregating local + live remote reporters."""
     now_ts = timeTime()
-    with _lock:
-        for rep in incoming or []:
-            src_norm = normalize_service_id(str(rep.get("source", "")))
-            tgt_norm = normalize_service_id(str(rep.get("target", "")))
-            proto_upper = str(rep.get("protocol", "")).strip().upper()
-            if not src_norm or not tgt_norm or not proto_upper:
-                continue
-            edge_key = f"{src_norm}|{tgt_norm}|{proto_upper}"
-            edge = _edges.get(edge_key)
-            if edge is None:
-                edge = {
-                    "source": src_norm,
-                    "target": tgt_norm,
-                    "protocol": proto_upper,
-                    "framing": str(rep.get("framing") or "raw"),
+    merged: typeDict[str, typeDict[str, typeAny]] = {}
+
+    def _merge_batch(batch: typeList[typeDict[str, typeAny]]) -> None:
+        for rep in batch:
+            key = f"{rep['source']}|{rep['target']}|{rep['protocol']}"
+            acc = merged.get(key)
+            if acc is None:
+                acc = {
+                    "source": rep["source"],
+                    "target": rep["target"],
+                    "protocol": rep["protocol"],
+                    "framing": rep.get("framing") or "raw",
                     "active_conns": 0,
                     "total_frames": 0,
                     "total_bytes": 0,
                     "total_errors": 0,
-                    "last_seen_ts": now_ts,
-                    "is_external": False,
-                    "channels": {},
+                    "last_seen": rep.get("last_seen") or "",
+                    "is_external": bool(rep.get("is_external")),
+                    "_channels": {},
                 }
-                _edges[edge_key] = edge
-            if rep.get("framing") and rep.get("framing") != "raw":
-                edge["framing"] = str(rep["framing"])
+                merged[key] = acc
+            if rep.get("framing") and acc["framing"] in ("", "raw"):
+                acc["framing"] = rep["framing"]
             if rep.get("is_external"):
-                edge["is_external"] = True
-            if int(rep.get("active_conns") or 0) > 0:
-                edge["active_conns"] = int(rep["active_conns"])
-            if int(rep.get("total_frames") or 0) > int(edge["total_frames"]):
-                edge["total_frames"] = int(rep["total_frames"])
-            if int(rep.get("total_bytes") or 0) >= int(edge["total_bytes"]):
-                edge["total_bytes"] = int(rep["total_bytes"])
-            edge["total_errors"] = int(rep.get("total_errors") or 0)
-            edge["last_seen_ts"] = now_ts
+                acc["is_external"] = True
+            active = int(rep.get("active_conns") or 0)
+            if active > 0:
+                acc["active_conns"] += active
+            acc["total_frames"] += int(rep.get("total_frames") or 0)
+            acc["total_bytes"] += int(rep.get("total_bytes") or 0)
+            acc["total_errors"] += int(rep.get("total_errors") or 0)
+            rep_last = str(rep.get("last_seen") or "")
+            if rep_last > acc["last_seen"]:
+                acc["last_seen"] = rep_last
 
-            channels_map: typeDict[str, typeDict[str, typeAny]] = edge["channels"]
+            ch_store: typeDict[str, typeDict[str, typeAny]] = acc["_channels"]
             for ch in rep.get("channels") or []:
-                ch_name = str(ch.get("channel", ""))
+                ch_name = str(ch.get("channel") or "")
                 if not ch_name:
                     continue
-                ch_entry = channels_map.get(ch_name)
-                if ch_entry is None:
-                    ch_entry = {
+                c_acc = ch_store.get(ch_name)
+                if c_acc is None:
+                    non_overflow = len(ch_store) - (1 if OVERFLOW_CHANNEL_NAME in ch_store else 0)
+                    if ch_name != OVERFLOW_CHANNEL_NAME and non_overflow >= MAX_CHANNELS_PER_EDGE:
+                        ch_name = OVERFLOW_CHANNEL_NAME
+                        c_acc = ch_store.get(ch_name)
+                if c_acc is None:
+                    c_acc = {
                         "channel": ch_name,
                         "category": str(ch.get("category") or "data"),
                         "direction": str(ch.get("direction") or "outbound"),
                         "frames": 0,
                         "bytes": 0,
                         "errors": 0,
-                        "total_lat_ms": 0.0,
-                        "lat_samples": 0,
-                        "avg_latency_ms": 0.0,
-                        "last_seen_ts": now_ts,
-                        "last_payload": "",
+                        "lat_sum": 0.0,
+                        "lat_weight": 0,
+                        "last_seen": str(ch.get("last_seen") or ""),
+                        "last_payload": str(ch.get("last_payload") or ""),
                     }
-                    channels_map[ch_name] = ch_entry
-                if int(ch.get("frames") or 0) >= int(ch_entry["frames"]):
-                    ch_entry["frames"] = int(ch.get("frames") or 0)
-                if int(ch.get("bytes") or 0) >= int(ch_entry["bytes"]):
-                    ch_entry["bytes"] = int(ch.get("bytes") or 0)
-                ch_entry["errors"] = int(ch.get("errors") or 0)
+                    ch_store[ch_name] = c_acc
+                ch_frames = int(ch.get("frames") or 0)
+                c_acc["frames"] += ch_frames
+                c_acc["bytes"] += int(ch.get("bytes") or 0)
+                c_acc["errors"] += int(ch.get("errors") or 0)
                 avg_lat = float(ch.get("avg_latency_ms") or 0.0)
                 if avg_lat > 0:
-                    ch_entry["total_lat_ms"] = avg_lat
-                    ch_entry["lat_samples"] = 1
-                    ch_entry["avg_latency_ms"] = avg_lat
-                ch_entry["last_seen_ts"] = now_ts
-                if ch.get("last_payload"):
-                    ch_entry["last_payload"] = sanitize_payload_summary(str(ch["last_payload"]))
+                    w = ch_frames if ch_frames > 0 else 1
+                    c_acc["lat_sum"] += avg_lat * w
+                    c_acc["lat_weight"] += w
+                ch_last = str(ch.get("last_seen") or "")
+                if ch_last >= c_acc["last_seen"]:
+                    if ch_last:
+                        c_acc["last_seen"] = ch_last
+                    if ch.get("last_payload"):
+                        c_acc["last_payload"] = str(ch["last_payload"])
+
+    with _lock:
+        _merge_batch(_local_edges_snapshot_locked())
+        for st in _remote_reporters.values():
+            if _reporter_ttl_sec > 0 and (now_ts - float(st["last_seen_ts"])) > _reporter_ttl_sec:
+                continue
+            _merge_batch(st["edges"])
+
+    out: typeList[typeDict[str, typeAny]] = []
+    for acc in merged.values():
+        ch_list = []
+        for c_acc in acc["_channels"].values():
+            item: typeDict[str, typeAny] = {
+                "channel": c_acc["channel"],
+                "category": c_acc["category"],
+                "direction": c_acc["direction"],
+                "frames": c_acc["frames"],
+                "bytes": c_acc["bytes"],
+                "errors": c_acc["errors"],
+                "avg_latency_ms": (c_acc["lat_sum"] / c_acc["lat_weight"]) if c_acc["lat_weight"] > 0 else 0.0,
+                "last_seen": c_acc["last_seen"],
+            }
+            if c_acc["last_payload"]:
+                item["last_payload"] = c_acc["last_payload"]
+            ch_list.append(item)
+        ch_list.sort(key=lambda x: x["channel"])
+        out.append({
+            "source": acc["source"],
+            "target": acc["target"],
+            "protocol": acc["protocol"],
+            "framing": acc["framing"],
+            "active_conns": acc["active_conns"],
+            "total_frames": acc["total_frames"],
+            "total_bytes": acc["total_bytes"],
+            "total_errors": acc["total_errors"],
+            "last_seen": acc["last_seen"],
+            "is_external": acc["is_external"],
+            "channels": ch_list,
+        })
+    out.sort(key=lambda x: (x["source"], x["target"], x["protocol"]))
+    return out
+
+
+def _normalize_remote_edges(incoming: typeList[typeDict[str, typeAny]], now_ts: float) -> typeList[typeDict[str, typeAny]]:
+    now_iso = _format_iso_ts(now_ts)
+    normalized: typeList[typeDict[str, typeAny]] = []
+    for rep in incoming or []:
+        if len(normalized) >= MAX_EDGES:
+            break
+        src_norm = normalize_service_id(str(rep.get("source", "")))
+        tgt_norm = normalize_service_id(str(rep.get("target", "")))
+        proto_upper = str(rep.get("protocol", "")).strip().upper()
+        if not src_norm or not tgt_norm or not proto_upper:
+            continue
+        ch_map: typeDict[str, typeDict[str, typeAny]] = {}
+        for ch in rep.get("channels") or []:
+            ch_name = str(ch.get("channel", ""))
+            if not ch_name:
+                continue
+            if ch_name not in ch_map and len(ch_map) >= MAX_CHANNELS_PER_EDGE:
+                ch_name = OVERFLOW_CHANNEL_NAME
+            san_payload = sanitize_payload_summary(str(ch["last_payload"])) if ch.get("last_payload") else ""
+            ch_last = str(ch.get("last_seen") or now_iso)
+            if ch_name in ch_map:
+                ex = ch_map[ch_name]
+                ex["frames"] += int(ch.get("frames") or 0)
+                ex["bytes"] += int(ch.get("bytes") or 0)
+                ex["errors"] += int(ch.get("errors") or 0)
+                if float(ch.get("avg_latency_ms") or 0.0) > 0:
+                    ex["avg_latency_ms"] = float(ch["avg_latency_ms"])
+                ex["last_seen"] = ch_last
+                if san_payload:
+                    ex["last_payload"] = san_payload
+            else:
+                item: typeDict[str, typeAny] = {
+                    "channel": ch_name,
+                    "category": str(ch.get("category") or "data"),
+                    "direction": str(ch.get("direction") or "outbound"),
+                    "frames": int(ch.get("frames") or 0),
+                    "bytes": int(ch.get("bytes") or 0),
+                    "errors": int(ch.get("errors") or 0),
+                    "avg_latency_ms": float(ch.get("avg_latency_ms") or 0.0),
+                    "last_seen": ch_last,
+                }
+                if san_payload:
+                    item["last_payload"] = san_payload
+                ch_map[ch_name] = item
+        ch_list = sorted(ch_map.values(), key=lambda x: x["channel"])
+        normalized.append({
+            "source": src_norm,
+            "target": tgt_norm,
+            "protocol": proto_upper,
+            "framing": str(rep.get("framing") or "raw"),
+            "active_conns": max(0, int(rep.get("active_conns") or 0)),
+            "total_frames": int(rep.get("total_frames") or 0),
+            "total_bytes": int(rep.get("total_bytes") or 0),
+            "total_errors": int(rep.get("total_errors") or 0),
+            "last_seen": str(rep.get("last_seen") or now_iso),
+            "is_external": bool(rep.get("is_external")),
+            "channels": ch_list,
+        })
+    return normalized
+
+
+def merge_remote_payload(payload: typeDict[str, typeAny]) -> None:
+    """Stores/replaces the authoritative edge snapshot for a single reporting instance."""
+    if not _enabled:
+        return
+    reporter = normalize_service_id(str((payload or {}).get("reporter") or "")) or "_legacy_remote"
+    now_ts = timeTime()
+    normalized = _normalize_remote_edges((payload or {}).get("edges") or [], now_ts)
+    with _lock:
+        if _reporter_ttl_sec > 0:
+            expired = [k for k, v in _remote_reporters.items() if (now_ts - float(v["last_seen_ts"])) > _reporter_ttl_sec]
+            for k in expired:
+                del _remote_reporters[k]
+        _remote_reporters[reporter] = {"last_seen_ts": now_ts, "edges": normalized}
+
+
+def merge_remote_snapshot(incoming: typeList[typeDict[str, typeAny]]) -> None:
+    """Upserts an anonymous batch of remote EdgeReport dicts into '_legacy_remote'."""
+    if not _enabled:
+        return
+    now_ts = timeTime()
+    normalized = _normalize_remote_edges(incoming or [], now_ts)
+    with _lock:
+        existing_edges = _remote_reporters.get("_legacy_remote", {}).get("edges", [])
+        by_key = {f"{e['source']}|{e['target']}|{e['protocol']}": e for e in existing_edges}
+        for e in normalized:
+            by_key[f"{e['source']}|{e['target']}|{e['protocol']}"] = e
+        _remote_reporters["_legacy_remote"] = {
+            "last_seen_ts": now_ts,
+            "edges": list(by_key.values())[:MAX_EDGES],
+        }
 
 
 def reset() -> None:
-    """Clears all recorded edges (useful for unit tests)."""
+    """Clears all recorded local edges and remote reporter snapshots (useful for unit tests)."""
     with _lock:
         _edges.clear()
+        _remote_reporters.clear()
 
 
 # -----------------------------------------------------------------------------------------------
@@ -437,7 +652,8 @@ def _reporter_loop() -> None:
         if not _web_hub_url:
             continue
         try:
-            edges_data = snapshot() if _enabled else []
+            with _lock:
+                edges_data = _local_edges_snapshot_locked() if _enabled else []
             payload = {
                 "reporter": get_local_service(),
                 "timestamp": dtDateTime.now(dtTimezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -445,10 +661,16 @@ def _reporter_loop() -> None:
                 "edges": edges_data,
             }
             data_bytes = jsonDumps(payload).encode("utf-8")
+            headers = {
+                "Content-Type": "application/json",
+                "X-Bastien-Service": get_local_service(),
+            }
+            if _auth_token:
+                headers["Authorization"] = f"Bearer {_auth_token}"
             req = urllibRequest(
                 f"{_web_hub_url}/api/v1/system/wiretap/ingest",
                 data=data_bytes,
-                headers={"Content-Type": "application/json"},
+                headers=headers,
                 method="POST",
             )
             with urllibUrlopen(req, timeout=1.5) as resp:
@@ -459,5 +681,5 @@ def _reporter_loop() -> None:
                         remote_enabled = bool(parsed["enabled"])
                         if remote_enabled != _enabled:
                             set_enabled(remote_enabled)
-        except Exception:
+        except Exception:  # safe:ignore
             pass

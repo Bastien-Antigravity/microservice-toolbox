@@ -108,3 +108,23 @@ func TestManager_HookTimeout_ContinuesLIFOExecution(t *testing.T) {
 
 	assert.Equal(t, []string{"third_FastHook", "second_HungHook_started", "first_SurvivingHook"}, got)
 }
+
+func TestManager_RegisterContext_CancelsHookOnTimeout(t *testing.T) {
+	m := NewManager()
+	m.HookTimeout = 30 * time.Millisecond
+
+	cancelled := make(chan struct{})
+	m.RegisterContext("ctx_aware_hook", func(ctx context.Context) error {
+		<-ctx.Done()
+		close(cancelled)
+		return ctx.Err()
+	})
+
+	m.ExecuteCleanups()
+
+	select {
+	case <-cancelled:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("expected context-aware cleanup hook to receive cancellation on HookTimeout")
+	}
+}

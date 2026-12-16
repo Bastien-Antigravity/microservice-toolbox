@@ -10,6 +10,12 @@
 // -----------------------------------------------------------------------------
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let need_protos = std::env::var("CARGO_FEATURE_TELEREMOTE").is_ok()
+        || std::env::var("CARGO_FEATURE_NOTIFICATION").is_ok();
+    if !need_protos {
+        return Ok(());
+    }
+
     let teleremote_proto = "../go/pkg/teleremote/teleremote.proto";
     let teleremote_dir = "../go/pkg/teleremote";
     let notif_proto = "../go/pkg/notification/proto/notif_service.proto";
