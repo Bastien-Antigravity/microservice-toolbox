@@ -32,7 +32,7 @@ $(TEST_BIN): $(TEST_SRC)
 
 $(MODULES_BIN): $(MODULES_SRC)
 	mkdir -p bin
-	$(CXX) $(CXXFLAGS) $(MODULES_SRC) -o $(MODULES_BIN) $(SAFESOCKET_LDFLAGS) $(LDFLAGS)
+	$(CXX) $(CXXFLAGS) -pthread $(MODULES_SRC) -o $(MODULES_BIN) $(LDFLAGS) -ldl
 
 $(NOTIF_BIN): $(NOTIF_SRC)
 	mkdir -p bin

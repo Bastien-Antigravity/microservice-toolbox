@@ -31,9 +31,13 @@ const DefaultHookTimeout = 10 * time.Second
 // ShutdownFunc is a function called during graceful shutdown.
 type ShutdownFunc func() error
 
+// ContextShutdownFunc is a cancellation-aware cleanup function that receives a
+// context bounded by Manager.HookTimeout during graceful shutdown.
+type ContextShutdownFunc func(ctx context.Context) error
+
 type cleanupHook struct {
 	name string
-	fn   ShutdownFunc
+	fn   ContextShutdownFunc
 }
 
 // -----------------------------------------------------------------------------
@@ -62,6 +66,13 @@ func NewManagerWithLogger(l logger.Logger) *Manager {
 // -----------------------------------------------------------------------------
 // Register adds a named cleanup function to the shutdown sequence safely under mutex.
 func (m *Manager) Register(name string, fn ShutdownFunc) {
+	m.RegisterContext(name, func(_ context.Context) error {
+		return fn()
+	})
+}
+
+// RegisterContext adds a named cancellation-aware cleanup function to the shutdown sequence.
+func (m *Manager) RegisterContext(name string, fn ContextShutdownFunc) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.cleanups = append(m.cleanups, cleanupHook{name: name, fn: fn})
@@ -69,35 +80,45 @@ func (m *Manager) Register(name string, fn ShutdownFunc) {
 
 // ExecuteCleanups runs all registered cleanup hooks in LIFO order and drains the hook list.
 func (m *Manager) ExecuteCleanups() {
+	m.ExecuteCleanupsWithContext(context.Background())
+}
+
+// ExecuteCleanupsWithContext runs all registered cleanup hooks in LIFO order with per-hook
+// timeout contexts derived from parentCtx.
+func (m *Manager) ExecuteCleanupsWithContext(parentCtx context.Context) {
 	m.mu.Lock()
 	hooks := m.cleanups
 	m.cleanups = nil
 	timeout := m.HookTimeout
 	m.mu.Unlock()
 
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	log := logger.EnsureSafeLogger(m.Logger)
 
 	for i := len(hooks) - 1; i >= 0; i-- {
 		hook := hooks[i]
 		log.Info("Lifecycle: Executing cleanup hook [%s]...", hook.name)
 		if timeout > 0 {
+			hookCtx, cancel := context.WithTimeout(parentCtx, timeout)
 			done := make(chan error, 1)
-			go func(fn ShutdownFunc) {
-				done <- fn()
-			}(hook.fn)
+			go func(fn ContextShutdownFunc, ctx context.Context) {
+				done <- fn(ctx)
+			}(hook.fn, hookCtx)
 
-			timer := time.NewTimer(timeout)
 			select {
 			case err := <-done:
-				timer.Stop()
+				cancel()
 				if err != nil {
 					log.Error("Lifecycle: Cleanup hook [%s] failed: %v", hook.name, err)
 				}
-			case <-timer.C:
+			case <-hookCtx.Done():
+				cancel()
 				log.Error("Lifecycle: Cleanup hook [%s] timed out after %v; advancing to remaining hooks", hook.name, timeout)
 			}
 		} else {
-			if err := hook.fn(); err != nil {
+			if err := hook.fn(parentCtx); err != nil {
 				log.Error("Lifecycle: Cleanup hook [%s] failed: %v", hook.name, err)
 			}
 		}

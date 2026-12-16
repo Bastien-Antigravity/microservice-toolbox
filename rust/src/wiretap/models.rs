@@ -1,24 +1,43 @@
 //! ESSENTIAL PROCESS:
 //! Defines WireTap JSON wire contracts, cache-line aligned atomic accumulator structs,
-//! and ENC(...) secret-redacting payload summary sanitization for Rust services.
+//! cardinality bounds, and secret-redacting payload summary sanitization for Rust services.
 //!
 //! DATA FLOW:
 //! 1. Input: Raw payload summaries and telemetry event metrics.
-//! 2. Logic: Redacts ENC(...) blocks, truncates UTF-8 safely to 256 bytes, and accumulates relaxed atomics.
+//! 2. Logic: Redacts ENC(...), Bearer tokens, and credential key-value fragments,
+//!    truncates UTF-8 safely to 256 bytes, and accumulates relaxed atomics.
 //! 3. Output: Serializable ChannelMetric, EdgeReport, IngestPayload, and IngestResponse structs.
 //!
 //! KEY PARAMETERS:
 //! - MAX_PAYLOAD_SUMMARY_BYTES: Maximum byte length retained per payload summary (256B).
+//! - MAX_EDGES / MAX_CHANNELS_PER_EDGE: Hard telemetry cardinality caps preventing OOM.
 
+use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 //-----------------------------------------------------------------------------------------------
 
 pub const MAX_PAYLOAD_SUMMARY_BYTES: usize = 256;
+pub const MAX_EDGES: usize = 512;
+pub const MAX_CHANNELS_PER_EDGE: usize = 128;
+pub const OVERFLOW_CHANNEL_NAME: &str = "_overflow";
+pub const DEFAULT_REPORTER_TTL_MS: i64 = 15_000;
 const REDACTED_ENC_TOKEN: &str = "ENC([REDACTED])";
+
+fn bearer_secret_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\bbearer\s+[A-Za-z0-9\-._~+/=]+").unwrap())
+}
+
+fn kv_secret_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)\b(password|passwd|secret|api_key|apikey|token|authorization)(\s*[:=]\s*)([^\s,&;"']+)"#).unwrap()
+    })
+}
 
 //-----------------------------------------------------------------------------------------------
 
@@ -26,7 +45,7 @@ pub fn sanitize_payload_summary(raw: &str) -> String {
     if raw.is_empty() {
         return String::new();
     }
-    let sanitized = if raw.contains("ENC(") {
+    let after_enc = if raw.contains("ENC(") {
         let mut out = String::with_capacity(raw.len());
         let mut rem = raw;
         while let Some(idx) = rem.find("ENC(") {
@@ -45,6 +64,21 @@ pub fn sanitize_payload_summary(raw: &str) -> String {
     } else {
         raw.to_string()
     };
+
+    let after_bearer = bearer_secret_re().replace_all(&after_enc, "Bearer [REDACTED]");
+    let sanitized = kv_secret_re()
+        .replace_all(&after_bearer, |caps: &Captures| {
+            let val = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+            if val.starts_with("ENC(")
+                || val.starts_with("[REDACTED]")
+                || val.eq_ignore_ascii_case("bearer")
+            {
+                caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+            } else {
+                format!("{}{}[REDACTED]", &caps[1], &caps[2])
+            }
+        })
+        .into_owned();
 
     if sanitized.len() <= MAX_PAYLOAD_SUMMARY_BYTES {
         return sanitized;

@@ -1,31 +1,40 @@
 // -----------------------------------------------------------------------------
 // ESSENTIAL PROCESS:
-// Manages polyglot inter-service network connections with lifecycle hooks and circuit breakers.
+// Manages polyglot inter-service network connections backed by SafeSocket (with
+// X.509 TLS/mTLS parity via AppConfig), exponential backoff, and custom dialers.
 //
 // DATA FLOW:
-// Service Request -> Connection Pool / ManagedConnection -> Active Inter-service Link
+// 1. Input: Target Endpoint or AppConfig capability name and ConnectionMode.
+// 2. Logic: Establishes framed SafeSocket links (or explicit raw/mock dialer)
+//    applying unified retry limits and LocalTLSConfig from AppConfig.
+// 3. Output: Thread-safe ManagedConnection with full-duplex I/O and auto-recovery.
 //
 // KEY PARAMETERS:
-// - connections: Active managed connections map.
-// - strategies: Backoff and retry presets.
+// - max_retries: Total dial attempts (-1 for infinite; default -1 for config-bound managers).
+// - connect_timeout: Per-attempt handshake/connect timeout duration.
 // -----------------------------------------------------------------------------
 
-use tokio::time::{sleep, Duration};
-use tokio::net::TcpStream;
-use std::sync::Arc;
-use rand::Rng;
-use crate::conn_manager::connection::ManagedConnection;
+use crate::conn_manager::connection::{
+    Endpoint, ManagedConnection, RawTcpTransportConn, SafeSocketTransportConn, TransportConn,
+};
 use crate::conn_manager::errors::Error;
+use crate::conn_manager::safesock_ffi::{SafeSocketClientHandle, SafeSocketDialConfig};
 use crate::utils::logger::{Logger, ensure_safe_logger};
+use rand::Rng;
+use std::sync::Arc;
+use tokio::net::TcpStream;
+use tokio::time::{Duration, sleep};
+
+//-----------------------------------------------------------------------------------------------
 
 /// OnErrorHandler is a callback triggered on every connection attempt failure.
-/// It receives:
-/// - attempt: The current failure count (starting at 1).
-/// - error: The specific error that triggered the failure.
-/// - source: The component where the error occurred.
-/// - msg: A descriptive message providing additional context.
-pub type OnErrorHandler = Arc<dyn Fn(isize, &(dyn std::error::Error + Send + Sync), &str, &str) + Send + Sync>;
- 
+pub type OnErrorHandler =
+    Arc<dyn Fn(isize, &(dyn std::error::Error + Send + Sync), &str, &str) + Send + Sync>;
+
+/// TransportDialer allows injecting mock or custom transports (e.g., partial-write tests).
+pub type TransportDialer =
+    Arc<dyn Fn(&Endpoint) -> Result<Arc<dyn TransportConn>, Error> + Send + Sync>;
+
 /// ConnectionMode defines how the manager handles the initial connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionMode {
@@ -38,11 +47,6 @@ pub enum ConnectionMode {
 }
 
 /// NetworkManager handles reliable connection establishment with retries.
-/// 
-/// It implements a resilient strategy using:
-/// - Multiplicative Backoff: Increasing delay between attempts.
-/// - Randomized Jitter: Prevents thundering herd issues in large fleets.
-/// - Context-Aware Recovery: Unified error reporting via on_error.
 pub struct NetworkManager {
     pub max_retries: isize, // Supports -1 for infinite retries
     pub base_delay: Duration,
@@ -53,9 +57,13 @@ pub struct NetworkManager {
     pub on_error: OptionalHandler,
     pub logger: Arc<dyn Logger>,
     pub app_config: Option<Arc<std::sync::Mutex<crate::config::loader::AppConfig>>>,
+    pub dialer: Option<TransportDialer>,
+    pub use_raw_tcp: bool,
 }
 
 pub struct OptionalHandler(pub Option<OnErrorHandler>);
+
+//-----------------------------------------------------------------------------------------------
 
 impl NetworkManager {
     pub fn new(
@@ -66,13 +74,20 @@ impl NetworkManager {
         backoff: f64,
         jitter: f64,
     ) -> Self {
-        Self::new_with_all(max_retries, base_delay_ms, max_delay_ms, connect_timeout_ms, backoff, jitter, None, None)
+        Self::new_with_all(
+            max_retries,
+            base_delay_ms,
+            max_delay_ms,
+            connect_timeout_ms,
+            backoff,
+            jitter,
+            None,
+            None,
+        )
     }
 
     // NOTE: This constructor exceeds the Clippy limit of 7 arguments.
-    // We intentionally allow this to maintain 1:1 API parity with the Go and Python 
-    // implementations of the toolbox, ensuring a consistent developer experience 
-    // across the polyglot ecosystem.
+    // We intentionally allow this to maintain 1:1 API parity with Go and Python.
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_all(
         max_retries: isize,
@@ -94,35 +109,109 @@ impl NetworkManager {
             on_error: OptionalHandler(on_error),
             logger: ensure_safe_logger(logger),
             app_config: None,
+            dialer: None,
+            use_raw_tcp: false,
         }
     }
 
-    pub async fn establish_connection(&self, address: &str) -> Result<TcpStream, Error> {
-        match tokio::time::timeout(self.connect_timeout, TcpStream::connect(address)).await {
-            Ok(Ok(stream)) => Ok(stream),
-            Ok(Err(e)) => Err(Error::Io(e)),
-            Err(_) => Err(Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "Connect timeout"))),
+    /// Opts into raw unframed TCP mode explicitly (default transport is authoritative SafeSocket).
+    pub fn with_raw_tcp(mut self) -> Self {
+        self.use_raw_tcp = true;
+        self
+    }
+
+    /// Installs a custom transport dialer (e.g. for deterministic tests).
+    pub fn with_dialer(mut self, dialer: TransportDialer) -> Self {
+        self.dialer = Some(dialer);
+        self
+    }
+
+    pub async fn establish_connection_endpoint(
+        &self,
+        ep: &Endpoint,
+    ) -> Result<Arc<dyn TransportConn>, Error> {
+        if let Some(ref custom) = self.dialer {
+            return custom(ep);
+        }
+
+        if self.use_raw_tcp {
+            match tokio::time::timeout(self.connect_timeout, TcpStream::connect(&ep.address)).await {
+                Ok(Ok(stream)) => return Ok(Arc::new(RawTcpTransportConn::new(stream))),
+                Ok(Err(e)) => return Err(Error::Io(e)),
+                Err(_) => {
+                    return Err(Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "Connect timeout",
+                    )));
+                }
+            }
+        }
+
+        let mut dial_cfg = SafeSocketDialConfig {
+            profile: ep.profile.clone(),
+            address: ep.address.clone(),
+            public_ip: ep.public_ip.clone(),
+            handshake_timeout_ms: self.connect_timeout.as_millis().min(i32::MAX as u128) as i32,
+            ..Default::default()
+        };
+
+        if let Some(ref ac_arc) = self.app_config
+            && let Ok(ac) = ac_arc.lock()
+        {
+            let svc_name = ac.get_service_name();
+            let local_tls = ac.get_local_tls_config(&svc_name);
+            dial_cfg.cert_file = local_tls.cert_file;
+            dial_cfg.key_file = local_tls.key_file;
+            dial_cfg.ca_file = local_tls.ca_file;
+            dial_cfg.verify_client = local_tls.verify_client;
+            if let Some(mode_val) = ac.get_local("tls.mode").and_then(|v| v.as_str()) {
+                dial_cfg.tls_mode = mode_val.trim().to_string();
+            }
+        }
+
+        let dial_timeout = self.connect_timeout + Duration::from_millis(500);
+        let fut = tokio::task::spawn_blocking(move || SafeSocketClientHandle::connect(&dial_cfg));
+        match tokio::time::timeout(dial_timeout, fut).await {
+            Ok(Ok(Ok(handle))) => Ok(Arc::new(SafeSocketTransportConn::new(handle))),
+            Ok(Ok(Err(msg))) => Err(Error::Io(std::io::Error::other(msg))),
+            Ok(Err(join_err)) => Err(Error::Io(std::io::Error::other(format!(
+                "SafeSocket dial task failed: {}",
+                join_err
+            )))),
+            Err(_) => Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "SafeSocket connect timeout",
+            ))),
         }
     }
 
-    pub async fn establish_connection_raw(&self, ip: &str, port: &str) -> Result<TcpStream, Error> {
-        let address = format!("{}:{}", ip, port);
-        self.establish_connection(&address).await
+    pub async fn establish_connection(&self, address: &str) -> Result<Arc<dyn TransportConn>, Error> {
+        let ep = Endpoint::new(address.to_string(), String::new(), String::new(), "auto".to_string());
+        self.establish_connection_endpoint(&ep).await
+    }
+
+    pub async fn establish_connection_raw(
+        &self,
+        ip: &str,
+        port: &str,
+    ) -> Result<Arc<dyn TransportConn>, Error> {
+        let ep = Endpoint::new(ip.to_string(), port.to_string(), String::new(), "auto".to_string());
+        self.establish_connection_endpoint(&ep).await
     }
 
     pub fn get_next_delay(&self, attempt: isize) -> Duration {
-        let mut current_delay = self.base_delay.as_secs_f64() * self.backoff.powi(attempt as i32);
+        let clamped_attempt = attempt.max(0) as i32;
+        let mut current_delay = self.base_delay.as_secs_f64() * self.backoff.powi(clamped_attempt);
         if current_delay > self.max_delay.as_secs_f64() {
             current_delay = self.max_delay.as_secs_f64();
         }
 
-        // Apply jitter
-        if self.jitter > 0.0 {
+        if self.jitter > 0.0 && current_delay > 0.0 {
             let jitter_val = rand::thread_rng().gen_range(0.0..(self.jitter * current_delay));
             current_delay += jitter_val;
         }
 
-        Duration::from_secs_f64(current_delay)
+        Duration::from_secs_f64(current_delay.max(0.0))
     }
 
     pub async fn connect_with_retry(
@@ -130,28 +219,32 @@ impl NetworkManager {
         ip: String,
         port: String,
     ) -> Result<ManagedConnection, Error> {
-        let mut mc = ManagedConnection::new(ip, port, self.clone());
+        let mc = ManagedConnection::new(ip, port, self.clone());
 
         let mut last_error = None;
+        let mut i: isize = 0;
 
-        let mut i = 0;
         while self.max_retries == -1 || i < self.max_retries {
             let attempt = i + 1;
             let ep = mc.current_endpoint();
 
-            match self.establish_connection(&ep.address).await {
-                Ok(stream) => {
-                    mc.set_stream(stream).await;
+            match self.establish_connection_endpoint(&ep).await {
+                Ok(conn) => {
+                    mc.set_transport(conn);
                     return Ok(mc);
                 }
                 Err(e) => {
                     if let OptionalHandler(Some(ref hook)) = self.on_error {
-                        hook(attempt, &e, "NetworkManager", &format!("Initial connection failure to {}", ep.address));
+                        hook(
+                            attempt,
+                            &e,
+                            "NetworkManager",
+                            &format!("Initial connection failure to {}", ep.address),
+                        );
                     }
                     last_error = Some(e);
-                    
-                    let sleep_duration = self.get_next_delay(i);
 
+                    let sleep_duration = self.get_next_delay(i);
                     self.logger.info(&format!(
                         "ManagedConnection: Initial connection to {} failed. Retrying in {:?}...",
                         ep.address, sleep_duration
@@ -176,32 +269,34 @@ impl NetworkManager {
     ) -> ManagedConnection {
         let mc = ManagedConnection::new(ip.clone(), port.clone(), self.clone());
         if let Err(e) = mc.reconnect().await
-            && let OptionalHandler(Some(ref handler)) = self.on_error {
-                handler(1, &e, "NetworkManager", &format!("Failed to connect to {}:{}", ip, port));
+            && let OptionalHandler(Some(ref handler)) = self.on_error
+        {
+            handler(1, &e, "NetworkManager", &format!("Failed to connect to {}:{}", ip, port));
         }
         mc
     }
 
-    pub fn connect_non_blocking(
-        self: Arc<Self>,
-        ip: String,
-        port: String,
-    ) -> ManagedConnection {
+    pub fn connect_non_blocking(self: Arc<Self>, ip: String, port: String) -> ManagedConnection {
         let mc = ManagedConnection::new(ip, port, self);
         let mc_clone = mc.clone();
-        
+
         tokio::spawn(async move {
             if let Err(e) = mc_clone.reconnect().await {
                 let (cur_ip, cur_port) = mc_clone.get_endpoint().await;
                 if let OptionalHandler(Some(ref handler)) = mc_clone.nm.on_error {
-                    handler(1, &e, "NetworkManager", &format!("Failed to connect to {}:{}", cur_ip, cur_port));
+                    handler(
+                        1,
+                        &e,
+                        "NetworkManager",
+                        &format!("Failed to connect to {}:{}", cur_ip, cur_port),
+                    );
                 }
             }
         });
-        
+
         mc
     }
- 
+
     pub async fn connect(
         self: Arc<Self>,
         ip: String,
@@ -244,10 +339,31 @@ impl NetworkManager {
                     format!("Invalid address '{}' for capability '{}'", addr, capability),
                 )));
             }
-            (parts[1].to_string(), parts[0].to_string(), ac_guard.get_public_ip(), ac_guard.profile.clone())
+            let cap_profile = ac_guard
+                .get_value(&format!("capabilities.{}.profile", capability))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let transport_profile = match cap_profile {
+                Some(p) => p,
+                None => {
+                    let p = ac_guard.profile.as_str();
+                    if matches!(p, "" | "standalone" | "test" | "staging" | "production" | "default") {
+                        "auto".to_string()
+                    } else {
+                        p.to_string()
+                    }
+                }
+            };
+            (
+                parts[1].to_string(),
+                parts[0].to_string(),
+                ac_guard.get_public_ip(),
+                transport_profile,
+            )
         };
 
-        let ep = crate::conn_manager::connection::Endpoint::new(ip, port, public_ip, profile);
+        let ep = Endpoint::new(ip, port, public_ip, profile);
         let mut mc = ManagedConnection::new_with_endpoint(ep, self.clone());
         mc.app_config = Some(ac.clone());
         mc.capability = Some(capability.to_string());
@@ -267,38 +383,51 @@ impl NetworkManager {
         }
     }
 }
- 
-// -----------------------------------------------------------------------------
+
+//-----------------------------------------------------------------------------------------------
 // Strategies
- 
+
 impl NetworkManager {
     /// NewWithConfig creates a manager configured with AppConfig capability resolution.
-    pub fn new_with_config(ac: Arc<std::sync::Mutex<crate::config::loader::AppConfig>>, logger: Option<Arc<dyn Logger>>) -> Arc<Self> {
+    /// Defaults to infinite retries (-1) for 1:1 parity with Go NewNetworkManager & Python.
+    pub fn new_with_config(
+        ac: Arc<std::sync::Mutex<crate::config::loader::AppConfig>>,
+        logger: Option<Arc<dyn Logger>>,
+    ) -> Arc<Self> {
+        let resolved_logger = match logger {
+            Some(l) => ensure_safe_logger(Some(l)),
+            None => ac
+                .lock()
+                .map(|g| g.logger.clone())
+                .unwrap_or_else(|_| ensure_safe_logger(None)),
+        };
         Arc::new(Self {
-            max_retries: 5,
+            max_retries: -1,
             base_delay: Duration::from_millis(200),
             max_delay: Duration::from_millis(5000),
             connect_timeout: Duration::from_millis(2000),
             backoff: 2.0,
             jitter: 0.2,
             on_error: OptionalHandler(None),
-            logger: ensure_safe_logger(logger),
+            logger: resolved_logger,
             app_config: Some(ac),
+            dialer: None,
+            use_raw_tcp: false,
         })
     }
 
-    /// NewCriticalStrategy creates a manager configured for critical services: 
+    /// NewCriticalStrategy creates a manager configured for critical services:
     /// Infinite retries, aggressive backoff.
     pub fn new_critical(logger: Option<Arc<dyn Logger>>) -> Arc<Self> {
         new_network_manager_with_all(-1, 200, 10000, 5000, 2.0, 0.2, None, logger)
     }
- 
+
     /// NewStandardStrategy creates a manager for standard services:
     /// Limited retries, moderate backoff.
     pub fn new_standard(logger: Option<Arc<dyn Logger>>) -> Arc<Self> {
         new_network_manager_with_all(10, 500, 30000, 5000, 1.5, 0.1, None, logger)
     }
- 
+
     /// NewPerformanceStrategy creates a manager for high-performance services:
     /// Short timeouts, low delay, background reconnection.
     pub fn new_performance(logger: Option<Arc<dyn Logger>>) -> Arc<Self> {
@@ -314,7 +443,14 @@ pub fn new_network_manager(
     backoff: f64,
     jitter: f64,
 ) -> Arc<NetworkManager> {
-    Arc::new(NetworkManager::new(max_retries, base_delay_ms, max_delay_ms, connect_timeout_ms, backoff, jitter))
+    Arc::new(NetworkManager::new(
+        max_retries,
+        base_delay_ms,
+        max_delay_ms,
+        connect_timeout_ms,
+        backoff,
+        jitter,
+    ))
 }
 
 pub fn new_network_manager_with_config(
@@ -324,7 +460,6 @@ pub fn new_network_manager_with_config(
     NetworkManager::new_with_config(ac, logger)
 }
 
-// NOTE: Matches NetworkManager::new_with_all argument count for polyglot parity.
 #[allow(clippy::too_many_arguments)]
 pub fn new_network_manager_with_all(
     max_retries: isize,
@@ -336,12 +471,61 @@ pub fn new_network_manager_with_all(
     on_error: Option<OnErrorHandler>,
     logger: Option<Arc<dyn Logger>>,
 ) -> Arc<NetworkManager> {
-    Arc::new(NetworkManager::new_with_all(max_retries, base_delay_ms, max_delay_ms, connect_timeout_ms, backoff, jitter, on_error, logger))
+    Arc::new(NetworkManager::new_with_all(
+        max_retries,
+        base_delay_ms,
+        max_delay_ms,
+        connect_timeout_ms,
+        backoff,
+        jitter,
+        on_error,
+        logger,
+    ))
 }
+
+//-----------------------------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::conn_manager::connection::{TransportFuture, TransportWriteError};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PartialWriteMockConn {
+        writes: Arc<AtomicUsize>,
+        closed: Arc<AtomicUsize>,
+    }
+
+    impl TransportConn for PartialWriteMockConn {
+        fn write_frame<'a>(
+            &'a self,
+            _data: &'a [u8],
+        ) -> TransportFuture<'a, Result<usize, TransportWriteError>> {
+            let writes = self.writes.clone();
+            Box::pin(async move {
+                writes.fetch_add(1, Ordering::SeqCst);
+                Err(TransportWriteError {
+                    bytes_written: 3,
+                    error: Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "mid-frame broken pipe",
+                    )),
+                })
+            })
+        }
+
+        fn read_frame<'a>(&'a self, _max_length: usize) -> TransportFuture<'a, Result<Vec<u8>, Error>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn close_conn(&self) {
+            self.closed.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn transport_kind(&self) -> &'static str {
+            "SAFESOCKET"
+        }
+    }
 
     #[tokio::test]
     async fn test_connect_non_blocking_returns_immediately() {
@@ -354,95 +538,107 @@ mod tests {
 
     #[tokio::test]
     async fn test_on_error_unified_hook() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         let retry_count = Arc::new(AtomicUsize::new(0));
         let last_attempt = Arc::new(AtomicUsize::new(0));
-        
+
         let rc_clone = retry_count.clone();
         let la_clone = last_attempt.clone();
-        
-        let on_error = Arc::new(move |attempt, _err: &(dyn std::error::Error + Send + Sync), _src: &str, _msg: &str| {
-            rc_clone.fetch_add(1, Ordering::SeqCst);
-            la_clone.store(attempt as usize, Ordering::SeqCst);
-        });
-        
-        let nm = new_network_manager_with_all(
-            2, 10, 100, 50, 1.0, 0.0, 
-            Some(on_error), None
+
+        let on_error = Arc::new(
+            move |attempt, _err: &(dyn std::error::Error + Send + Sync), _src: &str, _msg: &str| {
+                rc_clone.fetch_add(1, Ordering::SeqCst);
+                la_clone.store(attempt as usize, Ordering::SeqCst);
+            },
         );
-        
-        // This will fail (port 9999)
-        let _result = nm.clone().connect_with_retry("127.0.0.1".to_string(), "9999".to_string()).await;
-        
+
+        let nm = new_network_manager_with_all(2, 10, 100, 50, 1.0, 0.0, Some(on_error), None);
+        let _result = nm
+            .clone()
+            .connect_with_retry("127.0.0.1".to_string(), "9999".to_string())
+            .await;
+
         assert_eq!(retry_count.load(Ordering::SeqCst), 2);
         assert_eq!(last_attempt.load(Ordering::SeqCst), 2);
     }
- 
+
     #[tokio::test]
     async fn test_strategies_presets() {
         let nm_crit = NetworkManager::new_critical(None);
         assert_eq!(nm_crit.max_retries, -1);
         assert_eq!(nm_crit.jitter, 0.2);
- 
+
         let nm_std = NetworkManager::new_standard(None);
         assert_eq!(nm_std.max_retries, 10);
- 
+
         let nm_perf = NetworkManager::new_performance(None);
         assert_eq!(nm_perf.base_delay.as_millis(), 100);
     }
- 
+
     #[tokio::test]
     async fn test_unified_connect() {
         let nm = new_network_manager(2, 10, 50, 50, 1.0, 0.0);
         let ip = "127.0.0.1".to_string();
         let port = "9999".to_string();
- 
+
         // Test NonBlocking
         let start = std::time::Instant::now();
-        let _mc = nm.clone().connect(ip.clone(), port.clone(), ConnectionMode::NonBlocking).await;
+        let _mc = nm
+            .clone()
+            .connect(ip.clone(), port.clone(), ConnectionMode::NonBlocking)
+            .await;
         let elapsed = start.elapsed();
         assert!(elapsed.as_millis() < 50, "connect(Mode::NonBlocking) took too long: {:?}", elapsed);
- 
+
         // Test Indefinite
-        use std::sync::atomic::{AtomicUsize, Ordering};
         let error_count = Arc::new(AtomicUsize::new(0));
         let ec_clone = error_count.clone();
-        
-        let on_error = Arc::new(move |_attempt, _err: &(dyn std::error::Error + Send + Sync), _src: &str, _msg: &str| {
-            ec_clone.fetch_add(1, Ordering::SeqCst);
-        });
- 
+
+        let on_error = Arc::new(
+            move |_attempt, _err: &(dyn std::error::Error + Send + Sync), _src: &str, _msg: &str| {
+                ec_clone.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+
         let nm_indef = new_network_manager_with_all(2, 10, 50, 50, 1.0, 0.0, Some(on_error), None);
-        
-        // Run in background task
+
         tokio::spawn(async move {
             nm_indef.connect(ip, port, ConnectionMode::Indefinite).await;
         });
- 
+
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(error_count.load(Ordering::SeqCst) > 2);
     }
 
     #[tokio::test]
     async fn test_managed_connection_reconnect_max_retries() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dial_count = Arc::new(AtomicUsize::new(0));
+        let dc_clone = dial_count.clone();
         let error_count = Arc::new(AtomicUsize::new(0));
         let ec_clone = error_count.clone();
 
-        let on_error = Arc::new(move |_attempt, _err: &(dyn std::error::Error + Send + Sync), _src: &str, _msg: &str| {
-            ec_clone.fetch_add(1, Ordering::SeqCst);
-        });
-
-        let nm = new_network_manager_with_all(
-            2, 10, 50, 50, 1.0, 0.0,
-            Some(on_error), None
+        let on_error = Arc::new(
+            move |_attempt, _err: &(dyn std::error::Error + Send + Sync), _src: &str, _msg: &str| {
+                ec_clone.fetch_add(1, Ordering::SeqCst);
+            },
         );
 
-        let mc = nm.clone().connect(
-            "127.0.0.1".to_string(),
-            "9999".to_string(),
-            ConnectionMode::Indefinite,
-        ).await;
+        let dialer: TransportDialer = Arc::new(move |_ep| {
+            dc_clone.fetch_add(1, Ordering::SeqCst);
+            Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "refused",
+            )))
+        });
+
+        let nm = Arc::new(
+            NetworkManager::new_with_all(2, 10, 50, 50, 1.0, 0.0, Some(on_error), None)
+                .with_dialer(dialer),
+        );
+
+        let mc = nm
+            .clone()
+            .connect("127.0.0.1".to_string(), "9999".to_string(), ConnectionMode::Indefinite)
+            .await;
 
         let res = mc.write(b"hello").await;
         assert!(res.is_err());
@@ -451,7 +647,41 @@ mod tests {
             other => panic!("Expected MaxRetriesReached error, got {:?}", other),
         }
 
+        // Exact attempt parity with Go: 2 dial attempts on connect + 2 dial attempts on write = 4 total dials.
+        assert_eq!(dial_count.load(Ordering::SeqCst), 4);
         assert_eq!(error_count.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn test_partial_write_does_not_replay_corrupted_frame() {
+        let writes = Arc::new(AtomicUsize::new(0));
+        let closed = Arc::new(AtomicUsize::new(0));
+        let dials = Arc::new(AtomicUsize::new(0));
+
+        let w_clone = writes.clone();
+        let c_clone = closed.clone();
+        let d_clone = dials.clone();
+
+        let dialer: TransportDialer = Arc::new(move |_ep| {
+            d_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(Arc::new(PartialWriteMockConn {
+                writes: w_clone.clone(),
+                closed: c_clone.clone(),
+            }))
+        });
+
+        let nm = Arc::new(NetworkManager::new(3, 10, 50, 100, 1.0, 0.0).with_dialer(dialer));
+        let mc = nm
+            .connect_with_retry("127.0.0.1".to_string(), "9090".to_string())
+            .await
+            .expect("initial connect");
+
+        let err = mc.write(b"framed-payload").await.expect_err("partial write must fail");
+        assert!(err.to_string().contains("partial write"));
+        assert_eq!(writes.load(Ordering::SeqCst), 1, "must NOT replay after partial write");
+        assert_eq!(dials.load(Ordering::SeqCst), 1, "must NOT auto-redial after partial write");
+        assert!(closed.load(Ordering::SeqCst) >= 1, "corrupted socket must be closed");
+        assert!(!mc.is_connected(), "socket must be invalidated");
     }
 
     #[tokio::test]
@@ -468,7 +698,8 @@ capabilities:
         let data: serde_yml::Value = serde_yml::from_str(yaml_str).unwrap();
         let ac = Arc::new(std::sync::Mutex::new(crate::config::loader::AppConfig::from_value(data)));
         let nm = new_network_manager_with_config(ac, None);
-        
+        assert_eq!(nm.max_retries, -1, "new_with_config must default to infinite retries (-1)");
+
         let mc_res = nm.connect_capability("log-server", ConnectionMode::NonBlocking).await;
         assert!(mc_res.is_ok());
         let mc = mc_res.unwrap();
@@ -476,5 +707,6 @@ capabilities:
         assert_eq!(ip, "127.0.0.1");
         assert_eq!(port, "8080");
         assert_eq!(mc.capability, Some("log-server".to_string()));
+        mc.close().await;
     }
 }

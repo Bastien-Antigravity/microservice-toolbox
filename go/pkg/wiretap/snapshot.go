@@ -1,15 +1,19 @@
 // -----------------------------------------------------------------------------
 // ESSENTIAL PROCESS:
-// Provides WireTap point-in-time snapshot extraction, remote edge ingestion merging,
-// periodic hub reporting loop, and canonical service/address normalization helpers.
+// Provides WireTap point-in-time snapshot extraction, per-reporter remote edge
+// aggregation with TTL eviction, periodic hub reporting loop with M2M auth,
+// and canonical service/address normalization helpers.
 //
 // DATA FLOW:
-// 1. Input: Observed atomic edge maps, incoming remote EdgeReports, and host:port strings.
-// 2. Logic: Materializes sorted snapshots, merges remote batches, and flushes to web-interface.
+// 1. Input: Observed local atomic edge maps, incoming remote IngestPayloads, and host:port strings.
+// 2. Logic: Stores isolated per-reporter snapshots with TTL expiration, aggregates
+//    local + live remote snapshots accurately across restarts and ActiveConns == 0,
+//    and flushes to web-interface with optional M2M Bearer authentication.
 // 3. Output: Deterministic []EdgeReport slices and canonical normalized mesh service IDs.
 //
 // KEY PARAMETERS:
-// - incoming: Remote []EdgeReport slice merged into the hub topology table.
+// - remoteReporters: Per-reporter isolated snapshot store keyed by reporter ID.
+// - reporterTTLMs: Expiration window for stale remote reporters (default 15s).
 // -----------------------------------------------------------------------------
 
 package wiretap
@@ -22,14 +26,70 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // -----------------------------------------------------------------------------
 
-// Snapshot returns a point-in-time slice of all observed EdgeReports and their
-// segregated channels.
-func Snapshot() []EdgeReport {
+type remoteReporterState struct {
+	lastSeenMs int64
+	edges      []EdgeReport
+}
+
+var (
+	remoteReportersMu sync.RWMutex
+	remoteReporters   = make(map[string]remoteReporterState)
+	reporterTTLMs     atomic.Int64
+)
+
+func init() {
+	reporterTTLMs.Store(DefaultReporterTTL.Milliseconds())
+}
+
+// SetReporterTTL configures the expiration window for remote reporter snapshots.
+// Setting d <= 0 disables TTL expiration.
+func SetReporterTTL(d time.Duration) {
+	if d <= 0 {
+		reporterTTLMs.Store(0)
+		return
+	}
+	reporterTTLMs.Store(d.Milliseconds())
+}
+
+// evictOldestInactiveEdge removes one inactive edge (activeConns == 0) with the
+// oldest lastSeenMs to keep local edge cardinality bounded by MaxEdges.
+func evictOldestInactiveEdge() bool {
+	var oldestKey any
+	var oldestMs int64 = 1<<62 - 1
+	found := false
+
+	edges.Range(func(key, value any) bool {
+		edge := value.(*atomicEdgeEntry)
+		if edge.activeConns.Load() == 0 {
+			ms := edge.lastSeenMs.Load()
+			if !found || ms < oldestMs {
+				found = true
+				oldestMs = ms
+				oldestKey = key
+			}
+		}
+		return true
+	})
+
+	if found {
+		if _, loaded := edges.LoadAndDelete(oldestKey); loaded {
+			edgeCount.Add(-1)
+		}
+		return true
+	}
+	return false
+}
+
+// -----------------------------------------------------------------------------
+
+func localEdgesSnapshot() []EdgeReport {
 	var reports []EdgeReport
 
 	edges.Range(func(_, value any) bool {
@@ -93,6 +153,139 @@ func Snapshot() []EdgeReport {
 		return true
 	})
 
+	return reports
+}
+
+// Snapshot returns a point-in-time slice combining locally observed edges and
+// all live (non-expired) per-reporter remote snapshots.
+func Snapshot() []EdgeReport {
+	type chAccum struct {
+		metric    ChannelMetric
+		latWeight uint64
+		latSum    float64
+	}
+	type edgeAccum struct {
+		report   EdgeReport
+		channels map[string]*chAccum
+	}
+
+	merged := make(map[string]*edgeAccum)
+	mergeBatch := func(batch []EdgeReport) {
+		for _, rep := range batch {
+			key := rep.Source + "|" + rep.Target + "|" + rep.Protocol
+			acc, ok := merged[key]
+			if !ok {
+				acc = &edgeAccum{
+					report: EdgeReport{
+						Source:      rep.Source,
+						Target:      rep.Target,
+						Protocol:    rep.Protocol,
+						Framing:     rep.Framing,
+						ActiveConns: 0,
+						LastSeenIso: rep.LastSeenIso,
+						IsExternal:  rep.IsExternal,
+					},
+					channels: make(map[string]*chAccum),
+				}
+				merged[key] = acc
+			}
+			if rep.Framing != "" && (acc.report.Framing == "" || acc.report.Framing == "raw") {
+				acc.report.Framing = rep.Framing
+			}
+			if rep.IsExternal {
+				acc.report.IsExternal = true
+			}
+			if rep.ActiveConns > 0 {
+				acc.report.ActiveConns += rep.ActiveConns
+			}
+			acc.report.TotalFrames += rep.TotalFrames
+			acc.report.TotalBytes += rep.TotalBytes
+			acc.report.TotalErrors += rep.TotalErrors
+			if rep.LastSeenIso > acc.report.LastSeenIso {
+				acc.report.LastSeenIso = rep.LastSeenIso
+			}
+
+			for _, ch := range rep.Channels {
+				chName := ch.Channel
+				if chName == "" {
+					continue
+				}
+				cAcc, exists := acc.channels[chName]
+				if !exists {
+					nonOverflow := len(acc.channels)
+					if _, hasOverflow := acc.channels[OverflowChannelName]; hasOverflow {
+						nonOverflow--
+					}
+					if chName != OverflowChannelName && nonOverflow >= MaxChannelsPerEdge {
+						chName = OverflowChannelName
+						cAcc, exists = acc.channels[chName]
+					}
+					if !exists {
+						cAcc = &chAccum{
+							metric: ChannelMetric{
+								Channel:     chName,
+								Category:    ch.Category,
+								Direction:   ch.Direction,
+								LastSeenIso: ch.LastSeenIso,
+								LastPayload: ch.LastPayload,
+							},
+						}
+						acc.channels[chName] = cAcc
+					}
+				}
+				cAcc.metric.Frames += ch.Frames
+				cAcc.metric.Bytes += ch.Bytes
+				cAcc.metric.Errors += ch.Errors
+				if ch.AvgLatMs > 0 {
+					w := ch.Frames
+					if w == 0 {
+						w = 1
+					}
+					cAcc.latSum += ch.AvgLatMs * float64(w)
+					cAcc.latWeight += w
+				}
+				if ch.LastSeenIso >= cAcc.metric.LastSeenIso {
+					if ch.LastSeenIso != "" {
+						cAcc.metric.LastSeenIso = ch.LastSeenIso
+					}
+					if ch.LastPayload != "" {
+						cAcc.metric.LastPayload = ch.LastPayload
+					}
+				}
+			}
+		}
+	}
+
+	mergeBatch(localEdgesSnapshot())
+
+	nowMs := time.Now().UnixMilli()
+	ttlMs := reporterTTLMs.Load()
+
+	remoteReportersMu.RLock()
+	for _, state := range remoteReporters {
+		if ttlMs > 0 && nowMs-state.lastSeenMs > ttlMs {
+			continue
+		}
+		mergeBatch(state.edges)
+	}
+	remoteReportersMu.RUnlock()
+
+	reports := make([]EdgeReport, 0, len(merged))
+	for _, acc := range merged {
+		chList := make([]ChannelMetric, 0, len(acc.channels))
+		for _, cAcc := range acc.channels {
+			if cAcc.latWeight > 0 {
+				cAcc.metric.AvgLatMs = cAcc.latSum / float64(cAcc.latWeight)
+			}
+			chList = append(chList, cAcc.metric)
+		}
+		sort.Slice(chList, func(i, j int) bool {
+			return chList[i].Channel < chList[j].Channel
+		})
+		acc.report.Channels = chList
+		reports = append(reports, acc.report)
+	}
+
 	sort.Slice(reports, func(i, j int) bool {
 		if reports[i].Source != reports[j].Source {
 			return reports[i].Source < reports[j].Source
@@ -108,99 +301,179 @@ func Snapshot() []EdgeReport {
 
 // -----------------------------------------------------------------------------
 
-// MergeRemoteSnapshot merges an EdgeReport batch pushed from a remote microservice
-// into the local WireTap hub store (used by web-interface).
-func MergeRemoteSnapshot(incoming []EdgeReport) {
-	if !enabled.Load() {
-		return
-	}
-	nowMs := time.Now().UnixMilli()
+func normalizeRemoteEdges(incoming []EdgeReport, nowMs int64) []EdgeReport {
+	nowIso := time.UnixMilli(nowMs).UTC().Format(time.RFC3339)
 
+	normalized := make([]EdgeReport, 0, len(incoming))
 	for _, rep := range incoming {
+		if len(normalized) >= MaxEdges {
+			break
+		}
 		srcNorm := NormalizeServiceID(rep.Source)
 		tgtNorm := NormalizeServiceID(rep.Target)
 		protoUpper := strings.ToUpper(strings.TrimSpace(rep.Protocol))
 		if srcNorm == "" || tgtNorm == "" || protoUpper == "" {
 			continue
 		}
-
-		edgeKey := srcNorm + "|" + tgtNorm + "|" + protoUpper
-		var edge *atomicEdgeEntry
-		if val, ok := edges.Load(edgeKey); ok {
-			edge = val.(*atomicEdgeEntry)
-		} else {
-			newEdge := &atomicEdgeEntry{
-				source:   srcNorm,
-				target:   tgtNorm,
-				protocol: protoUpper,
-			}
-			actual, _ := edges.LoadOrStore(edgeKey, newEdge)
-			edge = actual.(*atomicEdgeEntry)
+		framing := rep.Framing
+		if framing == "" {
+			framing = "raw"
+		}
+		activeConns := rep.ActiveConns
+		if activeConns < 0 {
+			activeConns = 0
+		}
+		edgeLastSeen := rep.LastSeenIso
+		if edgeLastSeen == "" {
+			edgeLastSeen = nowIso
 		}
 
-		if rep.Framing != "" {
-			fCopy := rep.Framing
-			edge.framing.Store(&fCopy)
-		}
-		if rep.IsExternal {
-			edge.isExternal.Store(true)
-		}
-		if rep.ActiveConns > 0 {
-			edge.activeConns.Store(rep.ActiveConns)
-		}
-		if rep.TotalFrames > edge.totalFrames.Load() {
-			edge.totalFrames.Store(rep.TotalFrames)
-		}
-		if rep.TotalBytes >= edge.totalBytes.Load() {
-			edge.totalBytes.Store(rep.TotalBytes)
-		}
-		edge.totalErrors.Store(rep.TotalErrors)
-		edge.lastSeenMs.Store(nowMs)
-
+		chMap := make(map[string]ChannelMetric)
 		for _, ch := range rep.Channels {
-			if ch.Channel == "" {
+			chName := ch.Channel
+			if chName == "" {
 				continue
 			}
-			var chEntry *atomicChannelEntry
-			if cVal, ok := edge.channels.Load(ch.Channel); ok {
-				chEntry = cVal.(*atomicChannelEntry)
-			} else {
-				newCh := &atomicChannelEntry{
-					channel:   ch.Channel,
-					category:  ch.Category,
-					direction: ch.Direction,
-				}
-				actualCh, _ := edge.channels.LoadOrStore(ch.Channel, newCh)
-				chEntry = actualCh.(*atomicChannelEntry)
+			if _, exists := chMap[chName]; !exists && len(chMap) >= MaxChannelsPerEdge {
+				chName = OverflowChannelName
 			}
-			if ch.Frames >= chEntry.frames.Load() {
-				chEntry.frames.Store(ch.Frames)
-			}
-			if ch.Bytes >= chEntry.bytes.Load() {
-				chEntry.bytes.Store(ch.Bytes)
-			}
-			chEntry.errors.Store(ch.Errors)
-			if ch.AvgLatMs > 0 {
-				chEntry.totalLatUs.Store(uint64(ch.AvgLatMs * 1000.0))
-				chEntry.latSamples.Store(1)
-			}
-			chEntry.lastSeenMs.Store(nowMs)
+			sanitizedPayload := ""
 			if ch.LastPayload != "" {
-				pCopy := SanitizePayloadSummary(ch.LastPayload)
-				chEntry.lastPayload.Store(&pCopy)
+				sanitizedPayload = SanitizePayloadSummary(ch.LastPayload)
+			}
+			chLastSeen := ch.LastSeenIso
+			if chLastSeen == "" {
+				chLastSeen = nowIso
+			}
+			if existing, exists := chMap[chName]; exists {
+				existing.Frames += ch.Frames
+				existing.Bytes += ch.Bytes
+				existing.Errors += ch.Errors
+				if ch.AvgLatMs > 0 {
+					existing.AvgLatMs = ch.AvgLatMs
+				}
+				existing.LastSeenIso = chLastSeen
+				if sanitizedPayload != "" {
+					existing.LastPayload = sanitizedPayload
+				}
+				chMap[chName] = existing
+			} else {
+				chMap[chName] = ChannelMetric{
+					Channel:     chName,
+					Category:    ch.Category,
+					Direction:   ch.Direction,
+					Frames:      ch.Frames,
+					Bytes:       ch.Bytes,
+					Errors:      ch.Errors,
+					AvgLatMs:    ch.AvgLatMs,
+					LastSeenIso: chLastSeen,
+					LastPayload: sanitizedPayload,
+				}
+			}
+		}
+
+		chList := make([]ChannelMetric, 0, len(chMap))
+		for _, cm := range chMap {
+			chList = append(chList, cm)
+		}
+		sort.Slice(chList, func(i, j int) bool {
+			return chList[i].Channel < chList[j].Channel
+		})
+
+		normalized = append(normalized, EdgeReport{
+			Source:      srcNorm,
+			Target:      tgtNorm,
+			Protocol:    protoUpper,
+			Framing:     framing,
+			ActiveConns: activeConns,
+			TotalFrames: rep.TotalFrames,
+			TotalBytes:  rep.TotalBytes,
+			TotalErrors: rep.TotalErrors,
+			LastSeenIso: edgeLastSeen,
+			IsExternal:  rep.IsExternal,
+			Channels:    chList,
+		})
+	}
+	return normalized
+}
+
+// MergeRemotePayload stores/replaces the authoritative snapshot for a single reporting
+// process instance. Replacing per-reporter state fixes multi-reporter summation,
+// service-restart counter resets, stale reporter expiration, and ActiveConns == 0 updates.
+func MergeRemotePayload(payload IngestPayload) {
+	if !enabled.Load() {
+		return
+	}
+	reporter := NormalizeServiceID(payload.Reporter)
+	if reporter == "" {
+		reporter = "_legacy_remote"
+	}
+
+	nowMs := time.Now().UnixMilli()
+	normalized := normalizeRemoteEdges(payload.Edges, nowMs)
+
+	ttlMs := reporterTTLMs.Load()
+	remoteReportersMu.Lock()
+	if ttlMs > 0 {
+		for repID, st := range remoteReporters {
+			if nowMs-st.lastSeenMs > ttlMs {
+				delete(remoteReporters, repID)
 			}
 		}
 	}
+	remoteReporters[reporter] = remoteReporterState{
+		lastSeenMs: nowMs,
+		edges:      normalized,
+	}
+	remoteReportersMu.Unlock()
+}
+
+// MergeRemoteSnapshot merges an EdgeReport batch pushed from an anonymous remote caller
+// into the "_legacy_remote" bucket, upserting each edge key faithfully (including ActiveConns == 0)
+// without wiping unrelated edges pushed in separate legacy calls.
+func MergeRemoteSnapshot(incoming []EdgeReport) {
+	if !enabled.Load() {
+		return
+	}
+	nowMs := time.Now().UnixMilli()
+	normalized := normalizeRemoteEdges(incoming, nowMs)
+
+	remoteReportersMu.Lock()
+	existing := remoteReporters["_legacy_remote"]
+	byKey := make(map[string]EdgeReport, len(existing.edges)+len(normalized))
+	for _, e := range existing.edges {
+		byKey[e.Source+"|"+e.Target+"|"+e.Protocol] = e
+	}
+	for _, e := range normalized {
+		byKey[e.Source+"|"+e.Target+"|"+e.Protocol] = e
+	}
+	merged := make([]EdgeReport, 0, len(byKey))
+	for _, e := range byKey {
+		if len(merged) >= MaxEdges {
+			break
+		}
+		merged = append(merged, e)
+	}
+	remoteReporters["_legacy_remote"] = remoteReporterState{
+		lastSeenMs: nowMs,
+		edges:      merged,
+	}
+	remoteReportersMu.Unlock()
 }
 
 // -----------------------------------------------------------------------------
 
-// Reset clears all accumulated edges and channels (useful for tests or manual reset).
+// Reset clears all accumulated local edges and remote reporter snapshots.
 func Reset() {
 	edges.Range(func(key, _ any) bool {
 		edges.Delete(key)
 		return true
 	})
+	edgeCount.Store(0)
+
+	remoteReportersMu.Lock()
+	clear(remoteReporters)
+	remoteReportersMu.Unlock()
 }
 
 // -----------------------------------------------------------------------------
@@ -218,7 +491,7 @@ func reporterLoop() {
 
 		var currentEdges []EdgeReport
 		if enabled.Load() {
-			currentEdges = Snapshot()
+			currentEdges = localEdgesSnapshot()
 		}
 
 		payload := IngestPayload{
@@ -233,7 +506,17 @@ func reporterLoop() {
 			continue
 		}
 
-		resp, err := client.Post(*hubPtr+"/api/v1/system/wiretap/ingest", "application/json", bytes.NewReader(body))
+		req, err := http.NewRequest(http.MethodPost, *hubPtr+"/api/v1/system/wiretap/ingest", bytes.NewReader(body))
+		if err != nil {
+			continue
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Bastien-Service", GetLocalService())
+		if tok := GetAuthToken(); tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+
+		resp, err := client.Do(req)
 		if err != nil {
 			continue
 		}

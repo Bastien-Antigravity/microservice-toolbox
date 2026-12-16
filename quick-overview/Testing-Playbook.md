@@ -35,26 +35,28 @@ Verifies memory-safe Cargo compilation and unit coverage:
 - **On-Demand RSA**: Verified explicit decryption parity with Go and Python.
 
 ### 4. C++17 & C11 Parity Testing
-Validates C++17 headers, pure C11 contract headers, and `libdistconf`/`libnotif` FFI links:
-- **Command**: `make -C cpp test && make -C cpp clean`
-- **Key Focus**: `test_config`, `test_modules` (Connectivity, Lifecycle, Business, Serializers, Logger, WireTap), `test_notification`, `test_version`, `test_spec`, and `test_contracts_c` (`-std=c11 -Werror`).
+Validates C++17 headers, pure C11 contract headers, and dynamic `libdistconf`/`libsafesocket`/`libnotif` FFI links via the authoritative CMake + CTest build:
+- **Command (Authoritative CI route)**: `cd cpp && cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel && ctest --test-dir build --output-on-failure`
+- **Alternative Makefile route**: `make -C cpp test && make -C cpp clean`
+- **Key Focus**: All 6 test suites (`test_version`, `test_contracts_c` under `-std=c11`, `test_config`, `test_spec`, `test_modules` covering Connectivity/Lifecycle/Business/Serializers/Logger/WireTap/ConnManager, and `test_notification`).
 
-### 5. Multi-Language Serialization Integration Matrix
-This suite validates cross-language roundtrip capability. The generator-consumer matrix (Go ⇄ Python ⇄ Rust) tests serialization using both JSON and MessagePack.
+### 5. Multi-Language Serialization & Transport Integration Matrix
+This suite validates cross-language roundtrip capability across all 4 compiled/interpreted SDKs (Go ⇄ Python ⇄ Rust ⇄ C++) using JSON and MessagePack, plus live `SafeSocket` framed transport echo & WireTap `SAFESOCKET` recording when `libsafesocket` is available.
 
 ```bash
 ./integration/run_tests.sh
 ```
 
-**Compatibility Matrix Coverage (JSON & MsgPack):**
-- **Go** $\rightarrow$ **Python** / **Python** $\rightarrow$ **Go**
-- **Go** $\rightarrow$ **Rust** / **Rust** $\rightarrow$ **Go**
-- **Rust** $\rightarrow$ **Python** / **Python** $\rightarrow$ **Rust**
+**Compatibility Matrix Coverage (JSON & MsgPack + Live SafeSocket Echo):**
+- **Go ⇄ Python ⇄ Rust ⇄ C++** (16 ordered pairs per format = 32 serialization roundtrips)
+- **Live `SafeSocket` Transport Echo (`integration/transport_echo_test.sh`)**: Go `SafeSocket` server verified against Go, Python, Rust, and C++ `ManagedConnection` clients.
 
 ## CI/CD Integration
-The entire pipeline is automated via GitHub Actions (`.github/workflows/ci.yml`). 
+The entire pipeline is automated via GitHub Actions (`.github/workflows/ci.yml` delegating to `Bastien-Antigravity/fleet-operation-brain/.github/workflows/master-ci.yml@develop` and `.github/workflows/release.yml`).
 
 ### CI Build Gates
-- **Linting**: `golangci-lint` (Go), `ruff` (Python), `cargo fmt` (Rust).
-- **Isolated Execution**: Unit tests are executed in isolated Ubuntu containers to ensure environment consistency.
-- **Gatekeeper**: The complete cross-language matrix must pass with a "SUCCESS" status before any pull request is merged.
+- **Go**: `gofmt -l`, `go.mod` hygiene & exact Go toolchain pin check, `GOWORK=off go mod verify`, `GOWORK=off go vet ./go/...`, `GOWORK=off go build ./go/...`, `GOWORK=off go test -v -race ./go/...`.
+- **Python**: `ruff check --select F811,F821 .`, editable install + full `pytest` suite.
+- **Rust**: `cargo check --all-targets --locked`, `cargo test --locked --verbose`.
+- **C/C++**: Authoritative CMake + CTest running all 6 C11/C++17 test suites.
+- **Local Fleet Mechanical Audit**: `./fleet.sh audit --repo microservice-toolbox` enforces `validate-compliance`, `audit-dead-code` (`staticcheck`, `cargo check --all-targets`, `ruff F401/F811/F841`), `debloat-audit`, `audit-architecture` (0-removed-tests), and `audit-toolbox`.

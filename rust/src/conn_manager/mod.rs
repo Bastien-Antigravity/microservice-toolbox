@@ -12,7 +12,8 @@
 pub mod errors;
 pub mod manager;
 pub mod connection;
+pub mod safesock_ffi;
 
 pub use manager::{NetworkManager, new_network_manager};
-pub use connection::ManagedConnection;
+pub use connection::{ManagedConnection, TransportConn, TransportWriteError};
 pub use errors::Error;

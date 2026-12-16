@@ -149,16 +149,32 @@ impl AppConfig {
 
         let mut found_path = None;
         if let Ok(custom_path) = std::env::var("CONFIG_PATH") {
-            if std::path::Path::new(&custom_path).exists() {
-                found_path = Some(custom_path);
+            let trimmed = custom_path.trim().to_string();
+            if !trimmed.is_empty() {
+                if !std::path::Path::new(&trimmed).exists() {
+                    return Err(format!("Explicit CONFIG_PATH '{}' does not exist", trimmed).into());
+                }
+                found_path = Some(trimmed);
             }
         }
-        if found_path.is_none() {
-            if let Ok(custom_path) = std::env::var("SHARED_CONFIG_PATH") {
-                if std::path::Path::new(&custom_path).exists() {
-                    found_path = Some(custom_path);
+        if found_path.is_none()
+            && let Ok(custom_path) = std::env::var("SHARED_CONFIG_PATH")
+        {
+            let trimmed = custom_path.trim().to_string();
+            if !trimmed.is_empty() {
+                if !std::path::Path::new(&trimmed).exists() {
+                    return Err(
+                        format!("Explicit SHARED_CONFIG_PATH '{}' does not exist", trimmed).into(),
+                    );
                 }
+                found_path = Some(trimmed);
             }
+        }
+        if let Some(ref conf_path) = ac.cli_args.conf
+            && !conf_path.trim().is_empty()
+            && !std::path::Path::new(conf_path).exists()
+        {
+            return Err(format!("Explicit --conf file '{}' does not exist", conf_path).into());
         }
         if found_path.is_none() {
             for path in &candidates {
@@ -169,7 +185,7 @@ impl AppConfig {
             }
         }
 
-        // Phase 1/2: Initialize Bridge Layer first; fall back to native file load only when bridge is absent
+        // Phase 1/2: Initialize Bridge Layer first; fall back to native file load only when allowed
         if let Some(lib) = crate::config::ffi::get_lib() {
             let profile_c = CString::new(actual_profile.clone()).unwrap();
             let handle = (lib.dist_conf_new)(profile_c.as_ptr());
@@ -180,8 +196,20 @@ impl AppConfig {
             }
         }
         if ac._handle.is_none() {
+            let allow_native = std::env::var("BASTIEN_ALLOW_NATIVE_CONFIG_FALLBACK")
+                .map(|v| v.trim().eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            if matches!(actual_profile.as_str(), "production" | "staging") && !allow_native {
+                return Err(format!(
+                    "libdistconf FFI bridge is mandatory for profile '{}' (set BASTIEN_ALLOW_NATIVE_CONFIG_FALLBACK=true only for explicit offline diagnostics)",
+                    actual_profile
+                )
+                .into());
+            }
             if let Some(path) = &found_path {
-                ac.load_from_file(path);
+                ac.load_from_file(path)?;
+            } else if ac.cli_args.conf.is_none() {
+                return Err(format!("Config file not found for profile '{}'", actual_profile).into());
             }
         }
 
@@ -189,12 +217,12 @@ impl AppConfig {
         ac.logger.info("Applying Local File as Hard Override (Ecosystem Parity).");
         let conf_override = ac.cli_args.conf.clone();
         if let Some(conf_path) = conf_override {
-            ac.apply_file_override(&conf_path);
+            ac.apply_file_override(&conf_path, true)?;
         } else if let Some(path) = found_path {
-            ac.apply_file_override(&path);
+            ac.apply_file_override(&path, false)?;
         } else {
             // Final fallback to profile.yaml in CWD if nothing found
-            ac.apply_file_override(&format!("{}.yaml", actual_profile));
+            ac.apply_file_override(&format!("{}.yaml", actual_profile), false)?;
         }
 
         ac.apply_cli_overrides();
@@ -285,13 +313,20 @@ impl AppConfig {
         Err("Decryption not available (no bridge)".to_string())
     }
 
-    fn load_from_file(&mut self, filename: &str) {
-        if let Some(file_data) = self.read_and_expand_yaml(filename) {
+    fn load_from_file(&mut self, filename: &str) -> Result<(), String> {
+        if let Some(file_data) = self.read_and_expand_yaml(filename, true)? {
             deep_merge(&mut self.data, &file_data);
         }
+        Ok(())
     }
 
-    fn apply_file_override(&mut self, filename: &str) {
+    fn apply_file_override(&mut self, filename: &str, must_exist: bool) -> Result<(), String> {
+        if std::path::Path::new(filename).exists() {
+            let _ = self.read_and_expand_yaml(filename, must_exist)?;
+        } else if must_exist {
+            return Err(format!("Explicit override file '{}' does not exist", filename));
+        }
+
         if let Some(handle) = self._handle
             && let Some(lib) = crate::config::ffi::get_lib() {
                 let filename_c = CString::new(filename).unwrap();
@@ -312,12 +347,12 @@ impl AppConfig {
                         }
                     }
                     self.sync_from_bridge(); // capture common/capabilities updates
-                    return;
+                    return Ok(());
                 }
         }
 
         // Native fallback if bridge is unavailable
-        if let Some(file_data) = self.read_and_expand_yaml(filename) {
+        if let Some(file_data) = self.read_and_expand_yaml(filename, must_exist)? {
             if let Some(caps) = file_data.get("capabilities") {
                 if self.data.get("capabilities").is_none() {
                     let _ = self.set_value("capabilities", Value::Mapping(serde_yml::Mapping::new()));
@@ -341,27 +376,34 @@ impl AppConfig {
                 }
             }
         }
+        Ok(())
     }
 
-    fn read_and_expand_yaml(&self, filename: &str) -> Option<Value> {
-        let content = fs::read_to_string(filename).ok()?;
-        
+    fn read_and_expand_yaml(&self, filename: &str, must_exist: bool) -> Result<Option<Value>, String> {
+        let content = match fs::read_to_string(filename) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !must_exist => return Ok(None),
+            Err(e) => return Err(format!("Failed to read YAML file '{}': {}", filename, e)),
+        };
+
         // Expand Environment Variables: ${VAR}, ${VAR:default}, or ${VAR:-default}
         static ENV_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
         let re = ENV_RE.get_or_init(|| regex::Regex::new(r"\$\{([^}]+)\}").unwrap());
         let mut expanded = content.clone();
-        
+
         for cap in re.captures_iter(&content) {
             let token = &cap[1];
             let parts: Vec<&str> = token.splitn(2, ':').collect();
             let var_name = parts[0];
             let default_val = parts.get(1).map(|v| v.strip_prefix('-').unwrap_or(v)).unwrap_or("");
-            
+
             let final_val = std::env::var(var_name).unwrap_or_else(|_| default_val.to_string());
             expanded = expanded.replace(&cap[0], &final_val);
         }
 
-        serde_yml::from_str::<Value>(&expanded).ok()
+        let parsed = serde_yml::from_str::<Value>(&expanded)
+            .map_err(|e| format!("Failed to parse YAML file '{}': {}", filename, e))?;
+        Ok(Some(parsed))
     }
 
     fn apply_cli_overrides(&mut self) {
@@ -521,6 +563,7 @@ impl AppConfig {
         Ok(json_val)
     }
 
+    #[cfg(feature = "teleremote")]
     pub(crate) fn bridge_handle(&self) -> Option<usize> {
         self._handle
     }
@@ -700,13 +743,26 @@ impl AppConfig {
 
     fn sync_from_bridge(&mut self) {
         if let Some(handle) = self._handle
-            && let Some(lib) = crate::config::ffi::get_lib() {
-                let ptr = (lib.dist_conf_get_full_config)(handle);
-                if let Some(json_str) = unsafe { crate::config::ffi::to_rust_string(ptr) }
-                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&json_str)
-                    && let Ok(yml_val) = serde_yml::from_str::<Value>(&val.to_string()) {
-                        deep_merge(&mut self.data, &yml_val);
+            && let Some(lib) = crate::config::ffi::get_lib()
+        {
+            let ptr = (lib.dist_conf_get_full_config)(handle);
+            if let Some(json_str) = unsafe { crate::config::ffi::to_rust_string(ptr) }
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&json_str)
+                && let Ok(mut yml_val) = serde_yml::from_str::<Value>(&val.to_string())
+            {
+                let preserved_local = self.data.get("local").cloned();
+                if let Some(local_v) = preserved_local
+                    && let Some(root_map) = yml_val.as_mapping_mut()
+                {
+                    let local_key = Value::String("local".to_string());
+                    if let Some(existing_local) = root_map.get_mut(&local_key) {
+                        deep_merge(existing_local, &local_v);
+                    } else {
+                        root_map.insert(local_key, local_v);
+                    }
                 }
+                self.data = yml_val;
+            }
         }
     }
 
@@ -1040,9 +1096,46 @@ mod tests {
         let result = load_config("nonexistent-profile");
         std::env::set_current_dir(&old_dir).unwrap();
 
-        // Without bridge and without file, data should be empty and addresses should fail
-        let ac = result.unwrap();
-        assert!(ac.get_listen_addr("anything").is_err());
+        assert!(result.is_err(), "Missing profile without bridge must fail fast");
+    }
+
+    #[test]
+    fn test_explicit_missing_config_path_and_malformed_yaml_fail_fast() {
+        let _guard = ENV_MUTEX.lock().unwrap();
+        let dir = std::env::temp_dir().join("rust_toolbox_fail_fast");
+        let _ = std::fs::create_dir_all(&dir);
+
+        unsafe {
+            std::env::set_var("CONFIG_PATH", dir.join("definitely_missing.yaml"));
+        }
+        let missing_res = load_config("standalone");
+        unsafe {
+            std::env::remove_var("CONFIG_PATH");
+        }
+        assert!(missing_res.is_err(), "Non-existent CONFIG_PATH must fail fast");
+
+        let bad_yaml = dir.join("bad.yaml");
+        std::fs::write(&bad_yaml, "capabilities:\n  svc:\n    ip: [unterminated").unwrap();
+        unsafe {
+            std::env::set_var("CONFIG_PATH", &bad_yaml);
+        }
+        let malformed_res = load_config("standalone");
+        unsafe {
+            std::env::remove_var("CONFIG_PATH");
+        }
+        let _ = std::fs::remove_file(&bad_yaml);
+        assert!(malformed_res.is_err(), "Malformed YAML must fail fast");
+    }
+
+    #[test]
+    fn test_port_validation_rejects_non_numeric_and_out_of_range() {
+        let bad_alpha = "capabilities:\n  svc:\n    ip: '127.0.0.1'\n    port: 'not-a-port'";
+        let ac_alpha = AppConfig::from_value(serde_yml::from_str::<Value>(bad_alpha).unwrap());
+        assert!(ac_alpha.validate_unique_ports().is_err());
+
+        let bad_range = "capabilities:\n  svc:\n    ip: '127.0.0.1'\n    port: '70000'";
+        let ac_range = AppConfig::from_value(serde_yml::from_str::<Value>(bad_range).unwrap());
+        assert!(ac_range.validate_unique_ports().is_err());
     }
 
     #[test]

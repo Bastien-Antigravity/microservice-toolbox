@@ -57,12 +57,14 @@ pub fn read_schema_file<P: AsRef<Path>>(file_path: P) -> String {
 }
 
 //-----------------------------------------------------------------------------------------------
-/// Wraps microservice-owned contracts with UTC generation metadata.
-pub fn new_contracts_envelope(
+/// Wraps microservice-owned contracts with explicit reliability and exhaustiveness flags.
+pub fn new_contracts_envelope_with_options(
     service: &str,
     version: &str,
     source: &str,
     contracts: Vec<ExchangeContract>,
+    reliable: bool,
+    exhaustive: bool,
 ) -> ContractsEnvelope {
     let ver = version.trim().to_string();
     let src = if source.trim().is_empty() {
@@ -73,12 +75,23 @@ pub fn new_contracts_envelope(
     ContractsEnvelope {
         service: service.to_string(),
         version: ver,
-        reliable: true,
-        exhaustive: true,
+        reliable,
+        exhaustive,
         generated_at: chrono::Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
         source: src,
         contracts,
     }
+}
+
+//-----------------------------------------------------------------------------------------------
+/// Wraps microservice-owned contracts with UTC generation metadata.
+pub fn new_contracts_envelope(
+    service: &str,
+    version: &str,
+    source: &str,
+    contracts: Vec<ExchangeContract>,
+) -> ContractsEnvelope {
+    new_contracts_envelope_with_options(service, version, source, contracts, true, true)
 }
 
 //-----------------------------------------------------------------------------------------------
@@ -112,6 +125,122 @@ fn extract_brace_body(text: &str, open_idx: usize) -> Option<(&str, usize)> {
     None
 }
 
+fn strip_c_style_comments(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut in_string = false;
+    let mut in_line = false;
+    let mut in_block = false;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let c = bytes[i];
+        if in_line {
+            if c == b'\n' {
+                in_line = false;
+                out.push('\n');
+            }
+            i += 1;
+            continue;
+        }
+        if in_block {
+            if c == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                in_block = false;
+                i += 2;
+                continue;
+            }
+            if c == b'\n' {
+                out.push('\n');
+            }
+            i += 1;
+            continue;
+        }
+        if in_string {
+            if c == b'\\' && i + 1 < bytes.len() {
+                let ch_start = i;
+                i += 2;
+                if let Some(slice) = text.get(ch_start..i) {
+                    out.push_str(slice);
+                }
+                continue;
+            }
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            if ch == '"' {
+                in_string = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if c == b'"' {
+            in_string = true;
+            out.push('"');
+            i += 1;
+        } else if c == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            in_line = true;
+            i += 2;
+        } else if c == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            in_block = true;
+            i += 2;
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn strip_hash_comments(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut in_string = false;
+    let mut in_comment = false;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let c = bytes[i];
+        if in_comment {
+            if c == b'\n' {
+                in_comment = false;
+                out.push('\n');
+            }
+            i += 1;
+            continue;
+        }
+        if in_string {
+            if c == b'\\' && i + 1 < bytes.len() {
+                let ch_start = i;
+                i += 2;
+                if let Some(slice) = text.get(ch_start..i) {
+                    out.push_str(slice);
+                }
+                continue;
+            }
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            if ch == '"' {
+                in_string = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if c == b'"' {
+            in_string = true;
+            out.push('"');
+            i += 1;
+        } else if c == b'#' {
+            in_comment = true;
+            i += 1;
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 //-----------------------------------------------------------------------------------------------
 /// Parses protobuf service and RPC declarations from raw .proto IDL text.
 pub fn extract_proto_operations(proto_text: &str) -> Vec<ContractOperation> {
@@ -119,6 +248,7 @@ pub fn extract_proto_operations(proto_text: &str) -> Vec<ContractOperation> {
     if proto_text.is_empty() {
         return ops;
     }
+    let clean = strip_c_style_comments(proto_text);
 
     static PKG_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     static SVC_HEAD_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
@@ -128,7 +258,7 @@ pub fn extract_proto_operations(proto_text: &str) -> Vec<ContractOperation> {
         Regex::new(r"(?m)^\s*package\s+([A-Za-z0-9_.]+)\s*;").expect("valid pkg regex")
     });
     let pkg_prefix = pkg_re
-        .captures(proto_text)
+        .captures(&clean)
         .and_then(|c| c.get(1))
         .map(|m| format!("{}.", m.as_str()))
         .unwrap_or_default();
@@ -144,14 +274,14 @@ pub fn extract_proto_operations(proto_text: &str) -> Vec<ContractOperation> {
     });
 
     let mut pos = 0usize;
-    while pos < proto_text.len() {
-        let Some(caps) = svc_head_re.captures(&proto_text[pos..]) else {
+    while pos < clean.len() {
+        let Some(caps) = svc_head_re.captures(&clean[pos..]) else {
             break;
         };
         let full_match = caps.get(0).unwrap();
         let svc_name = caps.get(1).unwrap().as_str();
         let open_brace = pos + full_match.end() - 1;
-        let Some((body, close_idx)) = extract_brace_body(proto_text, open_brace) else {
+        let Some((body, close_idx)) = extract_brace_body(&clean, open_brace) else {
             break;
         };
 
@@ -211,6 +341,7 @@ pub fn extract_capnp_operations(capnp_text: &str) -> Vec<ContractOperation> {
     if capnp_text.is_empty() {
         return ops;
     }
+    let clean = strip_hash_comments(capnp_text);
 
     static CAPNP_ENUM_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     static CAPNP_STRUCT_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
@@ -228,14 +359,14 @@ pub fn extract_capnp_operations(capnp_text: &str) -> Vec<ContractOperation> {
             }),
         };
         let mut pos = 0usize;
-        while pos < capnp_text.len() {
-            let Some(caps) = head_re.captures(&capnp_text[pos..]) else {
+        while pos < clean.len() {
+            let Some(caps) = head_re.captures(&clean[pos..]) else {
                 break;
             };
             let full_match = caps.get(0).unwrap();
             let name = caps.get(1).unwrap().as_str();
             let open_brace = pos + full_match.end() - 1;
-            let Some((body, close_idx)) = extract_brace_body(capnp_text, open_brace) else {
+            let Some((body, close_idx)) = extract_brace_body(&clean, open_brace) else {
                 break;
             };
             let lines = compact_capnp_lines(body);

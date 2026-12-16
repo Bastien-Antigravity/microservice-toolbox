@@ -22,7 +22,8 @@ pub mod publisher;
 pub use builder::{build_spec_from_config, resolve_mfe_url};
 pub use contracts_extract::{
     build_contracts_envelope, display_address, extract_capnp_operations, extract_proto_operations,
-    new_contracts_envelope, read_schema_file, resolve_contract_port,
+    new_contracts_envelope, new_contracts_envelope_with_options, read_schema_file,
+    resolve_contract_port,
 };
 pub use models::{
     CanvasSpec, ContractOperation, ContractPeer, ContractsEnvelope, DependencySpec,

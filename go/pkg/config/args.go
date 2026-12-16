@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/pflag"
 )
@@ -35,9 +36,23 @@ type CLIArgs struct {
 	Extra    map[string]string
 }
 
-// ParseCLIArgs parses standard and specific command line arguments.
+// filterTestRunnerArgs strips Go testing harness flags (-test.* / --test.*)
+// so LoadConfig can enforce fail-fast CLI parsing without breaking `go test`.
+func filterTestRunnerArgs(raw []string) []string {
+	filtered := make([]string, 0, len(raw))
+	for _, arg := range raw {
+		if strings.HasPrefix(arg, "-test.") || strings.HasPrefix(arg, "--test.") {
+			continue
+		}
+		filtered = append(filtered, arg)
+	}
+	return filtered
+}
+
+// ParseCLIArgsE parses standard and specific command line arguments and returns
+// an error on malformed or unknown flags (fail-fast cold path).
 // It implements a "Docker Guard": if DOCKER_ENV=true, --host and --port are ignored.
-func (ac *AppConfig) ParseCLIArgs(specificFlags []string) *CLIArgs {
+func (ac *AppConfig) ParseCLIArgsE(specificFlags []string) (*CLIArgs, error) {
 	fs := pflag.NewFlagSet(os.Args[0], pflag.ContinueOnError)
 
 	// Standard flags
@@ -57,12 +72,12 @@ func (ac *AppConfig) ParseCLIArgs(specificFlags []string) *CLIArgs {
 		extras[f] = fs.String(f, "", fmt.Sprintf("Specific flag: %s", f))
 	}
 
-	// Parse
-	if err := fs.Parse(os.Args[1:]); err != nil {
+	// Parse (stripping Go test runner flags only)
+	if err := fs.Parse(filterTestRunnerArgs(os.Args[1:])); err != nil {
 		if err == pflag.ErrHelp {
 			os.Exit(0)
 		}
-		ac.Logger.Error("Error parsing flags: %v", err)
+		return nil, fmt.Errorf("failed to parse CLI flags: %w", err)
 	}
 
 	// Determine name with fallback to binary name
@@ -106,5 +121,19 @@ func (ac *AppConfig) ParseCLIArgs(specificFlags []string) *CLIArgs {
 		result.Extra[k] = *v
 	}
 
-	return result
+	return result, nil
+}
+
+// ParseCLIArgs parses standard and specific command line arguments.
+// Retained for direct backward-compatible callers; LoadConfig uses ParseCLIArgsE.
+func (ac *AppConfig) ParseCLIArgs(specificFlags []string) *CLIArgs {
+	args, err := ac.ParseCLIArgsE(specificFlags)
+	if err != nil {
+		ac.Logger.Error("Error parsing flags: %v", err)
+		return &CLIArgs{
+			Name:  filepath.Base(os.Args[0]),
+			Extra: make(map[string]string),
+		}
+	}
+	return args
 }

@@ -117,16 +117,47 @@ pub(crate) fn validate_unique_ports_impl(app_config: &AppConfig) -> Result<(), S
         Ok(())
     };
 
+    let parse_valid_port = |port_str: &str, desc: &str| -> Result<i64, String> {
+        let trimmed = port_str.trim();
+        let p = trimmed.parse::<i64>().map_err(|_| {
+            format!("invalid port '{}' for {}: must be an integer in 1..65535", trimmed, desc)
+        })?;
+        if !(1..=65535).contains(&p) {
+            return Err(format!(
+                "invalid port '{}' for {}: out of TCP/UDP range 1..65535",
+                trimmed, desc
+            ));
+        }
+        Ok(p)
+    };
+
     let mut check_addr = |addr: &str, desc: &str| -> Result<(), String> {
-        if let Some((host, port_str)) = addr.rsplit_once(':')
-            && let Ok(p) = port_str.parse::<i64>()
-        {
+        if let Some((host, port_str)) = addr.rsplit_once(':') {
+            let p = parse_valid_port(port_str, desc)?;
             return check_and_add(host, p, desc);
         }
         Ok(())
     };
 
-    for cap_name in caps.keys().filter_map(|k| k.as_str()) {
+    for (cap_key, cap_val) in caps {
+        let Some(cap_name) = cap_key.as_str() else {
+            continue;
+        };
+        if let Some(cap_map) = cap_val.as_mapping() {
+            for (raw_key, label) in [("port", "TCP"), ("grpc_port", "gRPC"), ("rest_port", "REST")] {
+                if let Some(raw_val) = cap_map.get(Value::String(raw_key.to_string())) {
+                    let raw_str = match raw_val {
+                        Value::String(s) => s.trim().to_string(),
+                        Value::Number(n) => n.to_string(),
+                        Value::Null => String::new(),
+                        other => format!("{:?}", other),
+                    };
+                    if !raw_str.is_empty() {
+                        let _ = parse_valid_port(&raw_str, &format!("{} ({})", cap_name, label))?;
+                    }
+                }
+            }
+        }
         if let Ok(addr) = app_config.get_listen_addr(cap_name) {
             check_addr(&addr, &format!("{} (TCP)", cap_name))?;
         }

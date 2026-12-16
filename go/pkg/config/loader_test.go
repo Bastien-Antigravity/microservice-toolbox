@@ -692,3 +692,39 @@ capabilities:
 	assert.Contains(t, err.Error(), "duplicate endpoint detected")
 	assert.NotContains(t, err.Error(), "[[::]]", "bracketed IPv6 host must not be double-bracketed")
 }
+
+func TestAppConfig_FailFastOverridesAndInvalidCLI(t *testing.T) {
+	tmpDir := t.TempDir()
+	validPath := filepath.Join(tmpDir, "standalone.yaml")
+	require.NoError(t, os.WriteFile(validPath, []byte("common:\n  name: failfast-app\n"), 0644))
+
+	// 1. Non-existent explicit CONFIG_PATH must fail fast
+	oldArgs := os.Args
+	defer func() { os.Args = oldArgs }()
+	os.Args = []string{"failfast-app"}
+	t.Setenv("CONFIG_PATH", filepath.Join(tmpDir, "missing.yaml"))
+	_, err := LoadConfig("standalone", nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "explicit CONFIG_PATH")
+
+	// 2. Invalid CLI flag must fail fast
+	t.Setenv("CONFIG_PATH", validPath)
+	os.Args = []string{"failfast-app", "--definitely-invalid-flag"}
+	_, err = LoadConfig("standalone", nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid CLI arguments")
+
+	// 3. Explicit --conf pointing to missing file must fail fast
+	os.Args = []string{"failfast-app", "--conf", filepath.Join(tmpDir, "no_such_override.yaml")}
+	_, err = LoadConfig("standalone", nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to apply configuration override")
+
+	// 4. Explicit --conf containing malformed YAML must fail fast
+	badYAML := filepath.Join(tmpDir, "bad_override.yaml")
+	require.NoError(t, os.WriteFile(badYAML, []byte("local:\n  broken: [unterminated\n"), 0644))
+	os.Args = []string{"failfast-app", "--conf", badYAML}
+	_, err = LoadConfig("standalone", nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to parse YAML override")
+}

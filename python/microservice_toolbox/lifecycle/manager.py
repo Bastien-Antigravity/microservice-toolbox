@@ -21,7 +21,7 @@ from signal import (
     Signals as sigSignals,
     signal as sigSignal,
 )
-from threading import Event as threadingEvent, Lock as threadingLock
+from threading import Event as threadingEvent, Lock as threadingLock, Thread as threadingThread
 from typing import (
     Callable as typeCallable,
     List as typeList,
@@ -45,14 +45,16 @@ class LifecycleManager:
     """
 
     Name = "LifecycleManager"
+    DEFAULT_HOOK_TIMEOUT = 10.0
 
     # -----------------------------------------------------------------------------------------------
 
-    def __init__(self, logger: typeOptional[Logger] = None):
+    def __init__(self, logger: typeOptional[Logger] = None, hook_timeout: float = DEFAULT_HOOK_TIMEOUT):
         self._lock = threadingLock()
         self._cleanups: typeList[typeTuple[str, ShutdownFunc]] = []
         self.logger = ensure_safe_logger(logger)
         self._shutdown_event = threadingEvent()
+        self.hook_timeout = hook_timeout
 
     # -----------------------------------------------------------------------------------------------
 
@@ -91,17 +93,39 @@ class LifecycleManager:
     # -----------------------------------------------------------------------------------------------
 
     def execute_cleanups(self) -> None:
-        """Executes registered cleanups in reverse order (LIFO) and drains the hook list."""
+        """Executes registered cleanups in reverse order (LIFO) with per-hook timeout parity."""
         with self._lock:
             hooks = list(self._cleanups)
             self._cleanups.clear()
+            timeout = self.hook_timeout
 
         for name, fn in reversed(hooks):
-            try:
-                self.logger.info("{0} : Running cleanup '{1}'...".format(self.Name, name))
-                fn()
-            except Exception as e:
-                self.logger.error("{0} : Cleanup '{1}' failed: {2}".format(self.Name, name, e))
+            self.logger.info("{0} : Running cleanup '{1}'...".format(self.Name, name))
+            if timeout and timeout > 0:
+                err_holder: typeList[Exception] = []
+
+                def _run_hook(target_fn: ShutdownFunc = fn, holder: typeList[Exception] = err_holder) -> None:
+                    try:
+                        target_fn()
+                    except Exception as exc:
+                        holder.append(exc)
+
+                worker = threadingThread(target=_run_hook, daemon=True)
+                worker.start()
+                worker.join(timeout=timeout)
+                if worker.is_alive():
+                    self.logger.error(
+                        "{0} : Cleanup '{1}' timed out after {2}s; advancing to remaining hooks".format(
+                            self.Name, name, timeout
+                        )
+                    )
+                elif err_holder:
+                    self.logger.error("{0} : Cleanup '{1}' failed: {2}".format(self.Name, name, err_holder[0]))
+            else:
+                try:
+                    fn()
+                except Exception as e:
+                    self.logger.error("{0} : Cleanup '{1}' failed: {2}".format(self.Name, name, e))
 
         self.logger.info("{0} : Clean shutdown completed.".format(self.Name))
 
@@ -111,14 +135,16 @@ class LifecycleManager:
 # -----------------------------------------------------------------------------------------------
 
 
-def new_manager() -> LifecycleManager:
-    """Creates a new lifecycle manager with default logging."""
-    return LifecycleManager()
+def new_manager(hook_timeout: float = LifecycleManager.DEFAULT_HOOK_TIMEOUT) -> LifecycleManager:
+    """Creates a new lifecycle manager with default logging and bounded hook timeout."""
+    return LifecycleManager(hook_timeout=hook_timeout)
 
 
 # -----------------------------------------------------------------------------------------------
 
 
-def new_manager_with_logger(logger: Logger) -> LifecycleManager:
-    """Creates a new lifecycle manager with an explicit logger."""
-    return LifecycleManager(logger)
+def new_manager_with_logger(
+    logger: Logger, hook_timeout: float = LifecycleManager.DEFAULT_HOOK_TIMEOUT
+) -> LifecycleManager:
+    """Creates a new lifecycle manager with an explicit logger and bounded hook timeout."""
+    return LifecycleManager(logger=logger, hook_timeout=hook_timeout)

@@ -13,6 +13,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -54,12 +55,23 @@ func LoadConfig(profile string, specificFlags []string) (*AppConfig, error) {
 func LoadConfigWithLogger(profile string, l logger.Logger, specificFlags []string) (*AppConfig, error) {
 	safeLogger := logger.EnsureSafeLogger(l)
 
-	// Step 0: Preliminary CLI Parse to handle --profile override
+	// Step 0: Preliminary CLI Parse (fail fast on malformed/unknown flags)
 	tempAC := &AppConfig{
 		Logger:   safeLogger,
 		Resolver: connectivity.NewResolver(),
 	}
-	cliArgs := tempAC.ParseCLIArgs(specificFlags)
+	cliArgs, err := tempAC.ParseCLIArgsE(specificFlags)
+	if err != nil {
+		return nil, fmt.Errorf("invalid CLI arguments: %w", err)
+	}
+
+	for _, envName := range []string{"CONFIG_PATH", "SHARED_CONFIG_PATH"} {
+		if explicitPath := strings.TrimSpace(os.Getenv(envName)); explicitPath != "" {
+			if _, statErr := os.Stat(explicitPath); statErr != nil {
+				return nil, fmt.Errorf("explicit %s %q is unavailable: %w", envName, explicitPath, statErr)
+			}
+		}
+	}
 
 	actualProfile := profile
 	if cliArgs.Profile != "" {
@@ -101,11 +113,15 @@ func LoadConfigWithLogger(profile string, l logger.Logger, specificFlags []strin
 		}
 	} else {
 		overrideFile := actualProfile + ".yaml"
+		explicitOverride := false
 		if cliArgs.Conf != "" {
 			overrideFile = cliArgs.Conf
+			explicitOverride = true
 		}
 		ac.Logger.Info("Applying Local File as Hard Override (Ecosystem Parity): %s", overrideFile)
-		ac.applyFileOverride(overrideFile)
+		if err := ac.applyFileOverride(overrideFile, explicitOverride); err != nil {
+			return nil, fmt.Errorf("failed to apply configuration override %q: %w", overrideFile, err)
+		}
 	}
 
 	// Phase 3: CLI Arguments (Highest Priority)
@@ -160,19 +176,26 @@ func (ac *AppConfig) loadPublicKey() {
 	}
 }
 
-func (ac *AppConfig) applyFileOverride(filename string) {
-	// Build search candidates (matches distributed-config logic)
-	targetName := strings.TrimSuffix(filename, filepath.Ext(filename))
-	path := distributed_config.ResolveConfigPath(targetName)
+func (ac *AppConfig) applyFileOverride(filename string, explicit bool) error {
+	// Build search candidates (matches distributed-config logic).
+	// When explicit (--conf), use the caller-provided path verbatim with zero fallback.
+	path := filename
+	if !explicit {
+		targetName := strings.TrimSuffix(filename, filepath.Ext(filename))
+		path = distributed_config.ResolveConfigPath(targetName)
+	}
 
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return
+		if !explicit && errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("failed to read override file %q: %w", path, err)
 	}
 
 	var root yaml.Node
 	if err := yaml.Unmarshal(data, &root); err != nil {
-		return
+		return fmt.Errorf("failed to parse YAML override %q: %w", path, err)
 	}
 
 	// Expand Environment Variables and force types using Distributed Config's logic
@@ -181,7 +204,7 @@ func (ac *AppConfig) applyFileOverride(filename string) {
 	// Decode into a generic map to extract sections
 	var raw map[string]interface{}
 	if err := root.Decode(&raw); err != nil {
-		return
+		return fmt.Errorf("failed to decode YAML override %q: %w", path, err)
 	}
 
 	// Extract sections
@@ -211,6 +234,7 @@ func (ac *AppConfig) applyFileOverride(filename string) {
 		}
 		ac.Local = DeepMerge(ac.Local, priv)
 	}
+	return nil
 }
 
 // -----------------------------------------------------------------------------

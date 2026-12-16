@@ -339,6 +339,33 @@ void test_exchange_contracts_and_extractors() {
     assert(cParsed["reliable"] == true);
     assert(cParsed["contracts"][0]["schema"] == "line1\n\"quoted\"");
 
+    // Verify comment stripping & explicit envelope reliability/exhaustiveness flags
+    std::string commentedProto =
+        "syntax = \"proto3\";\n"
+        "package demo.v1;\n"
+        "// service GhostSvc { rpc Fake (A) returns (B); }\n"
+        "service LiveSvc {\n"
+        "  // rpc IgnoredLine (A) returns (B);\n"
+        "  /* rpc IgnoredBlock (A) returns (B); */\n"
+        "  rpc Active (Req) returns (Resp);\n"
+        "}\n";
+    auto cleanOps = ExtractProtoTextOperations(commentedProto);
+    assert(cleanOps.size() == 1 && cleanOps[0].name == "Active");
+
+    std::string commentedCapnp =
+        "# struct IgnoredStruct { a @0 :Text; }\n"
+        "struct Outer {\n"
+        "  id @0 :Text;\n"
+        "  body :union { a @1 :Void; b @2 :Text; }\n"
+        "  tail @3 :UInt64;\n"
+        "}\n";
+    auto cleanCap = ExtractCapnpOperations(commentedCapnp);
+    assert(cleanCap.size() == 1 && cleanCap[0].name == "Outer");
+    assert(cleanCap[0].input.find("tail @3 :UInt64") != std::string::npos);
+
+    auto partialEnv = NewContractsEnvelopeWithOptions("partial_cpp", "0.2.0", "manual", {}, true, false);
+    assert(partialEnv.reliable == true && partialEnv.exhaustive == false);
+
     std::cout << "  Passed (ExchangeContract, Extractors, BuildSpecFromConfig & C ABI JSON verified)." << std::endl;
 }
 

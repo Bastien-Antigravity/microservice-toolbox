@@ -117,9 +117,10 @@ public:
 
     std::shared_ptr<ManagedConnection> ConnectCapability(const std::string& capability, ConnectionMode mode = ConnectionMode::Blocking);
 
-    // Unified Factory Method combining AppConfig and Logger in one function with pointers
+    // Unified Factory Method combining AppConfig and Logger in one function with pointers.
+    // Defaults to infinite retries (-1) for 1:1 parity with Go NewNetworkManager & Python.
     static std::shared_ptr<NetworkManager> New(std::shared_ptr<config::AppConfig> ac = nullptr, std::shared_ptr<utils::Logger> logger = nullptr) {
-        return std::make_shared<NetworkManager>(5, 200, 5000, 2000, 2.0, 0.2, logger, ac);
+        return std::make_shared<NetworkManager>(-1, 200, 5000, 2000, 2.0, 0.2, logger, ac);
     }
 
     // Static Factory Methods for Strategies

@@ -127,4 +127,119 @@ mod tests {
         assert_eq!(merged[1].target, "nats");
         reset();
     }
+
+    #[test]
+    fn test_wiretap_multi_reporter_aggregation_reset_zero_conns_caps_and_redaction() {
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        set_enabled(true);
+        set_reporter_ttl(std::time::Duration::from_secs(15));
+
+        merge_remote_payload(IngestPayload {
+            reporter: "worker-a".to_string(),
+            timestamp: "2026-12-16T00:00:00Z".to_string(),
+            enabled: true,
+            edges: vec![EdgeReport {
+                source: "worker".to_string(),
+                target: "log-server".to_string(),
+                protocol: "SAFESOCKET".to_string(),
+                framing: "SafeSocket".to_string(),
+                active_conns: 2,
+                total_frames: 100,
+                total_bytes: 1000,
+                total_errors: 0,
+                last_seen: "2026-12-16T00:00:00Z".to_string(),
+                is_external: false,
+                channels: vec![],
+            }],
+        });
+        merge_remote_payload(IngestPayload {
+            reporter: "worker-b".to_string(),
+            timestamp: "2026-12-16T00:00:00Z".to_string(),
+            enabled: true,
+            edges: vec![EdgeReport {
+                source: "worker".to_string(),
+                target: "log-server".to_string(),
+                protocol: "SAFESOCKET".to_string(),
+                framing: "SafeSocket".to_string(),
+                active_conns: 1,
+                total_frames: 80,
+                total_bytes: 800,
+                total_errors: 0,
+                last_seen: "2026-12-16T00:00:00Z".to_string(),
+                is_external: false,
+                channels: vec![],
+            }],
+        });
+
+        let snap = snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].total_frames, 180);
+        assert_eq!(snap[0].active_conns, 3);
+
+        // Restart reset + zero active connections must replace previous reporter snapshot
+        merge_remote_payload(IngestPayload {
+            reporter: "worker-a".to_string(),
+            timestamp: "2026-12-16T00:00:05Z".to_string(),
+            enabled: true,
+            edges: vec![EdgeReport {
+                source: "worker".to_string(),
+                target: "log-server".to_string(),
+                protocol: "SAFESOCKET".to_string(),
+                framing: "SafeSocket".to_string(),
+                active_conns: 0,
+                total_frames: 5,
+                total_bytes: 50,
+                total_errors: 0,
+                last_seen: "2026-12-16T00:00:05Z".to_string(),
+                is_external: false,
+                channels: vec![],
+            }],
+        });
+        let snap2 = snapshot();
+        assert_eq!(snap2[0].total_frames, 85);
+        assert_eq!(snap2[0].active_conns, 1);
+
+        // Channel cardinality cap routes excess into _overflow
+        reset();
+        for i in 0..(MAX_CHANNELS_PER_EDGE + 10) {
+            record_event(
+                "cap-src",
+                "cap-dst",
+                "SAFESOCKET",
+                "SafeSocket",
+                &format!("ch-{}", i),
+                "frame",
+                "outbound",
+                None,
+                10,
+                0.0,
+                false,
+                false,
+            );
+        }
+        let cap_snap = snapshot();
+        assert_eq!(cap_snap.len(), 1);
+        assert_eq!(cap_snap[0].channels.len(), MAX_CHANNELS_PER_EDGE + 1);
+        assert!(cap_snap[0].channels.iter().any(|c| c.channel == OVERFLOW_CHANNEL_NAME && c.frames == 10));
+
+        // Expanded secret redaction & UTF-8 byte boundary truncation
+        let redacted = sanitize_payload_summary(
+            "Authorization: Bearer tok_12345 password=hunter2 api_key=ENC(cipher) secret:topsecret",
+        );
+        assert!(redacted.contains("Bearer [REDACTED]"));
+        assert!(redacted.contains("password=[REDACTED]"));
+        assert!(redacted.contains("api_key=ENC([REDACTED])"));
+        assert!(redacted.contains("secret:[REDACTED]"));
+        assert!(!redacted.contains("tok_12345"));
+        assert!(!redacted.contains("hunter2"));
+        assert!(!redacted.contains("topsecret"));
+
+        let unicode_raw = "é".repeat(200);
+        let truncated = sanitize_payload_summary(&unicode_raw);
+        assert!(truncated.len() <= MAX_PAYLOAD_SUMMARY_BYTES);
+        assert!(truncated.ends_with("..."));
+
+        reset();
+    }
 }

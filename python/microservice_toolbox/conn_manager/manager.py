@@ -110,19 +110,55 @@ class NetworkManager:
         self, endpoint_or_ip: typeAny, port: typeOptional[str] = None, public_ip: str = "", profile: str = ""
     ) -> typeAny:
         """
-        Attempts a single connection using immutable Endpoint pointer or raw coordinates.
-        Zero temporary variables, zero defensive nil-checks, and zero string formatting overhead.
+        Attempts a single connection using immutable Endpoint pointer or raw coordinates,
+        propagating AppConfig LocalTLSConfig and handshake timeouts into SafeSocket.
         """
         if safesocket is None:
             raise ImportError("{0} : safesocket library not found".format(self.Name))
 
-        create_fn = getattr(safesocket, "create_hybrid", safesocket.create)
         if isinstance(endpoint_or_ip, Endpoint):
             ep = endpoint_or_ip
-            return create_fn(ep.profile, ep.address, ep.public_ip, "client", True)
+        else:
+            ep = Endpoint(str(endpoint_or_ip), port or "", public_ip, profile)
 
-        ep = Endpoint(str(endpoint_or_ip), port or "", public_ip, profile)
-        return create_fn(profile, ep.address, public_ip, "client", True)
+        norm_profile = ep.profile.strip() if isinstance(ep.profile, str) else ""
+        if norm_profile in ("", "standalone", "test", "staging", "production", "default"):
+            norm_profile = "auto"
+
+        socket_cfg_cls = getattr(safesocket, "SocketConfig", None)
+        create_with_cfg = getattr(safesocket, "create_with_config", None)
+        if socket_cfg_cls is not None and callable(create_with_cfg):
+            cfg_kwargs = {
+                "public_ip": ep.public_ip,
+                "handshake_timeout_ms": int(self.connect_timeout * 1000),
+            }
+            if self.app_config is not None:
+                get_tls = getattr(self.app_config, "get_local_tls_config", None)
+                get_svc = getattr(self.app_config, "get_service_name", None)
+                get_local = getattr(self.app_config, "get_local", None)
+                if callable(get_tls):
+                    svc_name = get_svc() if callable(get_svc) else ""
+                    tls_cfg = get_tls(svc_name)
+                    if tls_cfg is not None:
+                        cfg_kwargs["cert_file"] = getattr(tls_cfg, "cert_file", "") or ""
+                        cfg_kwargs["key_file"] = getattr(tls_cfg, "key_file", "") or ""
+                        cfg_kwargs["ca_file"] = getattr(tls_cfg, "ca_file", "") or ""
+                        cfg_kwargs["verify_client"] = getattr(tls_cfg, "verify_client", None)
+                if callable(get_local):
+                    tls_mode = get_local("tls.mode")
+                    if tls_mode:
+                        cfg_kwargs["tls_mode"] = str(tls_mode).strip()
+            try:
+                sock_cfg = socket_cfg_cls(**cfg_kwargs)
+            except TypeError:
+                sock_cfg = socket_cfg_cls(
+                    public_ip=ep.public_ip,
+                    handshake_timeout_ms=int(self.connect_timeout * 1000),
+                )
+            return create_with_cfg(norm_profile, ep.address, sock_cfg, "client", True)
+
+        create_fn = getattr(safesocket, "create_hybrid", safesocket.create)
+        return create_fn(norm_profile, ep.address, ep.public_ip, "client", True)
 
     # -----------------------------------------------------------------------------------------------
 
@@ -141,6 +177,7 @@ class NetworkManager:
             try:
                 conn = self.establish_connection(ep.ip, ep.port, ep.public_ip, ep.profile)
                 mc.current_conn = conn
+                mc._emit_wiretap_lifecycle(1, "connect")
                 return mc
             except Exception as e:
                 last_err = e
@@ -241,8 +278,17 @@ class NetworkManager:
         ip, port = addr.rsplit(":", 1)
         public_ip = ""
         profile = ""
-        if hasattr(self.app_config, "profile"):
-            profile = getattr(self.app_config, "profile") or ""
+        get_cap = getattr(self.app_config, "get_capability", None)
+        if callable(get_cap):
+            cap_dict = get_cap(capability)
+            if isinstance(cap_dict, dict) and isinstance(cap_dict.get("profile"), str) and cap_dict["profile"].strip():
+                profile = cap_dict["profile"].strip()
+        if not profile and hasattr(self.app_config, "profile"):
+            raw_prof = getattr(self.app_config, "profile") or ""
+            if raw_prof in ("standalone", "test", "staging", "production", "default"):
+                profile = "auto"
+            else:
+                profile = raw_prof
         if hasattr(self.app_config, "config") and hasattr(self.app_config.config, "common"):
             public_ip = getattr(self.app_config.config.common, "public_ip", "") or ""
 

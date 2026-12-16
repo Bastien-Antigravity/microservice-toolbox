@@ -19,9 +19,11 @@
 #include <condition_variable>
 #include <csignal>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 #include "../utils/Logger.hpp"
@@ -52,8 +54,22 @@ inline std::atomic<bool>& GlobalShutdownFlag() noexcept {
 
 class LifecycleManager {
 public:
-    explicit LifecycleManager(std::shared_ptr<utils::Logger> logger = nullptr)
-        : logger_(utils::EnsureSafeLogger(logger)), shutdown_requested_(false) {}
+    static constexpr int64_t kDefaultHookTimeoutMs = 10000;
+
+    explicit LifecycleManager(std::shared_ptr<utils::Logger> logger = nullptr,
+                              std::chrono::milliseconds hook_timeout = std::chrono::milliseconds(kDefaultHookTimeoutMs))
+        : logger_(utils::EnsureSafeLogger(logger)),
+          shutdown_requested_(false),
+          hook_timeout_(hook_timeout) {}
+
+    void SetHookTimeout(std::chrono::milliseconds timeout) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        hook_timeout_ = timeout;
+    }
+
+    std::chrono::milliseconds GetHookTimeout() const {
+        return hook_timeout_;
+    }
 
     void Register(const std::string& name, ShutdownFunc fn) {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -65,21 +81,20 @@ public:
     }
 
     void Wait() {
-        detail::PendingSignalFlag().store(0, std::memory_order_relaxed);
-        detail::GlobalShutdownFlag().store(false, std::memory_order_relaxed);
         std::signal(SIGINT, SignalHandler);
         std::signal(SIGTERM, SignalHandler);
 
         {
             std::unique_lock<std::mutex> lock(cv_mutex_);
-            while (!shutdown_requested_.load(std::memory_order_relaxed) &&
-                   !detail::GlobalShutdownFlag().load(std::memory_order_relaxed) &&
-                   detail::PendingSignalFlag().load(std::memory_order_relaxed) == 0) {
+            while (!shutdown_requested_.load(std::memory_order_acquire) &&
+                   !detail::GlobalShutdownFlag().load(std::memory_order_acquire) &&
+                   detail::PendingSignalFlag().load(std::memory_order_acquire) == 0) {
                 cv_.wait_for(lock, std::chrono::milliseconds(50));
             }
         }
 
-        int sig = detail::PendingSignalFlag().load(std::memory_order_relaxed);
+        int sig = detail::PendingSignalFlag().exchange(0, std::memory_order_acq_rel);
+        (void)detail::GlobalShutdownFlag().exchange(false, std::memory_order_acq_rel);
         if (sig != 0) {
             logger_->Info("Lifecycle: Received signal " + std::to_string(sig) + ". Initiating graceful shutdown...");
         } else {
@@ -93,19 +108,41 @@ public:
 
     void ExecuteCleanups() {
         std::vector<CleanupEntry> hooks;
+        std::chrono::milliseconds timeout;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             hooks.swap(cleanups_);
+            timeout = hook_timeout_;
         }
-        // Execute cleanups in reverse order (LIFO)
+        // Execute cleanups in reverse order (LIFO) with bounded per-hook timeout parity
         for (auto it = hooks.rbegin(); it != hooks.rend(); ++it) {
-            try {
-                logger_->Info("Lifecycle: Running cleanup '" + it->name + "'...");
-                it->func();
-            } catch (const std::exception& e) {
-                logger_->Error("Lifecycle: Cleanup '" + it->name + "' failed: " + e.what());
-            } catch (...) {
-                logger_->Error("Lifecycle: Cleanup '" + it->name + "' failed with unknown error");
+            logger_->Info("Lifecycle: Running cleanup '" + it->name + "'...");
+            if (timeout.count() > 0) {
+                auto task = std::make_shared<std::packaged_task<void()>>(it->func);
+                auto fut = task->get_future();
+                std::thread([task]() { (*task)(); }).detach();
+                if (fut.wait_for(timeout) == std::future_status::timeout) {
+                    logger_->Error(
+                        "Lifecycle: Cleanup '" + it->name + "' timed out after " +
+                        std::to_string(timeout.count()) + "ms; advancing to remaining hooks"
+                    );
+                } else {
+                    try {
+                        fut.get();
+                    } catch (const std::exception& e) {
+                        logger_->Error("Lifecycle: Cleanup '" + it->name + "' failed: " + e.what());
+                    } catch (...) {
+                        logger_->Error("Lifecycle: Cleanup '" + it->name + "' failed with unknown error");
+                    }
+                }
+            } else {
+                try {
+                    it->func();
+                } catch (const std::exception& e) {
+                    logger_->Error("Lifecycle: Cleanup '" + it->name + "' failed: " + e.what());
+                } catch (...) {
+                    logger_->Error("Lifecycle: Cleanup '" + it->name + "' failed with unknown error");
+                }
             }
         }
         logger_->Info("Lifecycle: Clean shutdown completed.");
@@ -114,22 +151,23 @@ public:
     void execute_cleanups() { ExecuteCleanups(); }
 
     void RequestInstanceShutdown() {
-        shutdown_requested_.store(true, std::memory_order_relaxed);
+        shutdown_requested_.store(true, std::memory_order_release);
         cv_.notify_all();
     }
 
     static void RequestShutdown() {
-        detail::GlobalShutdownFlag().store(true, std::memory_order_relaxed);
+        detail::GlobalShutdownFlag().store(true, std::memory_order_release);
     }
 
 private:
     static void SignalHandler(int sig) {
-        detail::PendingSignalFlag().store(sig, std::memory_order_relaxed);
+        detail::PendingSignalFlag().store(sig, std::memory_order_release);
     }
 
     std::shared_ptr<utils::Logger> logger_;
     std::vector<CleanupEntry> cleanups_;
     std::atomic<bool> shutdown_requested_;
+    std::chrono::milliseconds hook_timeout_;
     std::mutex mutex_;
     std::mutex cv_mutex_;
     std::condition_variable cv_;

@@ -83,9 +83,19 @@ class AppConfig:
         base_dir = get_base_dir()
         filename = f"{profile}.yaml"
         candidates = []
-        custom_config_path = osGetenv("CONFIG_PATH") or osGetenv("SHARED_CONFIG_PATH")
-        if custom_config_path and osPathExists(custom_config_path):
+        custom_config_path = (osGetenv("CONFIG_PATH") or osGetenv("SHARED_CONFIG_PATH") or "").strip()
+        if custom_config_path:
+            if not osPathExists(custom_config_path):
+                raise FileNotFoundError(
+                    f"{self.Name} : Explicit CONFIG_PATH '{custom_config_path}' does not exist"
+                )
             candidates.append(custom_config_path)
+
+        explicit_conf = getattr(self.cli_args, "conf", None)
+        if explicit_conf and not osPathExists(explicit_conf):
+            raise FileNotFoundError(
+                f"{self.Name} : Explicit --conf file '{explicit_conf}' does not exist"
+            )
         candidates.extend([
             filename,
             f"config/{profile}.yaml",
@@ -121,6 +131,15 @@ class AppConfig:
 
         # ### PHASE 2: Native Fallback (Only if Bridge is missing or failed) ###
         if not self._handle:
+            allow_native_fallback = (
+                (osGetenv("BASTIEN_ALLOW_NATIVE_CONFIG_FALLBACK") or "").strip().lower() == "true"
+            )
+            if profile in ("production", "staging") and not allow_native_fallback:
+                raise RuntimeError(
+                    f"{self.Name} : libdistconf FFI bridge is mandatory for profile '{profile}' "
+                    "(set BASTIEN_ALLOW_NATIVE_CONFIG_FALLBACK=true only for explicit offline diagnostics)"
+                )
+
             found_path = None
             for path in candidates:
                 if osPathExists(path):
@@ -167,10 +186,10 @@ class AppConfig:
                         self.deep_merge(merged_caps, self.data.get("capabilities") or {})
                         self.data["capabilities"] = merged_caps
             else:
-                self._apply_file_override(override_file)
+                self._apply_file_override(override_file, must_exist=bool(explicit_conf))
         else:
             # Fallback to current behavior if nothing found locally
-            self._apply_file_override(filename)
+            self._apply_file_override(filename, must_exist=False)
 
         # ### PHASE 3: Apply CLI Overrides (The absolute Highest Priority) ###
         self._apply_cli_overrides()
@@ -283,13 +302,13 @@ class AppConfig:
 
     def _load_from_file(self, filename: str) -> None:
         """Full merge of all file data into self.data"""
-        file_data = self._read_and_expand_yaml(filename)
+        file_data = self._read_and_expand_yaml(filename, must_exist=True)
         if file_data:
             self.deep_merge(self.data, file_data)
 
     # -----------------------------------------------------------------------------------------------
 
-    def _apply_file_override(self, filename: str) -> None:
+    def _apply_file_override(self, filename: str, must_exist: bool = False) -> None:
         """
         Delegates file override logic to the Go bridge.
         This ensures 100% logic identity for environment variable expansion
@@ -297,7 +316,7 @@ class AppConfig:
         """
         if not self._handle or not lib:
             # Native fallback if bridge is unavailable
-            file_data = self._read_and_expand_yaml(filename)
+            file_data = self._read_and_expand_yaml(filename, must_exist=must_exist)
             if file_data:
                 if "capabilities" in file_data:
                     self.data["capabilities"] = self.data.get("capabilities") or {}
@@ -306,6 +325,10 @@ class AppConfig:
                     self.data["local"] = self.data.get("local") or {}
                     self.deep_merge(self.data["local"], file_data["local"])
             return
+
+        # Pre-validate syntax when explicit file is present so malformed YAML fails fast
+        if osPathExists(filename):
+            self._read_and_expand_yaml(filename, must_exist=must_exist)
 
         # Attempt override via bridge
         try:
@@ -322,13 +345,16 @@ class AppConfig:
                 self._sync_from_bridge()
         except Exception as e:
             self.logger.warning(f"{self.Name} : Bridge ApplyFileOverride failed: {e}. Falling back to native loader.")
-            # Native fallback already handled or can be triggered here if needed
+            if must_exist:
+                raise
 
     # -----------------------------------------------------------------------------------------------
 
-    def _read_and_expand_yaml(self, filename: str) -> typeDict[str, typeAny]:
+    def _read_and_expand_yaml(self, filename: str, must_exist: bool = False) -> typeDict[str, typeAny]:
         """Helper to read YAML file with environment variable expansion."""
-        return read_and_expand_yaml_file(filename, logger=self.logger, owner_name=self.Name)
+        return read_and_expand_yaml_file(
+            filename, logger=self.logger, owner_name=self.Name, must_exist=must_exist
+        )
 
     # -----------------------------------------------------------------------------------------------
 
@@ -491,7 +517,10 @@ class AppConfig:
     # -----------------------------------------------------------------------------------------------
 
     def _sync_from_bridge(self) -> None:
-        """Pulls the full configuration state from the Go bridge into self.data."""
+        """Pulls the full authoritative configuration snapshot from the Go bridge into self.data.
+        Replaces shared sections ('common', 'capabilities') atomically so remotely deleted keys
+        are never retained, while preserving service-private 'local' settings.
+        """
         if not self._handle:
             return
 
@@ -500,9 +529,16 @@ class AppConfig:
             full_json = ffi_ptr_to_str(lib, full_ptr)
             if full_json:
                 bridge_data = jsonLoads(full_json)
-                # Merge bridge data into local mirror instead of overwriting
-                # This ensures natively loaded keys (Phase 2) are preserved if the bridge doesn't have them
-                self.deep_merge(self.data, bridge_data)
+                if isinstance(bridge_data, dict):
+                    preserved_local = self.data.get("local")
+                    next_data: typeDict[str, typeAny] = dict(bridge_data)
+                    if isinstance(preserved_local, dict):
+                        merged_local: typeDict[str, typeAny] = {}
+                        if isinstance(bridge_data.get("local"), dict):
+                            self.deep_merge(merged_local, bridge_data["local"])
+                        self.deep_merge(merged_local, preserved_local)
+                        next_data["local"] = merged_local
+                    self.data = next_data
         except Exception:
             err = lib.DistConf_GetLastError()
             if err:

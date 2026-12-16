@@ -1,8 +1,10 @@
 package wiretap
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	safesocket "github.com/Bastien-Antigravity/safe-socket"
 )
@@ -225,5 +227,110 @@ func TestWireTapSanitizePayloadSummary_RedactionAndTruncation(t *testing.T) {
 		if strings.Contains(gotPayload, "top_secret_value") || strings.Contains(gotPayload, "merged_secret_key") {
 			t.Errorf("plaintext secret token leaked in %s->%s: %q", edge.Source, edge.Target, gotPayload)
 		}
+	}
+}
+
+func TestWireTapPerReporterAggregationRestartZeroConnsAndCardinality(t *testing.T) {
+	Reset()
+	defer Reset()
+	SetEnabled(true)
+
+	// 1. Multi-reporter summation (100 + 80 = 180)
+	MergeRemotePayload(IngestPayload{
+		Reporter: "worker_a",
+		Enabled:  true,
+		Edges: []EdgeReport{{
+			Source:      "worker_pool",
+			Target:      "log_server",
+			Protocol:    "SAFESOCKET",
+			Framing:     "SafeSocket/TCP",
+			ActiveConns: 2,
+			TotalFrames: 100,
+			TotalBytes:  1000,
+			Channels:    []ChannelMetric{{Channel: "safesocket:frame", Frames: 100, Bytes: 1000}},
+		}},
+	})
+	MergeRemotePayload(IngestPayload{
+		Reporter: "worker_b",
+		Enabled:  true,
+		Edges: []EdgeReport{{
+			Source:      "worker_pool",
+			Target:      "log_server",
+			Protocol:    "SAFESOCKET",
+			Framing:     "SafeSocket/TCP",
+			ActiveConns: 1,
+			TotalFrames: 80,
+			TotalBytes:  800,
+			Channels:    []ChannelMetric{{Channel: "safesocket:frame", Frames: 80, Bytes: 800}},
+		}},
+	})
+
+	snap := Snapshot()
+	if len(snap) != 1 || snap[0].TotalFrames != 180 || snap[0].ActiveConns != 3 {
+		t.Fatalf("expected aggregated 180 frames & 3 active conns, got %+v", snap)
+	}
+
+	// 2. Reporter A restarts (counter resets to 5) & closes connections (ActiveConns = 0)
+	MergeRemotePayload(IngestPayload{
+		Reporter: "worker_a",
+		Enabled:  true,
+		Edges: []EdgeReport{{
+			Source:      "worker_pool",
+			Target:      "log_server",
+			Protocol:    "SAFESOCKET",
+			ActiveConns: 0,
+			TotalFrames: 5,
+			TotalBytes:  50,
+		}},
+	})
+	MergeRemotePayload(IngestPayload{
+		Reporter: "worker_b",
+		Enabled:  true,
+		Edges: []EdgeReport{{
+			Source:      "worker_pool",
+			Target:      "log_server",
+			Protocol:    "SAFESOCKET",
+			ActiveConns: 0,
+			TotalFrames: 80,
+			TotalBytes:  800,
+		}},
+	})
+
+	snap = Snapshot()
+	if len(snap) != 1 || snap[0].TotalFrames != 85 || snap[0].ActiveConns != 0 {
+		t.Fatalf("expected restart counter 85 and 0 active conns (no ghosts), got %+v", snap)
+	}
+
+	// 3. Cardinality cap routes excess channels to _overflow
+	Reset()
+	for i := 0; i < MaxChannelsPerEdge+15; i++ {
+		RecordEvent("svc_a", "svc_b", "NATS", "JetStream", fmt.Sprintf("chan:%03d", i), "pubsub", "outbound", "", 10, 0, false, false)
+	}
+	snap = Snapshot()
+	if len(snap) != 1 {
+		t.Fatalf("expected 1 edge, got %d", len(snap))
+	}
+	if len(snap[0].Channels) > MaxChannelsPerEdge+1 {
+		t.Fatalf("channel cardinality exceeded cap: got %d", len(snap[0].Channels))
+	}
+	hasOverflow := false
+	for _, ch := range snap[0].Channels {
+		if ch.Channel == OverflowChannelName {
+			hasOverflow = true
+		}
+	}
+	if !hasOverflow {
+		t.Fatalf("expected %q bucket when exceeding MaxChannelsPerEdge", OverflowChannelName)
+	}
+
+	// 4. Expanded credential redaction & UTF-8 boundary-safe 256-byte cap
+	sec := SanitizePayloadSummary("Authorization: Bearer eyJhbGciOi123 password=topsecret api_key=sk_live_999")
+	if strings.Contains(sec, "eyJhbGciOi123") || strings.Contains(sec, "topsecret") || strings.Contains(sec, "sk_live_999") {
+		t.Fatalf("credentials leaked in sanitized payload: %q", sec)
+	}
+	utf8Heavy := strings.Repeat("é", 200) // 400 UTF-8 bytes
+	capped := SanitizePayloadSummary(utf8Heavy)
+	if len(capped) > MaxPayloadSummaryBytes || !utf8.ValidString(capped) || !strings.HasSuffix(capped, "...") {
+		t.Fatalf("UTF-8 truncation violated byte limit or validity: len=%d valid=%v", len(capped), utf8.ValidString(capped))
 	}
 }

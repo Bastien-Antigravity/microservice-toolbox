@@ -22,6 +22,7 @@ package wiretap
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -45,8 +46,14 @@ var (
 	// webHubURL stores the resolved http://host:port of web-interface.
 	webHubURL atomic.Pointer[string]
 
-	// edges stores observed edges keyed by "source|target|protocol" using lock-free reads.
+	// authToken stores the optional M2M bearer token sent on WireTap ingest POSTs.
+	authToken atomic.Pointer[string]
+
+	// edges stores observed local edges keyed by "source|target|protocol" using lock-free reads.
 	edges sync.Map
+
+	// edgeCount tracks approximate local edge cardinality for MaxEdges enforcement.
+	edgeCount atomic.Int64
 
 	// portServiceMap maps "port" -> canonical capability name for peer identification.
 	portServiceMap sync.Map
@@ -61,7 +68,22 @@ var (
 func init() {
 	defaultSvc := "unknown_service"
 	localService.Store(&defaultSvc)
+	safesocket.SetTelemetryHook(handleSafeSocketEvent)
 	SetEnabled(true)
+}
+
+// SetAuthToken atomically configures the optional M2M Bearer token for WireTap hub ingestion.
+func SetAuthToken(token string) {
+	trimmed := strings.TrimSpace(token)
+	authToken.Store(&trimmed)
+}
+
+// GetAuthToken atomically returns the configured M2M Bearer token for WireTap hub ingestion.
+func GetAuthToken() string {
+	if p := authToken.Load(); p != nil {
+		return *p
+	}
+	return ""
 }
 
 // ShouldSample returns true on 1-of-(mask+1) calls when mask is a (2^k - 1) bitmask,
@@ -153,6 +175,23 @@ func ConfigureFromConfig(serviceName string, appConfig *config.AppConfig) {
 		webHubURL.Store(&url)
 	}
 
+	rawToken := strings.TrimSpace(appConfig.GetLocalString("wiretap_token"))
+	if rawToken == "" {
+		rawToken = strings.TrimSpace(os.Getenv("BASTIEN_M2M_TOKEN"))
+	}
+	if rawToken != "" {
+		if strings.HasPrefix(rawToken, "ENC(") && strings.HasSuffix(rawToken, ")") {
+			if dec, decErr := appConfig.DecryptSecret(rawToken); decErr == nil && dec != "" {
+				rawToken = dec
+			} else {
+				rawToken = ""
+			}
+		}
+		if rawToken != "" {
+			SetAuthToken(rawToken)
+		}
+	}
+
 	safesocket.SetTelemetryHook(handleSafeSocketEvent)
 	SetEnabled(initialEnabled)
 
@@ -180,6 +219,9 @@ func handleSafeSocketEvent(ev safesocket.TelemetryEvent) {
 			peer = "safesocket_client"
 		} else {
 			peer = ResolveServiceByAddr(ev.LocalAddr)
+			if peer == "" {
+				peer = "safesocket_server"
+			}
 		}
 	}
 	if peer == "" || peer == self {
@@ -318,6 +360,11 @@ func RecordEventWithConnDelta(
 			edge.framing.Store(&fCopy)
 		}
 	} else {
+		if edgeCount.Load() >= MaxEdges {
+			if !evictOldestInactiveEdge() {
+				return
+			}
+		}
 		fCopy := framing
 		newEdge := &atomicEdgeEntry{
 			source:   srcNorm,
@@ -327,7 +374,9 @@ func RecordEventWithConnDelta(
 		newEdge.framing.Store(&fCopy)
 		actual, loaded := edges.LoadOrStore(edgeKey, newEdge)
 		edge = actual.(*atomicEdgeEntry)
-		if loaded && framing != "" && framing != "raw" {
+		if !loaded {
+			edgeCount.Add(1)
+		} else if framing != "" && framing != "raw" {
 			fUpdate := framing
 			edge.framing.Store(&fUpdate)
 		}
@@ -353,18 +402,30 @@ func RecordEventWithConnDelta(
 	}
 	edge.lastSeenMs.Store(nowMs)
 
-	// Segregated channel entry update (lock-free)
+	// Segregated channel entry update (lock-free, bounded by MaxChannelsPerEdge)
 	var chEntry *atomicChannelEntry
 	if cVal, ok := edge.channels.Load(channel); ok {
 		chEntry = cVal.(*atomicChannelEntry)
 	} else {
-		newCh := &atomicChannelEntry{
-			channel:   channel,
-			category:  category,
-			direction: direction,
+		targetChName := channel
+		if edge.channelCount.Load() >= MaxChannelsPerEdge {
+			targetChName = OverflowChannelName
+			if ovVal, ovOk := edge.channels.Load(targetChName); ovOk {
+				chEntry = ovVal.(*atomicChannelEntry)
+			}
 		}
-		actualCh, _ := edge.channels.LoadOrStore(channel, newCh)
-		chEntry = actualCh.(*atomicChannelEntry)
+		if chEntry == nil {
+			newCh := &atomicChannelEntry{
+				channel:   targetChName,
+				category:  category,
+				direction: direction,
+			}
+			actualCh, loaded := edge.channels.LoadOrStore(targetChName, newCh)
+			chEntry = actualCh.(*atomicChannelEntry)
+			if !loaded {
+				edge.channelCount.Add(1)
+			}
+		}
 	}
 
 	chEntry.frames.Add(1)
