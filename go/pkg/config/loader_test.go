@@ -17,6 +17,7 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/pem"
+	"flag"
 	"os"
 	"path/filepath"
 	"testing"
@@ -727,4 +728,48 @@ func TestAppConfig_FailFastOverridesAndInvalidCLI(t *testing.T) {
 	_, err = LoadConfig("standalone", nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to parse YAML override")
+}
+
+func TestAppConfig_StdlibCommandLineFlagsAndSingleDashCompatibility(t *testing.T) {
+	tmpDir := t.TempDir()
+	validPath := filepath.Join(tmpDir, "standalone.yaml")
+	require.NoError(t, os.WriteFile(validPath, []byte("common:\n  name: watchdog-agent\n"), 0644))
+	t.Setenv("CONFIG_PATH", validPath)
+
+	origCmdLine := flag.CommandLine
+	defer func() { flag.CommandLine = origCmdLine }()
+
+	testFS := flag.NewFlagSet("watchdog-agent", flag.ContinueOnError)
+	testFS.Bool("build", true, "Automatically build binaries on startup")
+	testFS.String("mode", "", "Operational mode")
+	testFS.Bool("https", false, "Enable HTTPS mode")
+	testFS.String("profile", "standalone", "Configuration profile")
+	flag.CommandLine = testFS
+
+	oldArgs := os.Args
+	defer func() { os.Args = oldArgs }()
+
+	// 1. Exact local startup invocation: watchdog-agent -build=false --profile standalone
+	os.Args = []string{"watchdog-agent", "-build=false", "--profile", "standalone"}
+	ac, err := LoadConfig("production", nil)
+	require.NoError(t, err)
+	assert.Equal(t, "standalone", ac.Profile)
+
+	// 2. Single-dash boolean + value + profile= syntax (web-interface / watchdog-agent)
+	os.Args = []string{"watchdog-agent", "-https", "-mode", "supervisor", "-profile=standalone"}
+	ac, err = LoadConfig("production", nil)
+	require.NoError(t, err)
+	assert.Equal(t, "standalone", ac.Profile)
+
+	// 3. Invalid boolean value on stdlib flag must still fail fast
+	os.Args = []string{"watchdog-agent", "-build=notabool"}
+	_, err = LoadConfig("standalone", nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid CLI arguments")
+
+	// 4. Unregistered single-dash long flag must still fail fast
+	os.Args = []string{"watchdog-agent", "-unknown-flag=false"}
+	_, err = LoadConfig("standalone", nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid CLI arguments")
 }

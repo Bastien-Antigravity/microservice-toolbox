@@ -14,6 +14,7 @@
 package config
 
 import (
+	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -36,18 +37,76 @@ type CLIArgs struct {
 	Extra    map[string]string
 }
 
-// filterTestRunnerArgs strips Go testing harness flags (-test.* / --test.*)
-// so LoadConfig can enforce fail-fast CLI parsing without breaking `go test`.
-func filterTestRunnerArgs(raw []string) []string {
-	filtered := make([]string, 0, len(raw))
-	for _, arg := range raw {
-		if strings.HasPrefix(arg, "-test.") || strings.HasPrefix(arg, "--test.") {
+// -----------------------------------------------------------------------------
+
+type stdlibBoolFlag interface {
+	IsBoolFlag() bool
+}
+
+// registerStdlibFlags mirrors service-owned flags already registered on Go's
+// standard flag.CommandLine (e.g. watchdog-agent -build/-mode or web-interface -https)
+// onto fs as shadow flags so pflag validates them without mutating flag.CommandLine.
+func registerStdlibFlags(fs *pflag.FlagSet) {
+	flag.CommandLine.VisitAll(func(gf *flag.Flag) {
+		if strings.HasPrefix(gf.Name, "test.") || fs.Lookup(gf.Name) != nil {
+			return
+		}
+		if bf, ok := gf.Value.(stdlibBoolFlag); ok && bf.IsBoolFlag() {
+			_ = fs.Bool(gf.Name, false, gf.Usage)
+		} else {
+			_ = fs.String(gf.Name, "", gf.Usage)
+		}
+	})
+}
+
+// -----------------------------------------------------------------------------
+
+// normalizeCLIArgs strips `go test` harness flags (-test.*) and normalizes Go
+// stdlib single-dash long flags (-build=false, -profile standalone, -https) to
+// double-dash form when registered on fs, while preserving fail-fast errors on
+// unknown flags or invalid flag values.
+func normalizeCLIArgs(raw []string, fs *pflag.FlagSet) []string {
+	normalized := make([]string, 0, len(raw))
+	afterTerminator := false
+	for i := 0; i < len(raw); i++ {
+		arg := raw[i]
+		if afterTerminator {
+			normalized = append(normalized, arg)
 			continue
 		}
-		filtered = append(filtered, arg)
+		if arg == "--" {
+			afterTerminator = true
+			normalized = append(normalized, arg)
+			continue
+		}
+		if strings.HasPrefix(arg, "-test.") || strings.HasPrefix(arg, "--test.") {
+			name := strings.TrimLeft(arg, "-")
+			if !strings.Contains(name, "=") {
+				if gf := flag.CommandLine.Lookup(name); gf != nil {
+					if bf, ok := gf.Value.(stdlibBoolFlag); (!ok || !bf.IsBoolFlag()) && i+1 < len(raw) {
+						i++
+					}
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) > 2 {
+			rest := arg[1:]
+			name := rest
+			if eq := strings.IndexByte(rest, '='); eq >= 0 {
+				name = rest[:eq]
+			}
+			if len(name) > 1 && fs.Lookup(name) != nil {
+				normalized = append(normalized, "--"+rest)
+				continue
+			}
+		}
+		normalized = append(normalized, arg)
 	}
-	return filtered
+	return normalized
 }
+
+// -----------------------------------------------------------------------------
 
 // ParseCLIArgsE parses standard and specific command line arguments and returns
 // an error on malformed or unknown flags (fail-fast cold path).
@@ -72,8 +131,11 @@ func (ac *AppConfig) ParseCLIArgsE(specificFlags []string) (*CLIArgs, error) {
 		extras[f] = fs.String(f, "", fmt.Sprintf("Specific flag: %s", f))
 	}
 
-	// Parse (stripping Go test runner flags only)
-	if err := fs.Parse(filterTestRunnerArgs(os.Args[1:])); err != nil {
+	// Mirror service-owned stdlib flag.CommandLine flags so services using `flag` + `BootstrapService` pass validation
+	registerStdlibFlags(fs)
+
+	// Parse (stripping Go test runner flags and normalizing stdlib single-dash long flags)
+	if err := fs.Parse(normalizeCLIArgs(os.Args[1:], fs)); err != nil {
 		if err == pflag.ErrHelp {
 			os.Exit(0)
 		}
