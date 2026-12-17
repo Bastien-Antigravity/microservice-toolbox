@@ -12,6 +12,7 @@
 
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -26,15 +27,28 @@ using namespace microservice_toolbox::notification;
 
 struct ScopedTestConfigFile {
     std::string path;
-    explicit ScopedTestConfigFile(std::string p) : path(std::move(p)) {}
-    ~ScopedTestConfigFile() { std::remove(path.c_str()); }
+    explicit ScopedTestConfigFile(std::string p) : path(std::move(p)) {
+#ifdef _WIN32
+        _putenv_s("CONFIG_PATH", path.c_str());
+#else
+        setenv("CONFIG_PATH", path.c_str(), 1);
+#endif
+    }
+    ~ScopedTestConfigFile() {
+#ifdef _WIN32
+        _putenv_s("CONFIG_PATH", "");
+#else
+        unsetenv("CONFIG_PATH");
+#endif
+        std::remove(path.c_str());
+    }
 };
 
 static void ensure_test_config_dir() {
 #ifdef _WIN32
-    system("mkdir config 2>nul");
+    if (system("mkdir config 2>nul") != 0) {}
 #else
-    system("mkdir -p config");
+    if (system("mkdir -p config") != 0) {}
 #endif
 }
 
