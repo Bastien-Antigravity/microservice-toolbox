@@ -60,6 +60,17 @@ pub fn load_config_with_logger(profile: &str, logger: Option<Arc<dyn Logger>>) -
     AppConfig::load_config(profile, logger)
 }
 
+fn should_fail_missing_ffi_bridge(
+    profile: &str,
+    explicit_ffi_configured: bool,
+    ffi_loaded: bool,
+    allow_native: bool,
+) -> bool {
+    matches!(profile, "production" | "staging")
+        && (explicit_ffi_configured || ffi_loaded)
+        && !allow_native
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -186,7 +197,14 @@ impl AppConfig {
         }
 
         // Phase 1/2: Initialize Bridge Layer first; fall back to native file load only when allowed
-        if let Some(lib) = crate::config::ffi::get_lib() {
+        let explicit_ffi_configured = std::env::var("LIBDISTCONF_PATH")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+            || std::env::var("BASTIEN_REQUIRE_FFI_CONFIG")
+                .map(|v| v.trim().eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+        let ffi_lib = crate::config::ffi::get_lib();
+        if let Some(lib) = ffi_lib {
             let profile_c = CString::new(actual_profile.clone()).unwrap();
             let handle = (lib.dist_conf_new)(profile_c.as_ptr());
             if handle != 0 {
@@ -199,12 +217,23 @@ impl AppConfig {
             let allow_native = std::env::var("BASTIEN_ALLOW_NATIVE_CONFIG_FALLBACK")
                 .map(|v| v.trim().eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
-            if matches!(actual_profile.as_str(), "production" | "staging") && !allow_native {
+            if should_fail_missing_ffi_bridge(
+                &actual_profile,
+                explicit_ffi_configured,
+                ffi_lib.is_some(),
+                allow_native,
+            ) {
                 return Err(format!(
-                    "libdistconf FFI bridge is mandatory for profile '{}' (set BASTIEN_ALLOW_NATIVE_CONFIG_FALLBACK=true only for explicit offline diagnostics)",
+                    "libdistconf FFI bridge initialization failed for profile '{}' (set BASTIEN_ALLOW_NATIVE_CONFIG_FALLBACK=true only for explicit offline diagnostics)",
                     actual_profile
                 )
                 .into());
+            }
+            if matches!(actual_profile.as_str(), "production" | "staging") {
+                ac.logger.warning(&format!(
+                    "libdistconf FFI library unavailable; loading profile '{}' in local-YAML offline mode (remote config-server sync disabled)",
+                    actual_profile
+                ));
             }
             if let Some(path) = &found_path {
                 ac.load_from_file(path)?;
@@ -1269,5 +1298,23 @@ capabilities:
         assert_eq!(peer_ac.get_rest_addr("notif_server").unwrap(), "100.64.0.22:1029");
         let cap_json = peer_ac.get_capability("notif_server").unwrap();
         assert_eq!(cap_json["ip"].as_str().unwrap(), "100.64.0.22");
+    }
+
+    #[test]
+    fn test_should_fail_missing_ffi_bridge_policy() {
+        // Pure-Rust deployments without packaged libdistconf (e.g. musl log-server, Zone-1 CI)
+        assert!(!should_fail_missing_ffi_bridge("production", false, false, false));
+        assert!(!should_fail_missing_ffi_bridge("staging", false, false, false));
+
+        // Explicit/configured FFI or loaded FFI that failed init must fail fast in prod/staging
+        assert!(should_fail_missing_ffi_bridge("production", true, false, false));
+        assert!(should_fail_missing_ffi_bridge("staging", false, true, false));
+
+        // Explicit diagnostic override allows native fallback
+        assert!(!should_fail_missing_ffi_bridge("production", true, true, true));
+
+        // Non-production profiles allow native fallback
+        assert!(!should_fail_missing_ffi_bridge("standalone", true, true, false));
+        assert!(!should_fail_missing_ffi_bridge("test", true, true, false));
     }
 }
