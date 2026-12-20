@@ -21,12 +21,12 @@ KEY PARAMETERS:
 from ctypes import (
     CDLL as ctypesCDLL,
     CFUNCTYPE as ctypesCFUNCTYPE,
-    c_char_p as ctypesC_char_p,
-    c_double as ctypesC_double,
-    c_int as ctypesC_int,
-    c_longlong as ctypesC_longlong,
-    c_size_t as ctypesC_size_t,
-    c_void_p as ctypesC_void_p,
+    c_char_p as ctypesCCharP,
+    c_double as ctypesCDouble,
+    c_int as ctypesCInt,
+    c_longlong as ctypesCLonglong,
+    c_size_t as ctypesCSizeT,
+    c_void_p as ctypesCVoidP,
     string_at as ctypesStringAt,
 )
 from ctypes.util import find_library as ctypesFindLibrary
@@ -49,10 +49,10 @@ from typing import Any as typeAny, Dict as typeDict, List as typeList, Optional 
 # -----------------------------------------------------------------------------------------------
 
 # typedef void (*config_update_cb)(GoUintptr handle, const char* json_data);
-CONFIG_CALLBACK_TYPE = ctypesCFUNCTYPE(None, ctypesC_void_p, ctypesC_char_p)
+CONFIG_CALLBACK_TYPE = ctypesCFUNCTYPE(None, ctypesCVoidP, ctypesCCharP)
 
 # typedef void (*logger_callback_cb)(const char* json_data);
-LOGGER_CALLBACK_TYPE = ctypesCFUNCTYPE(None, ctypesC_char_p)
+LOGGER_CALLBACK_TYPE = ctypesCFUNCTYPE(None, ctypesCCharP)
 
 # Generic callback alias for backward compatibility
 CALLBACK_TYPE = CONFIG_CALLBACK_TYPE
@@ -214,8 +214,8 @@ def resolve_library_path(lib_name: str, env_var: typeOptional[str] = None) -> ty
         os_lib = ctypesFindLibrary(lib_name)
         if os_lib and osPathExists(os_lib):
             return str(pathPath(os_lib).resolve())
-    except Exception:
-        pass
+    except Exception as exc:
+        sysStderr.write(f"lib_loader : ctypes find_library lookup failed for {lib_name}: {exc}\n")
 
     # 5. On-demand compilation fallback for fresh local clones
     autobuilt = _try_autobuild_library(lib_name)
@@ -298,40 +298,40 @@ def load_libunilog() -> typeOptional[ctypesCDLL]:
         handle = ctypesCDLL(lib_path)
 
         # Core UniLog signatures
-        handle.UniLog_Init.argtypes = [ctypesC_char_p, ctypesC_char_p, ctypesC_char_p, ctypesC_int, ctypesC_int, ctypesC_size_t]
-        handle.UniLog_Init.restype = ctypesC_size_t
+        handle.UniLog_Init.argtypes = [ctypesCCharP, ctypesCCharP, ctypesCCharP, ctypesCInt, ctypesCInt, ctypesCSizeT]
+        handle.UniLog_Init.restype = ctypesCSizeT
 
-        handle.UniLog_Close.argtypes = [ctypesC_size_t]
+        handle.UniLog_Close.argtypes = [ctypesCSizeT]
         handle.UniLog_Close.restype = None
 
-        handle.UniLog_LogWithMetadata.argtypes = [ctypesC_size_t, ctypesC_longlong, ctypesC_char_p, ctypesC_char_p, ctypesC_char_p, ctypesC_char_p, ctypesC_char_p]
+        handle.UniLog_LogWithMetadata.argtypes = [ctypesCSizeT, ctypesCLonglong, ctypesCCharP, ctypesCCharP, ctypesCCharP, ctypesCCharP, ctypesCCharP]
         handle.UniLog_LogWithMetadata.restype = None
 
-        handle.UniLog_SetLevel.argtypes = [ctypesC_size_t, ctypesC_longlong]
+        handle.UniLog_SetLevel.argtypes = [ctypesCSizeT, ctypesCLonglong]
         handle.UniLog_SetLevel.restype = None
 
-        handle.UniLog_GetLevel.argtypes = [ctypesC_size_t]
-        handle.UniLog_GetLevel.restype = ctypesC_int
+        handle.UniLog_GetLevel.argtypes = [ctypesCSizeT]
+        handle.UniLog_GetLevel.restype = ctypesCInt
 
-        handle.UniLog_AddMetadata.argtypes = [ctypesC_size_t, ctypesC_char_p, ctypesC_char_p]
+        handle.UniLog_AddMetadata.argtypes = [ctypesCSizeT, ctypesCCharP, ctypesCCharP]
         handle.UniLog_AddMetadata.restype = None
 
-        handle.UniLog_SetMetadata.argtypes = [ctypesC_size_t, ctypesC_char_p]
+        handle.UniLog_SetMetadata.argtypes = [ctypesCSizeT, ctypesCCharP]
         handle.UniLog_SetMetadata.restype = None
 
-        handle.DistConf_FreeString.argtypes = [ctypesC_void_p]
+        handle.DistConf_FreeString.argtypes = [ctypesCVoidP]
         handle.DistConf_FreeString.restype = None
 
-        handle.UniLog_Config_Get.argtypes = [ctypesC_size_t, ctypesC_char_p, ctypesC_char_p]
-        handle.UniLog_Config_Get.restype = ctypesC_void_p
+        handle.UniLog_Config_Get.argtypes = [ctypesCSizeT, ctypesCCharP, ctypesCCharP]
+        handle.UniLog_Config_Get.restype = ctypesCVoidP
 
-        handle.UniLog_Config_Set.argtypes = [ctypesC_size_t, ctypesC_char_p, ctypesC_char_p, ctypesC_char_p]
-        handle.UniLog_Config_Set.restype = ctypesC_int
+        handle.UniLog_Config_Set.argtypes = [ctypesCSizeT, ctypesCCharP, ctypesCCharP, ctypesCCharP]
+        handle.UniLog_Config_Set.restype = ctypesCInt
 
-        handle.UniLog_OnConfigUpdate.argtypes = [ctypesC_size_t, LOGGER_CALLBACK_TYPE]
+        handle.UniLog_OnConfigUpdate.argtypes = [ctypesCSizeT, LOGGER_CALLBACK_TYPE]
         handle.UniLog_OnConfigUpdate.restype = None
 
-        handle.UniLog_RegisterNotifCallback.argtypes = [ctypesC_size_t, LOGGER_CALLBACK_TYPE]
+        handle.UniLog_RegisterNotifCallback.argtypes = [ctypesCSizeT, LOGGER_CALLBACK_TYPE]
         handle.UniLog_RegisterNotifCallback.restype = None
 
         # Bind DistConf symbols if present on consolidated library
@@ -354,60 +354,60 @@ _distconf_handle: typeOptional[ctypesCDLL] = None
 def _bind_distconf_signatures(handle: ctypesCDLL) -> None:
     """Binds standard DistConf function signatures to a ctypesCDLL handle safely."""
     try:
-        handle.DistConf_New.argtypes = [ctypesC_char_p]
-        handle.DistConf_New.restype = ctypesC_void_p
+        handle.DistConf_New.argtypes = [ctypesCCharP]
+        handle.DistConf_New.restype = ctypesCVoidP
 
-        handle.DistConf_Close.argtypes = [ctypesC_void_p]
+        handle.DistConf_Close.argtypes = [ctypesCVoidP]
         handle.DistConf_Close.restype = None
 
-        handle.DistConf_Get.argtypes = [ctypesC_void_p, ctypesC_char_p, ctypesC_char_p]
-        handle.DistConf_Get.restype = ctypesC_void_p
+        handle.DistConf_Get.argtypes = [ctypesCVoidP, ctypesCCharP, ctypesCCharP]
+        handle.DistConf_Get.restype = ctypesCVoidP
 
-        handle.DistConf_Set.argtypes = [ctypesC_void_p, ctypesC_char_p, ctypesC_char_p, ctypesC_char_p]
-        handle.DistConf_Set.restype = ctypesC_int
+        handle.DistConf_Set.argtypes = [ctypesCVoidP, ctypesCCharP, ctypesCCharP, ctypesCCharP]
+        handle.DistConf_Set.restype = ctypesCInt
 
-        handle.DistConf_Sync.argtypes = [ctypesC_void_p]
-        handle.DistConf_Sync.restype = ctypesC_int
+        handle.DistConf_Sync.argtypes = [ctypesCVoidP]
+        handle.DistConf_Sync.restype = ctypesCInt
 
-        handle.DistConf_OnLiveConfUpdate.argtypes = [ctypesC_void_p, CONFIG_CALLBACK_TYPE]
+        handle.DistConf_OnLiveConfUpdate.argtypes = [ctypesCVoidP, CONFIG_CALLBACK_TYPE]
         handle.DistConf_OnLiveConfUpdate.restype = None
 
         # DistConf_GetLastError returns a pointer to a static C buffer (must NOT be freed)
         handle.DistConf_GetLastError.argtypes = []
-        handle.DistConf_GetLastError.restype = ctypesC_char_p
+        handle.DistConf_GetLastError.restype = ctypesCCharP
 
-        handle.DistConf_OnRegistryUpdate.argtypes = [ctypesC_void_p, CONFIG_CALLBACK_TYPE]
+        handle.DistConf_OnRegistryUpdate.argtypes = [ctypesCVoidP, CONFIG_CALLBACK_TYPE]
         handle.DistConf_OnRegistryUpdate.restype = None
 
-        handle.DistConf_GetAddress.argtypes = [ctypesC_void_p, ctypesC_char_p]
-        handle.DistConf_GetAddress.restype = ctypesC_void_p
+        handle.DistConf_GetAddress.argtypes = [ctypesCVoidP, ctypesCCharP]
+        handle.DistConf_GetAddress.restype = ctypesCVoidP
 
-        handle.DistConf_GetGRPCAddress.argtypes = [ctypesC_void_p, ctypesC_char_p]
-        handle.DistConf_GetGRPCAddress.restype = ctypesC_void_p
+        handle.DistConf_GetGRPCAddress.argtypes = [ctypesCVoidP, ctypesCCharP]
+        handle.DistConf_GetGRPCAddress.restype = ctypesCVoidP
 
-        handle.DistConf_GetRESTAddress.argtypes = [ctypesC_void_p, ctypesC_char_p]
-        handle.DistConf_GetRESTAddress.restype = ctypesC_void_p
+        handle.DistConf_GetRESTAddress.argtypes = [ctypesCVoidP, ctypesCCharP]
+        handle.DistConf_GetRESTAddress.restype = ctypesCVoidP
 
-        handle.DistConf_GetCapability.argtypes = [ctypesC_void_p, ctypesC_char_p]
-        handle.DistConf_GetCapability.restype = ctypesC_void_p
+        handle.DistConf_GetCapability.argtypes = [ctypesCVoidP, ctypesCCharP]
+        handle.DistConf_GetCapability.restype = ctypesCVoidP
 
-        handle.DistConf_GetFullConfig.argtypes = [ctypesC_void_p]
-        handle.DistConf_GetFullConfig.restype = ctypesC_void_p
+        handle.DistConf_GetFullConfig.argtypes = [ctypesCVoidP]
+        handle.DistConf_GetFullConfig.restype = ctypesCVoidP
 
-        handle.DistConf_Decrypt.argtypes = [ctypesC_void_p, ctypesC_char_p]
-        handle.DistConf_Decrypt.restype = ctypesC_void_p
+        handle.DistConf_Decrypt.argtypes = [ctypesCVoidP, ctypesCCharP]
+        handle.DistConf_Decrypt.restype = ctypesCVoidP
 
-        handle.DistConf_ApplyFileOverride.argtypes = [ctypesC_void_p, ctypesC_char_p]
-        handle.DistConf_ApplyFileOverride.restype = ctypesC_void_p
+        handle.DistConf_ApplyFileOverride.argtypes = [ctypesCVoidP, ctypesCCharP]
+        handle.DistConf_ApplyFileOverride.restype = ctypesCVoidP
 
-        handle.DistConf_ShareConfig.argtypes = [ctypesC_void_p, ctypesC_char_p]
-        handle.DistConf_ShareConfig.restype = ctypesC_int
+        handle.DistConf_ShareConfig.argtypes = [ctypesCVoidP, ctypesCCharP]
+        handle.DistConf_ShareConfig.restype = ctypesCInt
 
-        handle.DistConf_FreeString.argtypes = [ctypesC_void_p]
+        handle.DistConf_FreeString.argtypes = [ctypesCVoidP]
         handle.DistConf_FreeString.restype = None
-    except AttributeError:
-        # Not all shared libraries may contain all symbols (e.g. standalone non-consolidated)
-        pass
+    except AttributeError as exc:
+        # Not all shared libraries contain all symbols (e.g. standalone non-consolidated)
+        sysStderr.write(f"lib_loader : optional DistConf C ABI symbol absent: {exc}\n")
 
 
 def load_libdistconf() -> typeOptional[ctypesCDLL]:
@@ -468,16 +468,16 @@ def load_libnotif() -> typeOptional[ctypesCDLL]:
     try:
         handle = ctypesCDLL(lib_path)
 
-        handle.Notif_Send.argtypes = [ctypesC_char_p, ctypesC_char_p, ctypesC_char_p, ctypesC_char_p, ctypesC_char_p]
-        handle.Notif_Send.restype = ctypesC_int
+        handle.Notif_Send.argtypes = [ctypesCCharP, ctypesCCharP, ctypesCCharP, ctypesCCharP, ctypesCCharP]
+        handle.Notif_Send.restype = ctypesCInt
 
-        handle.Notif_SendWithTimeout.argtypes = [ctypesC_char_p, ctypesC_char_p, ctypesC_char_p, ctypesC_char_p, ctypesC_char_p, ctypesC_double]
-        handle.Notif_SendWithTimeout.restype = ctypesC_int
+        handle.Notif_SendWithTimeout.argtypes = [ctypesCCharP, ctypesCCharP, ctypesCCharP, ctypesCCharP, ctypesCCharP, ctypesCDouble]
+        handle.Notif_SendWithTimeout.restype = ctypesCInt
 
         handle.Notif_GetLastError.argtypes = []
-        handle.Notif_GetLastError.restype = ctypesC_void_p
+        handle.Notif_GetLastError.restype = ctypesCVoidP
 
-        handle.Notif_FreeString.argtypes = [ctypesC_void_p]
+        handle.Notif_FreeString.argtypes = [ctypesCVoidP]
         handle.Notif_FreeString.restype = None
 
         handle.Notif_Close.argtypes = []

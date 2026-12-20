@@ -23,7 +23,11 @@ from typing import List as typeList, Optional as typeOptional
 
 # -----------------------------------------------------------------------------------------------
 
-CLIArgs = collectionsNamedtuple("CLIArgs", ["name", "host", "port", "grpc_host", "grpc_port", "conf", "log_level", "key", "profile", "extras"])
+CLIArgs = collectionsNamedtuple(
+    "CLIArgs",
+    ["name", "host", "port", "grpc_host", "grpc_port", "conf", "log_level", "key", "profile", "config_mode", "extras"],
+    defaults=(None, {}),
+)
 
 # -----------------------------------------------------------------------------------------------
 
@@ -50,6 +54,11 @@ def parse_cli_args(specific_args: typeOptional[typeList[str]] = None, input_args
     parser.add_argument("--log_level", type=str, help="Logging level (DEBUG, INFO, etc.)")
     parser.add_argument("--key", type=str, help="Path to RSA Public/Private key")
     parser.add_argument("--profile", "-p", type=str, help="Configuration profile (e.g. standalone, production)")
+    parser.add_argument(
+        "--config_mode",
+        type=str,
+        help="Configuration authority mode (LOCAL_ONLY, REMOTE_OPTIONAL, REMOTE_REQUIRED)",
+    )
 
     # Specific arguments
     if specific_args:
@@ -103,5 +112,6 @@ def parse_cli_args(specific_args: typeOptional[typeList[str]] = None, input_args
         log_level=log_level,
         key=key,
         profile=args.profile,
+        config_mode=args.config_mode,
         extras=extras,
     )

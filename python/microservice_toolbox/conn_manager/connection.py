@@ -20,7 +20,12 @@ from time import sleep as timeSleep
 from typing import TYPE_CHECKING as typeChecking, Any as typeAny, Optional as typeOptional, Tuple as typeTuple
 
 from .. import wiretap
-from .errors import MaxRetriesReachedError, NoConnectionError, WriteFailedError
+from .errors import (
+    DeliveryUnknownError,
+    MaxRetriesReachedError,
+    NoConnectionError,
+    WriteFailedError,
+)
 
 if typeChecking:
     from .manager import NetworkManager
@@ -104,22 +109,27 @@ class ManagedConnection:
                     new_ip, new_port = new_addr.rsplit(":", 1)
                     self.update_endpoint(new_ip, new_port)
                     ep = self.endpoint
-            except Exception:
-                pass
+            except Exception as exc:
+                if self.nm is not None and self.nm.logger is not None:
+                    self.nm.logger.debug(
+                        f"{self.Name} : endpoint refresh skipped for capability '{self.capability}': {exc}"
+                    )
         return ep
 
     # -----------------------------------------------------------------------------------------------
 
     def _sync_app_config(self) -> None:
         """Executes 3-strike AppConfig synchronization when bound to distributed-config."""
-        if self.app_config is not None and hasattr(self.app_config, "config"):
-            sync_fn = getattr(self.app_config.config, "sync", None)
-            if callable(sync_fn):
-                try:
-                    sync_fn()
-                except Exception as exc:
-                    if self.nm and self.nm.logger:
-                        self.nm.logger.debug(f"{self.Name} : 3-strike AppConfig sync notice: {exc}")
+        if self.app_config is None:
+            return
+        cfg_obj = getattr(self.app_config, "config", None)
+        sync_fn = getattr(cfg_obj, "sync", None) if cfg_obj is not None else None
+        if callable(sync_fn):
+            try:
+                sync_fn()
+            except Exception as exc:
+                if self.nm and self.nm.logger:
+                    self.nm.logger.debug(f"{self.Name} : 3-strike AppConfig sync notice: {exc}")
 
     # -----------------------------------------------------------------------------------------------
 
@@ -246,9 +256,14 @@ class ManagedConnection:
         except Exception as e:
             self._emit_wiretap_io("outbound", 0, True)
             partial_bytes = getattr(e, "bytes_written", 0) or 0
-            if partial_bytes > 0:
+            is_delivery_unknown = (
+                partial_bytes > 0
+                or getattr(e, "status", None) == 2
+                or "DELIVERY_UNKNOWN" in str(e)
+            )
+            if is_delivery_unknown:
                 self.nm.logger.error(
-                    f"{self.Name} : Partial write ({partial_bytes}/{len(data)} bytes) failed ({e}). Closing stream without replay."
+                    f"{self.Name} : Partial/uncertain write ({partial_bytes}/{len(data)} bytes) failed ({e}). Closing stream without replay."
                 )
                 with self._lock:
                     if self.current_conn is conn:
@@ -258,8 +273,9 @@ class ManagedConnection:
                             self.nm.logger.debug(f"{self.Name} : failed closing partial socket: {close_err}")
                         self.current_conn = None
                         self._emit_wiretap_lifecycle(-1, "disconnect")
-                raise WriteFailedError(
-                    f"partial write ({partial_bytes}/{len(data)} bytes) cannot safely auto-retry: {e}"
+                raise DeliveryUnknownError(
+                    f"DELIVERY_UNKNOWN: partial write ({partial_bytes}/{len(data)} bytes) cannot safely auto-retry: {e}",
+                    bytes_written=partial_bytes,
                 ) from e
 
             self.nm.logger.warning("{0} : Write failed ({1}). Reconnecting...".format(self.Name, e))

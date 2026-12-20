@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/config"
+	safesocket "github.com/Bastien-Antigravity/safe-socket"
 )
 
 // -----------------------------------------------------------------------------
@@ -162,20 +163,21 @@ func (mc *ManagedConnection) Write(p []byte) (n int, err error) {
 	}
 
 	n, err = (*connPtr).Write(p)
-	if err == nil {
+	if err == nil && n == len(p) {
 		return n, nil
 	}
 
-	// Partial-write guard: if n > 0 bytes already left the process before failing,
-	// re-sending full buffer p would corrupt framed protocols. Close & invalidate only.
-	if n > 0 {
+	// Partial-write / DELIVERY_UNKNOWN guard: if >0 wire or payload bytes already left the
+	// process before failing, re-sending full buffer p would corrupt framed protocols or
+	// duplicate non-idempotent messages. Close & invalidate without automatic replay.
+	if safesocket.IsDeliveryUnknown(err) || n > 0 || (err == nil && n < len(p)) {
 		if mc.nm != nil && mc.nm.Logger != nil {
-			mc.nm.Logger.Error("ManagedConnection: Partial write (%d/%d bytes) failed (%v). Closing corrupted stream without replay.", n, len(p), err)
+			mc.nm.Logger.Error("ManagedConnection: Partial/uncertain write (%d/%d bytes) failed (%v). Closing stream without replay.", n, len(p), err)
 		}
 		if mc.currentConn.CompareAndSwap(connPtr, nil) && *connPtr != nil {
 			_ = (*connPtr).Close()
 		}
-		return n, fmt.Errorf("%w: partial write (%d/%d bytes) cannot safely auto-retry: %v", ErrWriteFailed, n, len(p), err)
+		return n, fmt.Errorf("%w: %w: partial write (%d/%d bytes) cannot safely auto-retry: %v", ErrDeliveryUnknown, ErrWriteFailed, n, len(p), err)
 	}
 
 	// Hot-path recovery (n == 0): atomically clear failed socket, then fast-retry once or schedule background reconnect
@@ -269,6 +271,7 @@ func (mc *ManagedConnection) syncAppConfig() {
 }
 
 func (mc *ManagedConnection) dialOnce() (*Endpoint, error) {
+	// safe:ignore — serializes network EstablishConnection I/O across concurrent callers.
 	mc.dialMu.Lock()
 	defer mc.dialMu.Unlock()
 

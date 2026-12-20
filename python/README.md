@@ -4,10 +4,14 @@ The Python implementation of the `microservice-toolbox` provides a lightweight, 
 
 ## Installation
 
-Install from the local directory (usually as a git submodule):
+Install the minimal base package (`pyyaml`, `cryptography`) or opt into extras (`serialization`, `grpc`, `messaging`, `ecosystem`, or `all`):
 
 ```bash
+# Minimal core install (config, lifecycle, wiretap, spec/contracts, JSON serializers)
 pip install ./python
+
+# Full install including optional MessagePack, gRPC, NATS, and ecosystem bridges
+pip install "./python[all]"
 ```
 
 ## Core Components
@@ -27,22 +31,25 @@ ver = cfg.get_version()
 # Get capability address
 addr = cfg.get_listen_addr("my_service")
 
+# Inspect explicit ConfigMode / RemoteSyncState readiness
+status = cfg.get_status()
+
 # On-Demand Decryption (RSA decryption executed via Go core)
 pwd = cfg.decrypt_secret("ENC(...)")
 ```
 
 ### 2. Connection Manager (`conn_manager`)
-Provides a resilient TCP wrapper around `safesocket` with multiplicative backoff, randomized jitter, lock-free `Endpoint` references, and live `AppConfig` capability resolution.
+Provides a resilient `SafeSocket` framed TCP/mTLS wrapper (`SafeSocket_SendEx`) with multiplicative backoff, post-jitter ceiling clamping (`<= max_delay`), immutable `Endpoint` references, `DeliveryUnknownError` zero-replay protection, and live `AppConfig` capability resolution.
 
 ```python
-from microservice_toolbox.conn_manager import new_network_manager
+from microservice_toolbox.conn_manager import ConnectionMode, new_network_manager
 
 nm = new_network_manager(cfg, logger)
 
 # Resolve capability directly from AppConfig (LiveConfig + Capabilities)
-mc = nm.connect_capability("log_server", "tcp-hello:my-service")
+mc = nm.connect_capability("log_server", ConnectionMode.BLOCKING)
 
-# ManagedConnection handles reconnection during write failures automatically
+# ManagedConnection retries NOT_SENT inline and raises DeliveryUnknownError without replay on mid-frame drop
 mc.write(b"hello world")
 ```
 
@@ -81,7 +88,7 @@ envelope = build_contracts_envelope("my_service", cfg.get_version(), "live FastA
 ### 5. WireTap, Notifications, Lifecycle & Connectivity
 - **WireTap (`microservice_toolbox.wiretap`)**: Automatically configured by `init_microservice` (`configure_from_config`, `set_enabled`/`is_enabled`, `record_event`, `snapshot`).
 - **Notification Client (`microservice_toolbox.notification`)**: `NotificationClient.from_config(cfg, logger)` over `libnotif`.
-- **Lifecycle (`microservice_toolbox.lifecycle`)**: LIFO shutdown `LifecycleManager` (`register`, `wait`).
+- **Lifecycle (`microservice_toolbox.lifecycle`)**: LIFO shutdown `LifecycleManager` with `10s` per-hook timeout, idempotent `execute_cleanups()`, and cooperative cancellation tokens (`register_with_cancel`, `register`, `wait`).
 - **Connectivity (`microservice_toolbox.connectivity`)**: Config-verbatim `Resolver` (`resolve_bind_addr`, `resolve_full_bind_addr`).
 
 ## Architecture: The FFI Bridge

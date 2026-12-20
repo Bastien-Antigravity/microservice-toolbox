@@ -43,10 +43,11 @@ type cleanupHook struct {
 // -----------------------------------------------------------------------------
 // Manager handles application lifecycle and graceful shutdown.
 type Manager struct {
-	mu          sync.Mutex
-	cleanups    []cleanupHook
-	Logger      logger.Logger
-	HookTimeout time.Duration
+	mu           sync.Mutex
+	cleanups     []cleanupHook
+	shuttingDown bool
+	Logger       logger.Logger
+	HookTimeout  time.Duration
 }
 
 // NewManager creates a new lifecycle manager with default logging.
@@ -65,28 +66,47 @@ func NewManagerWithLogger(l logger.Logger) *Manager {
 
 // -----------------------------------------------------------------------------
 // Register adds a named cleanup function to the shutdown sequence safely under mutex.
+// Hooks registered after shutdown has started are rejected with a WARNING log.
 func (m *Manager) Register(name string, fn ShutdownFunc) {
-	m.RegisterContext(name, func(_ context.Context) error {
+	_ = m.TryRegisterContext(name, func(_ context.Context) error {
 		return fn()
 	})
 }
 
 // RegisterContext adds a named cancellation-aware cleanup function to the shutdown sequence.
+// Hooks registered after shutdown has started are rejected with a WARNING log.
 func (m *Manager) RegisterContext(name string, fn ContextShutdownFunc) {
+	_ = m.TryRegisterContext(name, fn)
+}
+
+// TryRegisterContext registers a cancellation-aware cleanup hook and returns false if
+// shutdown has already started.
+func (m *Manager) TryRegisterContext(name string, fn ContextShutdownFunc) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.shuttingDown {
+		logger.EnsureSafeLogger(m.Logger).Warning("Lifecycle: Rejecting cleanup hook [%s] registered after shutdown started", name)
+		return false
+	}
 	m.cleanups = append(m.cleanups, cleanupHook{name: name, fn: fn})
+	return true
 }
 
 // ExecuteCleanups runs all registered cleanup hooks in LIFO order and drains the hook list.
+// Subsequent calls after shutdown has started are idempotent no-ops.
 func (m *Manager) ExecuteCleanups() {
 	m.ExecuteCleanupsWithContext(context.Background())
 }
 
 // ExecuteCleanupsWithContext runs all registered cleanup hooks in LIFO order with per-hook
-// timeout contexts derived from parentCtx.
+// timeout contexts derived from parentCtx. Idempotent after first invocation.
 func (m *Manager) ExecuteCleanupsWithContext(parentCtx context.Context) {
 	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return
+	}
+	m.shuttingDown = true
 	hooks := m.cleanups
 	m.cleanups = nil
 	timeout := m.HookTimeout

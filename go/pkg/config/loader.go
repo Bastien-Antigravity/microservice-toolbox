@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/connectivity"
 	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/logger"
@@ -30,6 +31,56 @@ import (
 
 // -----------------------------------------------------------------------------
 
+// ConfigMode defines how AppConfig resolves local YAML versus remote config-server authority.
+type ConfigMode string
+
+const (
+	ConfigModeLocalOnly      ConfigMode = "LOCAL_ONLY"
+	ConfigModeRemoteOptional ConfigMode = "REMOTE_OPTIONAL"
+	ConfigModeRemoteRequired ConfigMode = "REMOTE_REQUIRED"
+)
+
+// RemoteSyncState describes the live synchronization status with config-server.
+type RemoteSyncState string
+
+const (
+	RemoteSyncConnected RemoteSyncState = "CONNECTED"
+	RemoteSyncDegraded  RemoteSyncState = "DEGRADED"
+	RemoteSyncDisabled  RemoteSyncState = "DISABLED"
+)
+
+// ConfigStatus exposes observable readiness and remote synchronization metadata.
+type ConfigStatus struct {
+	Ready      bool            `json:"ready"`
+	Mode       ConfigMode      `json:"mode"`
+	RemoteSync RemoteSyncState `json:"remote_sync"`
+	LastSync   time.Time       `json:"last_sync"`
+	Source     string          `json:"source"`
+}
+
+// ParseConfigMode validates and normalizes an explicit configuration mode string.
+func ParseConfigMode(raw string) (ConfigMode, error) {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "LOCAL_ONLY":
+		return ConfigModeLocalOnly, nil
+	case "REMOTE_OPTIONAL":
+		return ConfigModeRemoteOptional, nil
+	case "REMOTE_REQUIRED":
+		return ConfigModeRemoteRequired, nil
+	default:
+		return "", fmt.Errorf("invalid config_mode %q: expected LOCAL_ONLY, REMOTE_OPTIONAL, or REMOTE_REQUIRED", raw)
+	}
+}
+
+func isLocalOnlyProfile(profile string) bool {
+	switch strings.ToLower(strings.TrimSpace(profile)) {
+	case "", "standalone", "test", "empty", "local", "default":
+		return true
+	default:
+		return false
+	}
+}
+
 // AppConfig wraps the distributed-config and provides toolbox enhancements.
 type AppConfig struct {
 	*distributed_config.Config
@@ -39,6 +90,15 @@ type AppConfig struct {
 	Logger   logger.Logger
 	Args     *CLIArgs
 	Version  string
+	status   ConfigStatus
+}
+
+// Status returns the current observable configuration mode and remote synchronization state.
+func (ac *AppConfig) Status() ConfigStatus {
+	if ac == nil {
+		return ConfigStatus{}
+	}
+	return ac.status
 }
 
 // -----------------------------------------------------------------------------
@@ -78,6 +138,19 @@ func LoadConfigWithLogger(profile string, l logger.Logger, specificFlags []strin
 		actualProfile = cliArgs.Profile
 	}
 
+	var explicitMode ConfigMode
+	rawModeHint := strings.TrimSpace(cliArgs.ConfigMode)
+	if rawModeHint == "" {
+		rawModeHint = strings.TrimSpace(os.Getenv("CONFIG_MODE"))
+	}
+	if rawModeHint != "" {
+		parsedMode, modeErr := ParseConfigMode(rawModeHint)
+		if modeErr != nil {
+			return nil, modeErr
+		}
+		explicitMode = parsedMode
+	}
+
 	safeLogger.Info("Initializing Config with Profile: %s", actualProfile)
 
 	// Ensure CLI --name is visible to distributed_config.New during Phase 1 handshake
@@ -86,8 +159,12 @@ func LoadConfigWithLogger(profile string, l logger.Logger, specificFlags []strin
 	}
 
 	// Phase 1: Base Configuration (Initialize Distributed Config)
-	// This loads the base YAML and performs initial Remote Sync if necessary.
-	dConf, err := distributed_config.NewE(actualProfile)
+	// When explicitMode == LOCAL_ONLY, avoid dialing remote config-server even on non-standalone profile names.
+	engineProfile := actualProfile
+	if explicitMode == ConfigModeLocalOnly && !isLocalOnlyProfile(actualProfile) {
+		engineProfile = "standalone"
+	}
+	dConf, err := distributed_config.NewE(engineProfile)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load distributed config for profile %s: %w", actualProfile, err)
 	}
@@ -152,6 +229,73 @@ func LoadConfigWithLogger(profile string, l logger.Logger, specificFlags []strin
 
 	if err := ac.ValidateUniquePorts(); err != nil {
 		return nil, fmt.Errorf("configuration validation failed: %w", err)
+	}
+
+	// Resolve final ConfigMode & observable ConfigStatus
+	resolvedMode := explicitMode
+	if resolvedMode == "" {
+		if localMode := strings.TrimSpace(ac.GetLocalString("config_mode")); localMode != "" {
+			parsedMode, modeErr := ParseConfigMode(localMode)
+			if modeErr != nil {
+				return nil, modeErr
+			}
+			resolvedMode = parsedMode
+		} else if strings.EqualFold(strings.TrimSpace(os.Getenv("BASTIEN_ALLOW_NATIVE_CONFIG_FALLBACK")), "true") {
+			resolvedMode = ConfigModeRemoteOptional
+		} else if isLocalOnlyProfile(actualProfile) {
+			resolvedMode = ConfigModeLocalOnly
+		} else {
+			resolvedMode = ConfigModeRemoteOptional
+		}
+	}
+
+	switch resolvedMode {
+	case ConfigModeLocalOnly:
+		ac.status = ConfigStatus{
+			Ready:      true,
+			Mode:       ConfigModeLocalOnly,
+			RemoteSync: RemoteSyncDisabled,
+			Source:     "local_yaml",
+		}
+	case ConfigModeRemoteOptional:
+		if isLocalOnlyProfile(engineProfile) {
+			ac.status = ConfigStatus{
+				Ready:      true,
+				Mode:       ConfigModeRemoteOptional,
+				RemoteSync: RemoteSyncDegraded,
+				Source:     "local_yaml_degraded",
+			}
+		} else if syncErr := ac.Config.Sync(); syncErr == nil {
+			ac.status = ConfigStatus{
+				Ready:      true,
+				Mode:       ConfigModeRemoteOptional,
+				RemoteSync: RemoteSyncConnected,
+				LastSync:   time.Now().UTC(),
+				Source:     "distributed_config_remote",
+			}
+		} else {
+			ac.Logger.Warning("AppConfig: Remote config-server sync unavailable in REMOTE_OPTIONAL mode (%v); operating on local YAML", syncErr)
+			ac.status = ConfigStatus{
+				Ready:      true,
+				Mode:       ConfigModeRemoteOptional,
+				RemoteSync: RemoteSyncDegraded,
+				Source:     "local_yaml_degraded",
+			}
+		}
+	case ConfigModeRemoteRequired:
+		if isLocalOnlyProfile(engineProfile) {
+			return nil, fmt.Errorf("CONFIG_MODE=REMOTE_REQUIRED cannot use local-only profile %q without remote config-server synchronization", actualProfile)
+		}
+		if syncErr := ac.Config.Sync(); syncErr != nil {
+			return nil, fmt.Errorf("CONFIG_MODE=REMOTE_REQUIRED failed remote config-server synchronization for profile %q: %w", actualProfile, syncErr)
+		}
+		ac.status = ConfigStatus{
+			Ready:      true,
+			Mode:       ConfigModeRemoteRequired,
+			RemoteSync: RemoteSyncConnected,
+			LastSync:   time.Now().UTC(),
+			Source:     "distributed_config_remote",
+		}
 	}
 
 	return ac, nil

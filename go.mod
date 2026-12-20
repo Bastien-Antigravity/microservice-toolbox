@@ -4,8 +4,8 @@ go 1.25.8
 
 require (
 	capnproto.org/go/capnp/v3 v3.1.0-alpha.2
-	github.com/Bastien-Antigravity/distributed-config v0.0.2-0.20261216225410-2fa195481d68
-	github.com/Bastien-Antigravity/safe-socket v0.0.2-0.20261216225131-e39acea0d9e7
+	github.com/Bastien-Antigravity/distributed-config v0.0.2-0.20261220205633-fe9d40f37a24
+	github.com/Bastien-Antigravity/safe-socket v0.0.2-0.20261220140017-d3c537d7b719
 	github.com/Bastien-Antigravity/universal-logger v0.0.2-0.20261216230229-eb7c8425d30d
 	github.com/nats-io/nats.go v1.52.0
 	github.com/spf13/pflag v1.0.10

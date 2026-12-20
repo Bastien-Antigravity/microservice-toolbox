@@ -545,8 +545,8 @@ class TeleClient:
             if self._stream is not None and not self._closed:
                 try:
                     await self.send_telemetry(f"❌ [{self.component_name}] Command '{cmd.custom_payload}' failed: {e}")
-                except Exception:
-                    pass
+                except Exception as tel_err:
+                    self.logger.debug(f"Tele-Remote telemetry error notification skipped: {tel_err}")
 
     # -------------------------------------------------------------------------------------------
 
@@ -554,15 +554,15 @@ class TeleClient:
         if self._stream:
             try:
                 self._stream.cancel()
-            except Exception:
-                pass
+            except Exception as cancel_err:
+                self.logger.debug(f"Tele-Remote stream cancel notice: {cancel_err}")
             self._stream = None
 
         if self._conn:
             try:
                 await self._conn.close()
-            except Exception:
-                pass
+            except Exception as close_err:
+                self.logger.debug(f"Tele-Remote channel close notice: {close_err}")
             self._conn = None
 
     # -------------------------------------------------------------------------------------------
@@ -580,7 +580,7 @@ class TeleClient:
             try:
                 await self._conn_task
             except asyncioCancelledError:
-                pass
+                self.logger.debug("Tele-Remote connection task cancelled cleanly")
             self._conn_task = None
 
         if self._dispatcher_task:
@@ -588,5 +588,5 @@ class TeleClient:
             try:
                 await self._dispatcher_task
             except asyncioCancelledError:
-                pass
+                self.logger.debug("Tele-Remote dispatcher task cancelled cleanly")
             self._dispatcher_task = None

@@ -38,6 +38,31 @@ namespace conn_manager {
 
 // -----------------------------------------------------------------------------
 
+enum class WriteStatus : int {
+    Ok = 0,
+    NotSent = 1,
+    DeliveryUnknown = 2,
+};
+
+struct WriteOutcome {
+    WriteStatus status = WriteStatus::NotSent;
+    int bytes_written = 0;
+    std::string error;
+};
+
+class DeliveryUnknownError : public std::runtime_error {
+public:
+    DeliveryUnknownError(const std::string &message, int bytes_written)
+        : std::runtime_error(message), bytes_written_(bytes_written) {}
+
+    int bytes_written() const noexcept { return bytes_written_; }
+
+private:
+    int bytes_written_;
+};
+
+// -----------------------------------------------------------------------------
+
 struct SafeSocketDialConfig {
     std::string public_ip;
     int deadline_ms = 0;
@@ -59,6 +84,7 @@ public:
                                         int, int, int, int, char *, int);
     using FnClose = int32_t (*)(int32_t);
     using FnSend = int32_t (*)(int32_t, unsigned char *, int);
+    using FnSendEx = int32_t (*)(int32_t, unsigned char *, int, int *, int *);
     using FnReceive = int32_t (*)(int32_t, unsigned char *, int);
     using FnGetError = char *(*)(void);
     using FnSetTelemetry = void (*)(int);
@@ -104,6 +130,7 @@ public:
                 fnCreateWithTLS_ = reinterpret_cast<FnCreateWithTLS>(GetProcAddress(handle, "SafeSocket_CreateWithTLS"));
                 fnClose_ = reinterpret_cast<FnClose>(GetProcAddress(handle, "SafeSocket_Close"));
                 fnSend_ = reinterpret_cast<FnSend>(GetProcAddress(handle, "SafeSocket_Send"));
+                fnSendEx_ = reinterpret_cast<FnSendEx>(GetProcAddress(handle, "SafeSocket_SendEx"));
                 fnReceive_ = reinterpret_cast<FnReceive>(GetProcAddress(handle, "SafeSocket_Receive"));
                 fnGetError_ = reinterpret_cast<FnGetError>(GetProcAddress(handle, "SafeSocket_GetSocketError"));
                 fnSetTelemetry_ = reinterpret_cast<FnSetTelemetry>(GetProcAddress(handle, "SafeSocket_SetTelemetryEnabled"));
@@ -120,6 +147,7 @@ public:
                 fnCreateWithTLS_ = reinterpret_cast<FnCreateWithTLS>(dlsym(handle, "SafeSocket_CreateWithTLS"));
                 fnClose_ = reinterpret_cast<FnClose>(dlsym(handle, "SafeSocket_Close"));
                 fnSend_ = reinterpret_cast<FnSend>(dlsym(handle, "SafeSocket_Send"));
+                fnSendEx_ = reinterpret_cast<FnSendEx>(dlsym(handle, "SafeSocket_SendEx"));
                 fnReceive_ = reinterpret_cast<FnReceive>(dlsym(handle, "SafeSocket_Receive"));
                 fnGetError_ = reinterpret_cast<FnGetError>(dlsym(handle, "SafeSocket_GetSocketError"));
                 fnSetTelemetry_ = reinterpret_cast<FnSetTelemetry>(dlsym(handle, "SafeSocket_SetTelemetryEnabled"));
@@ -188,13 +216,40 @@ public:
         return h;
     }
 
-    int32_t Send(int32_t handle, const std::vector<uint8_t> &data) {
+    WriteOutcome SendWithOutcome(int32_t handle, const std::vector<uint8_t> &data) {
         unsigned char *ptr = data.empty() ? nullptr : const_cast<unsigned char *>(data.data());
+        if (fnSendEx_) {
+            int out_written = 0;
+            int out_status = static_cast<int>(WriteStatus::NotSent);
+            int32_t rc = fnSendEx_(handle, ptr, static_cast<int>(data.size()), &out_written, &out_status);
+            if (rc == 0) {
+                return WriteOutcome{WriteStatus::Ok, out_written, ""};
+            }
+            WriteStatus st = (out_status == static_cast<int>(WriteStatus::DeliveryUnknown))
+                                 ? WriteStatus::DeliveryUnknown
+                                 : WriteStatus::NotSent;
+            return WriteOutcome{st, out_written, GetLastError()};
+        }
         int32_t n = fnSend_(handle, ptr, static_cast<int>(data.size()));
         if (n == -1) {
-            throw std::runtime_error(GetLastError());
+            std::string err = GetLastError();
+            WriteStatus st = (err.find("DELIVERY_UNKNOWN") != std::string::npos)
+                                 ? WriteStatus::DeliveryUnknown
+                                 : WriteStatus::NotSent;
+            return WriteOutcome{st, 0, std::move(err)};
         }
-        return n;
+        return WriteOutcome{WriteStatus::Ok, static_cast<int>(n), ""};
+    }
+
+    int32_t Send(int32_t handle, const std::vector<uint8_t> &data) {
+        WriteOutcome outcome = SendWithOutcome(handle, data);
+        if (outcome.status == WriteStatus::Ok) {
+            return outcome.bytes_written;
+        }
+        if (outcome.status == WriteStatus::DeliveryUnknown) {
+            throw DeliveryUnknownError(outcome.error, outcome.bytes_written);
+        }
+        throw std::runtime_error(outcome.error);
     }
 
     std::vector<uint8_t> Receive(int32_t handle, int max_length) {
@@ -254,6 +309,7 @@ private:
     FnCreateWithTLS fnCreateWithTLS_ = nullptr;
     FnClose fnClose_ = nullptr;
     FnSend fnSend_ = nullptr;
+    FnSendEx fnSendEx_ = nullptr;
     FnReceive fnReceive_ = nullptr;
     FnGetError fnGetError_ = nullptr;
     FnSetTelemetry fnSetTelemetry_ = nullptr;
@@ -271,6 +327,14 @@ public:
 
     SafeSocketHandle(const SafeSocketHandle &) = delete;
     SafeSocketHandle &operator=(const SafeSocketHandle &) = delete;
+
+    WriteOutcome send_with_outcome(const std::vector<uint8_t> &data) {
+        int32_t h = handle_.load(std::memory_order_acquire);
+        if (h == -1) {
+            return WriteOutcome{WriteStatus::NotSent, 0, "SafeSocket handle is closed"};
+        }
+        return SafeSocketBridgeLoader::Instance().SendWithOutcome(h, data);
+    }
 
     void send(const std::vector<uint8_t> &data) {
         int32_t h = handle_.load(std::memory_order_acquire);

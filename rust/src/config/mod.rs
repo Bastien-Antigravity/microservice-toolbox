@@ -15,5 +15,5 @@ pub mod merger;
 pub mod ffi;
 pub mod tls_and_ports;
 
-pub use loader::load_config;
+pub use loader::{ConfigMode, ConfigStatus, RemoteSyncState, load_config};
 pub use tls_and_ports::LocalTLSConfig;

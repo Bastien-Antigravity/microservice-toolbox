@@ -44,6 +44,9 @@ pub struct RawArgs {
     #[arg(short, long)]
     pub profile: Option<String>,
 
+    #[arg(long, alias = "config_mode")]
+    pub config_mode: Option<String>,
+
     /// Specific arguments in KEY=VALUE format
     #[arg(short, long)]
     pub extra: Vec<String>,
@@ -66,6 +69,7 @@ pub struct ToolboxArgs {
     pub log_level: Option<String>,
     pub key: Option<String>,
     pub profile: Option<String>,
+    pub config_mode: Option<String>,
     pub extras: HashMap<String, String>,
 }
 
@@ -93,6 +97,7 @@ impl ToolboxArgs {
         result.log_level = raw.log_level;
         result.key = raw.key;
         result.profile = raw.profile;
+        result.config_mode = raw.config_mode;
 
         // If key provided, set it as ENV override for the decryption engine
         if let Some(k) = &result.key {

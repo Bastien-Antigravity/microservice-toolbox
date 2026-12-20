@@ -34,6 +34,7 @@ from ..logger import Logger, ensure_safe_logger
 # -----------------------------------------------------------------------------------------------
 
 ShutdownFunc = typeCallable[[], None]
+CancelShutdownFunc = typeCallable[[threadingEvent], None]
 
 # -----------------------------------------------------------------------------------------------
 
@@ -41,7 +42,8 @@ ShutdownFunc = typeCallable[[], None]
 class LifecycleManager:
     """
     LifecycleManager handles application lifecycle and graceful shutdown.
-    Captures signals (SIGINT, SIGTERM) and executes registered cleanup functions in LIFO order.
+    Captures signals (SIGINT, SIGTERM) and executes registered cleanup functions in LIFO order
+    with cooperative cancellation tokens on per-hook timeout.
     """
 
     Name = "LifecycleManager"
@@ -51,17 +53,32 @@ class LifecycleManager:
 
     def __init__(self, logger: typeOptional[Logger] = None, hook_timeout: float = DEFAULT_HOOK_TIMEOUT):
         self._lock = threadingLock()
-        self._cleanups: typeList[typeTuple[str, ShutdownFunc]] = []
+        self._cleanups: typeList[typeTuple[str, CancelShutdownFunc]] = []
+        self._shutting_down: bool = False
         self.logger = ensure_safe_logger(logger)
         self._shutdown_event = threadingEvent()
         self.hook_timeout = hook_timeout
 
     # -----------------------------------------------------------------------------------------------
 
-    def register(self, name: str, fn: ShutdownFunc) -> None:
+    def register(self, name: str, fn: ShutdownFunc) -> bool:
         """Adds a cleanup function to the shutdown list safely under lock."""
+        return self.register_with_cancel(name, lambda _cancel_ev: fn())
+
+    # -----------------------------------------------------------------------------------------------
+
+    def register_with_cancel(self, name: str, fn: CancelShutdownFunc) -> bool:
+        """Registers a cooperative cancellation-aware cleanup hook receiving a threading.Event.
+        Returns False and logs WARNING if shutdown has already started.
+        """
         with self._lock:
+            if self._shutting_down:
+                self.logger.warning(
+                    "{0} : Rejecting cleanup hook '{1}' registered after shutdown started".format(self.Name, name)
+                )
+                return False
             self._cleanups.append((name, fn))
+            return True
 
     # -----------------------------------------------------------------------------------------------
 
@@ -85,28 +102,40 @@ class LifecycleManager:
         try:
             while not self._shutdown_event.is_set():
                 self._shutdown_event.wait(timeout=1.0)
-        except (KeyboardInterrupt, SystemExit):
-            pass
+        except (KeyboardInterrupt, SystemExit) as exc:
+            self.logger.info(
+                "{0} : Interrupted ({1}). Initiating graceful shutdown...".format(self.Name, type(exc).__name__)
+            )
 
         self.execute_cleanups()
 
     # -----------------------------------------------------------------------------------------------
 
     def execute_cleanups(self) -> None:
-        """Executes registered cleanups in reverse order (LIFO) with per-hook timeout parity."""
+        """Executes registered cleanups in reverse order (LIFO) with cooperative cancel tokens.
+        Idempotent: subsequent invocations after shutdown starts are no-ops.
+        """
         with self._lock:
+            if self._shutting_down:
+                return
+            self._shutting_down = True
             hooks = list(self._cleanups)
             self._cleanups.clear()
             timeout = self.hook_timeout
 
         for name, fn in reversed(hooks):
             self.logger.info("{0} : Running cleanup '{1}'...".format(self.Name, name))
+            cancel_event = threadingEvent()
             if timeout and timeout > 0:
                 err_holder: typeList[Exception] = []
 
-                def _run_hook(target_fn: ShutdownFunc = fn, holder: typeList[Exception] = err_holder) -> None:
+                def _run_hook(
+                    target_fn: CancelShutdownFunc = fn,
+                    ev: threadingEvent = cancel_event,
+                    holder: typeList[Exception] = err_holder,
+                ) -> None:
                     try:
-                        target_fn()
+                        target_fn(ev)
                     except Exception as exc:
                         holder.append(exc)
 
@@ -114,8 +143,9 @@ class LifecycleManager:
                 worker.start()
                 worker.join(timeout=timeout)
                 if worker.is_alive():
+                    cancel_event.set()
                     self.logger.error(
-                        "{0} : Cleanup '{1}' timed out after {2}s; advancing to remaining hooks".format(
+                        "{0} : Cleanup '{1}' timed out after {2}s; cancellation signaled, advancing to remaining hooks".format(
                             self.Name, name, timeout
                         )
                     )
@@ -123,7 +153,7 @@ class LifecycleManager:
                     self.logger.error("{0} : Cleanup '{1}' failed: {2}".format(self.Name, name, err_holder[0]))
             else:
                 try:
-                    fn()
+                    fn(cancel_event)
                 except Exception as e:
                     self.logger.error("{0} : Cleanup '{1}' failed: {2}".format(self.Name, name, e))
 

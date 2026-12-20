@@ -27,4 +27,8 @@ var (
 
 	// ErrWriteFailed is returned when data could not be sent over the socket.
 	ErrWriteFailed = errors.New("write failed")
+
+	// ErrDeliveryUnknown is returned when a write fails after >0 wire bytes left the process;
+	// automatic replay is forbidden because the peer may have received partial or full data.
+	ErrDeliveryUnknown = errors.New("DELIVERY_UNKNOWN: partial transport write; unsafe to replay")
 )

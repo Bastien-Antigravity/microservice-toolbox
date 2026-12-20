@@ -101,6 +101,8 @@ class NetworkManager:
 
         if self.jitter > 0:
             delay += randomUniform(0, self.jitter * delay)
+            if delay > self.max_delay:
+                delay = self.max_delay
 
         return delay
 
@@ -283,14 +285,16 @@ class NetworkManager:
             cap_dict = get_cap(capability)
             if isinstance(cap_dict, dict) and isinstance(cap_dict.get("profile"), str) and cap_dict["profile"].strip():
                 profile = cap_dict["profile"].strip()
-        if not profile and hasattr(self.app_config, "profile"):
-            raw_prof = getattr(self.app_config, "profile") or ""
+        if not profile:
+            raw_prof = getattr(self.app_config, "profile", "") or ""
             if raw_prof in ("standalone", "test", "staging", "production", "default"):
                 profile = "auto"
             else:
                 profile = raw_prof
-        if hasattr(self.app_config, "config") and hasattr(self.app_config.config, "common"):
-            public_ip = getattr(self.app_config.config.common, "public_ip", "") or ""
+        cfg_obj = getattr(self.app_config, "config", None)
+        common_obj = getattr(cfg_obj, "common", None) if cfg_obj is not None else None
+        if common_obj is not None:
+            public_ip = getattr(common_obj, "public_ip", "") or ""
 
         mc = ManagedConnection(
             ip=ip,

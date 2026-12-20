@@ -30,6 +30,7 @@ from sys import (
     path as sysPath,
     platform as sysPlatform,
     prefix as sysPrefix,
+    stderr as sysStderr,
 )
 
 from microservice_toolbox.utils.lib_loader import resolve_library_path
@@ -124,8 +125,8 @@ def sync_workspace_python_paths(workspace_root: pathPath, venv_dir: pathPath = N
             try:
                 if not pth_file.exists() or pth_file.read_text(encoding="utf-8") != pth_line:
                     pth_file.write_text(pth_line, encoding="utf-8")
-            except OSError:
-                pass
+            except OSError as exc:
+                sysStderr.write(f"bootstrap : unable to write {pth_file}: {exc}\n")
 
     active_paths = []
     for path in reversed(candidate_paths):
@@ -193,8 +194,8 @@ def ensure_virtualenv(start_dir: str) -> pathPath:
                 # Prevent parent process environment (like PYTHONPATH) from polluting virtualenv isolation
                 osEnviron.pop("PYTHONPATH", None)
                 osExecl(venv_python, venv_python, *sysArgv)
-        except OSError:
-            pass
+        except OSError as exc:
+            sysStderr.write(f"bootstrap : failed to re-exec into virtualenv {venv_python}: {exc}\n")
     return find_vault_root(start_dir)
 
 

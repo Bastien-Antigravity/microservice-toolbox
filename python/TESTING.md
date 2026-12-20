@@ -33,4 +33,4 @@ The Python implementation is strictly audited for **Zero Warnings**.
 ### 4. Connection Management, Spec/Contracts, Connectivity, Lifecycle & WireTap
 - **`test_conn_manager.py`**: Verifies resilient TCP wrappers and automated reconnection logic.
 - **`test_version.py`**, **`test_connectivity.py`**, **`test_lifecycle.py`**: Validates `VERSION.txt`-only fail-fast resolution (`AppConfig.get_version()`), config-verbatim `Resolver`, and LIFO cleanup hooks.
-- **`test_spec.py`**, **`test_contracts.py`**, **`test_wiretap.py`**: Validates `ServiceSpec` auto-enrichment, `ExchangeContract` / FastAPI / `.proto` / `.capnp` extractors, and lock-free `WireTap` telemetry.
+- **`test_spec.py`**, **`test_contracts.py`**, **`test_wiretap.py`**, **`test_specs_conformance.py`**: Validates `ServiceSpec` auto-enrichment, `ExchangeContract` / FastAPI / `.proto` / `.capnp` extractors, atomic fast-off thread-safe `WireTap` telemetry (`service_id`/`instance_id`, `MaxReporters = 256`, `ReporterHealth`), and the shared `specs/test-vectors/*.json` conformance suite.

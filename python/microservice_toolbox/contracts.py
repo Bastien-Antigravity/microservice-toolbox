@@ -352,9 +352,10 @@ def extract_fastapi_operations(
 
 def read_schema_file(file_path: typeAny) -> str:
     p = pathPath(file_path)
-    if p.is_file():
+    try:
         return p.read_text(encoding="utf-8")
-    return ""
+    except (FileNotFoundError, IsADirectoryError):
+        return ""
 
 
 def _extract_brace_body(text: str, open_idx: int) -> typeOptional[tuple[str, int]]:

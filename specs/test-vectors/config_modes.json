@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "mode_cases": [
+    {
+      "name": "local_only_disables_remote_sync",
+      "profile": "standalone",
+      "config_mode": "LOCAL_ONLY",
+      "has_local_yaml": true,
+      "remote_available": false,
+      "expect_error": false,
+      "expected_mode": "LOCAL_ONLY",
+      "expected_remote_sync": "DISABLED"
+    },
+    {
+      "name": "remote_optional_degrades_explicitly_without_remote",
+      "profile": "production",
+      "config_mode": "REMOTE_OPTIONAL",
+      "has_local_yaml": true,
+      "remote_available": false,
+      "expect_error": false,
+      "expected_mode": "REMOTE_OPTIONAL",
+      "expected_remote_sync": "DEGRADED"
+    },
+    {
+      "name": "remote_required_fails_fast_without_remote",
+      "profile": "production",
+      "config_mode": "REMOTE_REQUIRED",
+      "has_local_yaml": true,
+      "remote_available": false,
+      "expect_error": true,
+      "expected_mode": "REMOTE_REQUIRED",
+      "expected_remote_sync": "DEGRADED"
+    },
+    {
+      "name": "invalid_config_mode_fails_fast",
+      "profile": "standalone",
+      "config_mode": "INVALID_MODE_XYZ",
+      "has_local_yaml": true,
+      "remote_available": false,
+      "expect_error": true,
+      "expected_mode": "",
+      "expected_remote_sync": ""
+    }
+  ]
+}

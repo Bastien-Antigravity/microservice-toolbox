@@ -122,20 +122,28 @@ jobs:
         shell: bash
         run: |
           GOWORK=off go vet ./go/...
-          GOWORK=off go test -count=1 ./go/...
+          if [ "${{ matrix.os }}" != "windows-latest" ]; then
+            GOWORK=off go test -race -count=1 ./go/...
+          else
+            GOWORK=off go test -count=1 ./go/...
+          fi
           if [ "${{ matrix.os }}" = "ubuntu-latest" ]; then
             python -m pip install pytest ruff
             python -m pip install --force-reinstall python/dist/*.whl
-            python -c "import microservice_toolbox; print('microservice_toolbox import smoke OK')"
+            python -c "import microservice_toolbox; from microservice_toolbox.serializers import JSONSerializer; print('minimal wheel core import smoke OK')"
+            python -m pip install --force-reinstall "$(ls python/dist/*.whl)[all]"
             ruff check --select F811,F821 python/
             python -m pytest -v python/tests
             cargo check --manifest-path rust/Cargo.toml --all-targets --locked
             cargo test --manifest-path rust/Cargo.toml --locked
+            cargo check --manifest-path rust/Cargo.toml --all-targets --features full --locked
+            cargo test --manifest-path rust/Cargo.toml --features full --locked
             cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release
             cmake --build cpp/build --parallel
             ctest --test-dir cpp/build --output-on-failure
           elif [ "${{ matrix.os }}" = "macos-latest" ]; then
             cargo test --manifest-path rust/Cargo.toml --locked
+            cargo test --manifest-path rust/Cargo.toml --features full --locked
             cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release
             cmake --build cpp/build --parallel
             ctest --test-dir cpp/build --output-on-failure

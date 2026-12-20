@@ -47,3 +47,11 @@ class WriteFailedError(ConnectionManagerError):
     """Raised when data could not be sent over the socket."""
 
     pass
+
+
+class DeliveryUnknownError(WriteFailedError):
+    """Raised when >0 wire bytes left the process before a write failure (automatic replay forbidden)."""
+
+    def __init__(self, message: str, bytes_written: int = 0) -> None:
+        super().__init__(message)
+        self.bytes_written = bytes_written

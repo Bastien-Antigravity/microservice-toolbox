@@ -13,8 +13,12 @@
 #define MICROSERVICE_TOOLBOX_APP_CONFIG_HPP
 
 #include <algorithm>
+#include <cctype>
+#include <chrono>
 #include <cstdlib>
+#include <ctime>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -36,6 +40,82 @@ namespace config {
 using Logger = microservice_toolbox::utils::Logger;
 using NoOpLogger = microservice_toolbox::utils::NoOpLogger;
 using StdOutLogger = microservice_toolbox::utils::StdOutLogger;
+
+enum class ConfigMode {
+  LocalOnly,
+  RemoteOptional,
+  RemoteRequired,
+};
+
+enum class RemoteSyncState {
+  Connected,
+  Degraded,
+  Disabled,
+};
+
+struct ConfigStatus {
+  bool ready = false;
+  ConfigMode mode = ConfigMode::LocalOnly;
+  RemoteSyncState remote_sync = RemoteSyncState::Disabled;
+  std::string last_sync;
+  std::string source;
+};
+
+inline std::string ConfigModeToString(ConfigMode mode) {
+  switch (mode) {
+  case ConfigMode::LocalOnly:
+    return "LOCAL_ONLY";
+  case ConfigMode::RemoteOptional:
+    return "REMOTE_OPTIONAL";
+  case ConfigMode::RemoteRequired:
+    return "REMOTE_REQUIRED";
+  }
+  return "LOCAL_ONLY";
+}
+
+inline std::string RemoteSyncStateToString(RemoteSyncState st) {
+  switch (st) {
+  case RemoteSyncState::Connected:
+    return "CONNECTED";
+  case RemoteSyncState::Degraded:
+    return "DEGRADED";
+  case RemoteSyncState::Disabled:
+    return "DISABLED";
+  }
+  return "DISABLED";
+}
+
+inline ConfigMode ParseConfigMode(const std::string &raw) {
+  std::string s;
+  for (unsigned char ch : raw) {
+    if (!std::isspace(ch)) {
+      s.push_back(static_cast<char>(std::toupper(ch)));
+    }
+  }
+  if (s == "LOCAL_ONLY") {
+    return ConfigMode::LocalOnly;
+  }
+  if (s == "REMOTE_OPTIONAL") {
+    return ConfigMode::RemoteOptional;
+  }
+  if (s == "REMOTE_REQUIRED") {
+    return ConfigMode::RemoteRequired;
+  }
+  throw std::invalid_argument(
+      "invalid config_mode '" + raw +
+      "': expected LOCAL_ONLY, REMOTE_OPTIONAL, or REMOTE_REQUIRED");
+}
+
+inline bool IsLocalOnlyProfile(const std::string &profile) {
+  std::string p;
+  for (unsigned char ch : profile) {
+    if (!std::isspace(ch)) {
+      p.push_back(static_cast<char>(std::tolower(ch)));
+    }
+  }
+  return p.empty() || p == "standalone" || p == "test" || p == "empty" ||
+         p == "local" || p == "default";
+}
 
 /**
  * LocalTLSConfig holds non-secret certificate paths and verify toggles from `local.tls`.
@@ -70,9 +150,26 @@ public:
         args_(args) {
 
     try {
+      std::optional<ConfigMode> explicit_mode;
+      std::string mode_hint = args_.config_mode;
+      if (mode_hint.empty()) {
+        if (const char *env_mode = std::getenv("CONFIG_MODE"); env_mode && *env_mode) {
+          mode_hint = env_mode;
+        }
+      }
+      if (!mode_hint.empty()) {
+        explicit_mode = ParseConfigMode(mode_hint);
+      }
+
       LoadPublicKey();
 
-      config_ = std::make_unique<distconf::DistConfig>(profile_);
+      std::string engine_profile = profile_;
+      if (explicit_mode.has_value() && explicit_mode.value() == ConfigMode::LocalOnly &&
+          !IsLocalOnlyProfile(profile_)) {
+        engine_profile = "standalone";
+      }
+
+      config_ = std::make_unique<distconf::DistConfig>(engine_profile);
       logger_->Info("libdistconf session initialized for profile: " + profile_);
 
       // Full FFI Bridge Sync: Fetch entire config state once
@@ -86,6 +183,58 @@ public:
 
       // Phase 4: Validate Unique Endpoints (Parity with Go, Python, Rust)
       ValidateUniquePorts();
+
+      // Phase 5: Finalize ConfigMode & Observable ConfigStatus
+      ConfigMode resolved_mode = ConfigMode::LocalOnly;
+      if (explicit_mode.has_value()) {
+        resolved_mode = explicit_mode.value();
+      } else {
+        std::string local_mode = GetLocal("config_mode");
+        if (!local_mode.empty()) {
+          resolved_mode = ParseConfigMode(local_mode);
+        } else {
+          const char *legacy_fb = std::getenv("BASTIEN_ALLOW_NATIVE_CONFIG_FALLBACK");
+          if (legacy_fb && std::string(legacy_fb) == "true") {
+            resolved_mode = ConfigMode::RemoteOptional;
+          } else if (IsLocalOnlyProfile(profile_)) {
+            resolved_mode = ConfigMode::LocalOnly;
+          } else {
+            resolved_mode = ConfigMode::RemoteOptional;
+          }
+        }
+      }
+
+      auto now_iso_utc = []() {
+        auto now = std::chrono::system_clock::now();
+        std::time_t t = std::chrono::system_clock::to_time_t(now);
+        std::tm tm_utc{};
+#if defined(_WIN32)
+        gmtime_s(&tm_utc, &t);
+#else
+        gmtime_r(&t, &tm_utc);
+#endif
+        std::ostringstream oss;
+        oss << std::put_time(&tm_utc, "%Y-%m-%dT%H:%M:%SZ");
+        return oss.str();
+      };
+
+      if (resolved_mode == ConfigMode::LocalOnly) {
+        status_ = ConfigStatus{true, ConfigMode::LocalOnly, RemoteSyncState::Disabled, "", "local_yaml"};
+      } else if (resolved_mode == ConfigMode::RemoteOptional) {
+        bool remote_ok = !IsLocalOnlyProfile(engine_profile) && config_->Sync();
+        if (remote_ok) {
+          status_ = ConfigStatus{true, ConfigMode::RemoteOptional, RemoteSyncState::Connected, now_iso_utc(), "distributed_config_remote"};
+        } else {
+          status_ = ConfigStatus{true, ConfigMode::RemoteOptional, RemoteSyncState::Degraded, "", "local_yaml_degraded"};
+        }
+      } else {
+        if (IsLocalOnlyProfile(engine_profile) || !config_->Sync()) {
+          throw std::runtime_error(
+              "CONFIG_MODE=REMOTE_REQUIRED failed remote config-server synchronization for profile '" +
+              profile_ + "'");
+        }
+        status_ = ConfigStatus{true, ConfigMode::RemoteRequired, RemoteSyncState::Connected, now_iso_utc(), "distributed_config_remote"};
+      }
     } catch (const std::exception &e) {
       logger_->Error(std::string("Failed to initialize DistConf: ") + e.what());
       throw;
@@ -290,6 +439,7 @@ public:
   distconf::DistConfig &GetRawConfig() { return *config_; }
   const std::string &GetProfile() const { return profile_; }
   const CLIArgs &GetArgs() const { return args_; }
+  ConfigStatus GetStatus() const { return status_; }
 
   void ValidateUniquePorts() const {
     if (!data_.contains("capabilities") || !data_["capabilities"].is_object()) {
@@ -387,6 +537,7 @@ private:
   nlohmann::json data_;
   nlohmann::json local_data_;
   CLIArgs args_;
+  ConfigStatus status_;
 
   void SyncFromBridge() {
     try {

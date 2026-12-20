@@ -53,9 +53,24 @@ type FnCreateWithTLS = unsafe extern "C" fn(
 
 type FnClose = unsafe extern "C" fn(i32) -> i32;
 type FnSend = unsafe extern "C" fn(i32, *const c_uchar, c_int) -> i32;
+type FnSendEx = unsafe extern "C" fn(i32, *const c_uchar, c_int, *mut c_int, *mut c_int) -> i32;
 type FnReceive = unsafe extern "C" fn(i32, *mut c_uchar, c_int) -> i32;
 type FnGetError = unsafe extern "C" fn() -> *const c_char;
 type FnSetTelemetry = unsafe extern "C" fn(c_int);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteStatus {
+    Ok = 0,
+    NotSent = 1,
+    DeliveryUnknown = 2,
+}
+
+#[derive(Debug, Clone)]
+pub struct FfiWriteError {
+    pub status: WriteStatus,
+    pub bytes_written: usize,
+    pub message: String,
+}
 
 pub struct SafeSocketLib {
     _lib: Library,
@@ -63,6 +78,7 @@ pub struct SafeSocketLib {
     create_with_tls: Option<Symbol<'static, FnCreateWithTLS>>,
     close: Symbol<'static, FnClose>,
     send: Symbol<'static, FnSend>,
+    send_ex: Option<Symbol<'static, FnSendEx>>,
     receive: Symbol<'static, FnReceive>,
     get_error: Symbol<'static, FnGetError>,
     set_telemetry: Option<Symbol<'static, FnSetTelemetry>>,
@@ -159,6 +175,9 @@ pub fn get_lib() -> Option<&'static SafeSocketLib> {
                 let send = std::mem::transmute::<Symbol<'_, FnSend>, Symbol<'static, FnSend>>(
                     lib.get::<FnSend>(b"SafeSocket_Send").ok()?,
                 );
+                let send_ex = lib.get::<FnSendEx>(b"SafeSocket_SendEx").ok().map(|s| {
+                    std::mem::transmute::<Symbol<'_, FnSendEx>, Symbol<'static, FnSendEx>>(s)
+                });
                 let receive =
                     std::mem::transmute::<Symbol<'_, FnReceive>, Symbol<'static, FnReceive>>(
                         lib.get::<FnReceive>(b"SafeSocket_Receive").ok()?,
@@ -176,6 +195,7 @@ pub fn get_lib() -> Option<&'static SafeSocketLib> {
                     create_with_tls,
                     close,
                     send,
+                    send_ex,
                     receive,
                     get_error,
                     set_telemetry,
@@ -297,20 +317,55 @@ impl SafeSocketClientHandle {
     }
 
     pub fn send(&self, data: &[u8]) -> Result<usize, String> {
+        self.send_with_outcome(data).map_err(|e| e.message)
+    }
+
+    pub fn send_with_outcome(&self, data: &[u8]) -> Result<usize, FfiWriteError> {
         let h = self.handle.load(Ordering::Acquire);
         if h == -1 {
-            return Err("SafeSocket handle is closed".to_string());
+            return Err(FfiWriteError {
+                status: WriteStatus::NotSent,
+                bytes_written: 0,
+                message: "SafeSocket handle is closed".to_string(),
+            });
         }
         let ptr = if data.is_empty() {
             std::ptr::null()
         } else {
             data.as_ptr() as *const c_uchar
         };
+        if let Some(ref send_ex) = self.lib.send_ex {
+            let mut out_written: c_int = 0;
+            let mut out_status: c_int = WriteStatus::NotSent as c_int;
+            let rc = unsafe { send_ex(h, ptr, data.len() as c_int, &mut out_written, &mut out_status) };
+            if rc == 0 {
+                return Ok(out_written.max(0) as usize);
+            }
+            let status = match out_status {
+                2 => WriteStatus::DeliveryUnknown,
+                _ => WriteStatus::NotSent,
+            };
+            return Err(FfiWriteError {
+                status,
+                bytes_written: out_written.max(0) as usize,
+                message: Self::read_last_error(self.lib),
+            });
+        }
         let n = unsafe { (self.lib.send)(h, ptr, data.len() as c_int) };
         if n == -1 {
-            return Err(Self::read_last_error(self.lib));
+            let msg = Self::read_last_error(self.lib);
+            let status = if msg.contains("DELIVERY_UNKNOWN") {
+                WriteStatus::DeliveryUnknown
+            } else {
+                WriteStatus::NotSent
+            };
+            return Err(FfiWriteError {
+                status,
+                bytes_written: 0,
+                message: msg,
+            });
         }
-        Ok(n as usize)
+        Ok(n.max(0) as usize)
     }
 
     pub fn receive(&self, max_length: usize) -> Result<Vec<u8>, String> {

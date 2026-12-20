@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "lifo_order_case": {
+    "register_order": ["db", "cache", "http"],
+    "expected_execution_order": ["http", "cache", "db"]
+  },
+  "cooperative_timeout_case": {
+    "hook_timeout_ms": 60,
+    "blocking_hook_sleep_ms": 400,
+    "expect_cancel_signaled": true,
+    "expect_subsequent_hook_executed": true
+  },
+  "idempotent_and_post_shutdown_case": {
+    "execute_invocations": 2,
+    "expected_hook_run_count": 1,
+    "expect_post_shutdown_register_rejected": true
+  }
+}

@@ -21,6 +21,8 @@
 package wiretap
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"strings"
@@ -43,7 +45,13 @@ var (
 	// localService stores the canonical service ID of the current process.
 	localService atomic.Pointer[string]
 
-	// webHubURL stores the resolved http://host:port of web-interface.
+	// instanceID stores the unique per-process reporter identity (<service>@<host>:<pid>:<nonce>).
+	instanceID atomic.Pointer[string]
+
+	// bootNonce is a per-process random hex suffix distinguishing rapid restarts on the same PID.
+	bootNonce string
+
+	// webHubURL stores the resolved http(s)://host:port of web-interface.
 	webHubURL atomic.Pointer[string]
 
 	// authToken stores the optional M2M bearer token sent on WireTap ingest POSTs.
@@ -66,10 +74,41 @@ var (
 )
 
 func init() {
+	var nonceBytes [4]byte
+	_, _ = rand.Read(nonceBytes[:])
+	bootNonce = hex.EncodeToString(nonceBytes[:])
+
 	defaultSvc := "unknown_service"
 	localService.Store(&defaultSvc)
+	defaultInst := buildInstanceID(defaultSvc)
+	instanceID.Store(&defaultInst)
 	safesocket.SetTelemetryHook(handleSafeSocketEvent)
 	SetEnabled(true)
+}
+
+func buildInstanceID(serviceID string) string {
+	host, err := os.Hostname()
+	if err != nil || strings.TrimSpace(host) == "" {
+		host = "local"
+	}
+	return fmt.Sprintf("%s@%s:%d:%s", serviceID, strings.TrimSpace(host), os.Getpid(), bootNonce)
+}
+
+// SetInstanceID overrides the per-process WireTap instance identifier.
+func SetInstanceID(id string) {
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "" {
+		trimmed = buildInstanceID(GetLocalService())
+	}
+	instanceID.Store(&trimmed)
+}
+
+// GetInstanceID returns the unique per-process WireTap reporter identifier.
+func GetInstanceID() string {
+	if p := instanceID.Load(); p != nil && *p != "" {
+		return *p
+	}
+	return buildInstanceID(GetLocalService())
 }
 
 // SetAuthToken atomically configures the optional M2M Bearer token for WireTap hub ingestion.
@@ -130,7 +169,12 @@ func IsEnabled() bool {
 // SetLocalService atomically sets the canonical service identifier for this process.
 func SetLocalService(serviceName string) {
 	normalized := NormalizeServiceID(serviceName)
+	if normalized == "" {
+		normalized = "unknown_service"
+	}
 	localService.Store(&normalized)
+	nextInst := buildInstanceID(normalized)
+	instanceID.Store(&nextInst)
 }
 
 // GetLocalService atomically reads the canonical service identifier for this process.
@@ -170,9 +214,15 @@ func ConfigureFromConfig(serviceName string, appConfig *config.AppConfig) {
 		}
 	}
 
-	if webAddr, err := appConfig.GetListenAddr("web_interface"); err == nil && webAddr != "" {
-		url := "http://" + webAddr
-		webHubURL.Store(&url)
+	if customHub := strings.TrimSpace(appConfig.GetLocalString("wiretap_hub_url")); customHub != "" {
+		SetWebHubURL(customHub)
+	} else if webAddr, err := appConfig.GetListenAddr("web_interface"); err == nil && webAddr != "" {
+		trimmed := strings.TrimSpace(webAddr)
+		if strings.HasPrefix(strings.ToLower(trimmed), "http://") || strings.HasPrefix(strings.ToLower(trimmed), "https://") {
+			SetWebHubURL(trimmed)
+		} else {
+			SetWebHubURL("http://" + trimmed)
+		}
 	}
 
 	rawToken := strings.TrimSpace(appConfig.GetLocalString("wiretap_token"))
@@ -360,10 +410,8 @@ func RecordEventWithConnDelta(
 			edge.framing.Store(&fCopy)
 		}
 	} else {
-		if edgeCount.Load() >= MaxEdges {
-			if !evictOldestInactiveEdge() {
-				return
-			}
+		if !tryReserveEdgeSlot() {
+			return
 		}
 		fCopy := framing
 		newEdge := &atomicEdgeEntry{
@@ -374,11 +422,13 @@ func RecordEventWithConnDelta(
 		newEdge.framing.Store(&fCopy)
 		actual, loaded := edges.LoadOrStore(edgeKey, newEdge)
 		edge = actual.(*atomicEdgeEntry)
-		if !loaded {
-			edgeCount.Add(1)
-		} else if framing != "" && framing != "raw" {
-			fUpdate := framing
-			edge.framing.Store(&fUpdate)
+		if loaded {
+			// Another goroutine inserted edgeKey concurrently; release our reserved slot.
+			edgeCount.Add(-1)
+			if framing != "" && framing != "raw" {
+				fUpdate := framing
+				edge.framing.Store(&fUpdate)
+			}
 		}
 	}
 	if isExternal {

@@ -22,16 +22,54 @@ pub const DEFAULT_HOOK_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub type CleanupResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 pub type ShutdownFunc = Box<dyn Fn() -> Pin<Box<dyn Future<Output = CleanupResult> + Send>> + Send + Sync>;
+pub type CancelShutdownFunc =
+    Box<dyn Fn(CancelToken) -> Pin<Box<dyn Future<Output = CleanupResult> + Send>> + Send + Sync>;
+
+/// Cooperative cancellation token signaled when a cleanup hook exceeds `hook_timeout`.
+#[derive(Clone, Default)]
+pub struct CancelToken {
+    cancelled: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub async fn cancelled(&self) {
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.cancelled.load(Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
+}
 
 struct CleanupEntry {
     name: String,
-    func: ShutdownFunc,
+    func: CancelShutdownFunc,
 }
 
 pub struct LifecycleManager {
     cleanups: Arc<Mutex<Vec<CleanupEntry>>>,
     shutdown_notify: Arc<Notify>,
     shutdown_requested: Arc<AtomicBool>,
+    shutting_down: Arc<AtomicBool>,
     pub hook_timeout: Duration,
     logger: Arc<dyn Logger>,
 }
@@ -42,6 +80,7 @@ impl LifecycleManager {
             cleanups: Arc::new(Mutex::new(Vec::new())),
             shutdown_notify: Arc::new(Notify::new()),
             shutdown_requested: Arc::new(AtomicBool::new(false)),
+            shutting_down: Arc::new(AtomicBool::new(false)),
             hook_timeout: DEFAULT_HOOK_TIMEOUT,
             logger: ensure_safe_logger(logger),
         }
@@ -70,12 +109,31 @@ impl LifecycleManager {
         F: Fn() -> Fut + Send + Sync + 'static,
         Fut: Future<Output = CleanupResult> + Send + 'static,
     {
+        let _ = self.register_with_cancel(name, move |_tok| f());
+    }
+
+    /// Synchronously registers a cooperative cancellation-aware async cleanup hook.
+    /// Returns false and logs WARNING if shutdown has already started.
+    pub fn register_with_cancel<F, Fut>(&self, name: &str, f: F) -> bool
+    where
+        F: Fn(CancelToken) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = CleanupResult> + Send + 'static,
+    {
         if let Ok(mut guard) = self.cleanups.lock() {
+            if self.shutting_down.load(Ordering::SeqCst) {
+                self.logger.warning(&format!(
+                    "Lifecycle: Rejecting cleanup hook '{}' registered after shutdown started",
+                    name
+                ));
+                return false;
+            }
             guard.push(CleanupEntry {
                 name: name.to_string(),
-                func: Box::new(move || Box::pin(f())),
+                func: Box::new(move |tok| Box::pin(f(tok))),
             });
+            return true;
         }
+        false
     }
 
     /// Latches shutdown state atomically and wakes `wait()` (safe even before `wait()` starts).
@@ -127,28 +185,35 @@ impl LifecycleManager {
     pub async fn execute_cleanups(&self) {
         let mut hooks = {
             match self.cleanups.lock() {
-                Ok(mut guard) => std::mem::take(&mut *guard),
-                Err(_) => Vec::new(),
+                Ok(mut guard) => {
+                    if self.shutting_down.swap(true, Ordering::SeqCst) {
+                        return;
+                    }
+                    std::mem::take(&mut *guard)
+                }
+                Err(_) => return,
             }
         };
 
         // Execute cleanups in reverse order (LIFO) without holding the mutex across awaits
         while let Some(entry) = hooks.pop() {
             self.logger.info(&format!("Lifecycle: Running cleanup '{}'...", entry.name));
+            let token = CancelToken::new();
             if !self.hook_timeout.is_zero() {
-                match tokio::time::timeout(self.hook_timeout, (entry.func)()).await {
+                match tokio::time::timeout(self.hook_timeout, (entry.func)(token.clone())).await {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
                         self.logger.error(&format!("Lifecycle: Cleanup '{}' failed: {:?}", entry.name, e));
                     }
                     Err(_) => {
+                        token.cancel();
                         self.logger.error(&format!(
-                            "Lifecycle: Cleanup '{}' timed out after {:?}; advancing to remaining hooks",
+                            "Lifecycle: Cleanup '{}' timed out after {:?}; cancellation signaled, advancing to remaining hooks",
                             entry.name, self.hook_timeout
                         ));
                     }
                 }
-            } else if let Err(e) = (entry.func)().await {
+            } else if let Err(e) = (entry.func)(token).await {
                 self.logger.error(&format!("Lifecycle: Cleanup '{}' failed: {:?}", entry.name, e));
             }
         }

@@ -20,7 +20,8 @@ tags:
 - **Key Pattern**: **Shared Library / SDK**.
 
 ## 🛠 Technical Constraints
-- **Languages**: Multi-lang (Go, Python, Rust, C++).
+- **Languages**: Multi-lang (Go, Python, Rust, C++17, pure C11 `contracts.h`, VBA).
+- **Behavioral Conformance**: Shared `specs/ownership.yaml` single-owner boundaries and executable `specs/test-vectors/*.json` golden vectors verified across Go, Python, Rust, and C++17.
 - **Architecture Standard**: Adheres to the ecosystem-wide standards in `obsidian-brain/03-Tech-Stack`.
 
 ## 👥 Roles & Responsibilities

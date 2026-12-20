@@ -17,7 +17,9 @@
 
 use crate::conn_manager::errors::Error;
 use crate::conn_manager::manager::NetworkManager;
-use crate::conn_manager::safesock_ffi::{SafeSocketClientHandle, normalize_transport_profile};
+use crate::conn_manager::safesock_ffi::{
+    SafeSocketClientHandle, WriteStatus, normalize_transport_profile,
+};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,6 +35,7 @@ use tokio::time::sleep;
 #[derive(Debug)]
 pub struct TransportWriteError {
     pub bytes_written: usize,
+    pub delivery_unknown: bool,
     pub error: Error,
 }
 
@@ -64,15 +67,21 @@ impl TransportConn for SafeSocketTransportConn {
         let handle = self.handle.clone();
         let payload = data.to_vec();
         Box::pin(async move {
-            let res = tokio::task::spawn_blocking(move || handle.send(&payload)).await;
+            let res = tokio::task::spawn_blocking(move || handle.send_with_outcome(&payload)).await;
             match res {
                 Ok(Ok(n)) => Ok(n),
-                Ok(Err(msg)) => Err(TransportWriteError {
-                    bytes_written: 0,
-                    error: Error::WriteFailed(msg),
+                Ok(Err(ffi_err)) => Err(TransportWriteError {
+                    bytes_written: ffi_err.bytes_written,
+                    delivery_unknown: ffi_err.status == WriteStatus::DeliveryUnknown,
+                    error: if ffi_err.status == WriteStatus::DeliveryUnknown {
+                        Error::DeliveryUnknown(ffi_err.message)
+                    } else {
+                        Error::WriteFailed(ffi_err.message)
+                    },
                 }),
                 Err(join_err) => Err(TransportWriteError {
                     bytes_written: 0,
+                    delivery_unknown: false,
                     error: Error::WriteFailed(format!("SafeSocket send task failed: {}", join_err)),
                 }),
             }
@@ -128,6 +137,7 @@ impl TransportConn for RawTcpTransportConn {
             if self.closed.load(Ordering::Acquire) {
                 return Err(TransportWriteError {
                     bytes_written: 0,
+                    delivery_unknown: false,
                     error: Error::NoConnection("Raw TCP stream is closed".to_string()),
                 });
             }
@@ -135,6 +145,7 @@ impl TransportConn for RawTcpTransportConn {
             let Some(writer) = guard.as_mut() else {
                 return Err(TransportWriteError {
                     bytes_written: 0,
+                    delivery_unknown: false,
                     error: Error::NoConnection("Raw TCP stream is closed".to_string()),
                 });
             };
@@ -144,6 +155,7 @@ impl TransportConn for RawTcpTransportConn {
                     Ok(0) => {
                         return Err(TransportWriteError {
                             bytes_written: written,
+                            delivery_unknown: written > 0,
                             error: Error::Io(std::io::Error::new(
                                 std::io::ErrorKind::WriteZero,
                                 "failed to write whole buffer",
@@ -154,6 +166,7 @@ impl TransportConn for RawTcpTransportConn {
                     Err(e) => {
                         return Err(TransportWriteError {
                             bytes_written: written,
+                            delivery_unknown: written > 0,
                             error: Error::Io(e),
                         });
                     }
@@ -525,15 +538,15 @@ impl ManagedConnection {
             }
             Err(write_err) => {
                 self.emit_io_telemetry(&conn, "outbound", write_err.bytes_written, true);
-                if write_err.bytes_written > 0 {
+                if write_err.delivery_unknown || write_err.bytes_written > 0 {
                     self.nm.logger.error(&format!(
-                        "ManagedConnection: Partial write ({}/{} bytes) failed ({}). Closing corrupted stream without replay.",
+                        "ManagedConnection: Partial/uncertain write ({}/{} bytes) failed ({}). Closing stream without replay.",
                         write_err.bytes_written,
                         data.len(),
                         write_err.error
                     ));
                     self.invalidate_conn(&conn);
-                    return Err(Error::WriteFailed(format!(
+                    return Err(Error::DeliveryUnknown(format!(
                         "partial write ({}/{} bytes) cannot safely auto-retry: {}",
                         write_err.bytes_written,
                         data.len(),

@@ -30,6 +30,13 @@ import (
 
 // BootstrapServiceSafe initializes AppConfig and Universal Logger without calling os.Exit.
 // Returns an error if configuration loading fails.
+//
+// CLI Flag Ownership Contract:
+//   - Preferred single-parser pattern: declare service-specific flags via specificFlags
+//     (read back from appConfig.Args.Extra) so microservice-toolbox owns CLI parsing alone.
+//   - Stdlib compatibility pattern: services declaring flags on Go's flag.CommandLine MUST
+//     call flag.Parse() before invoking BootstrapService/BootstrapServiceSafe; ParseCLIArgsE
+//     mirrors those flags as read-only typed shadow flags without re-mutating flag.CommandLine.
 func BootstrapServiceSafe(serviceName string, specificFlags ...string) (*toolbox_config.AppConfig, unilog_interfaces.Logger, error) {
 	profile := "standalone"
 	loggerProfile := "standard"

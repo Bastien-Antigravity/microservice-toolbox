@@ -12,8 +12,11 @@ The `microservice-toolbox` enforces a unified data standard for the business log
 - **Rust**: Parity implementation in `src/business/models.rs`.
 - **C++**: Parity implementation in `Models.hpp`.
 
-### Integration Matrix (`run_tests.sh`)
-The matrix validates that any language can produce data that any other language can consume, using both **JSON** and **MessagePack** formats.
+### Integration Matrix (`run_tests.sh` & `transport_echo_test.sh`)
+The suite validates cross-language parity across three layers:
+1. **Serialization Matrix (`run_tests.sh`, 32/32)**: Every ordered pair across **Go, Python, Rust, and C++17** using both **JSON** and **MessagePack** formats.
+2. **YAML Environment Expansion Parity (`expansion_check`)**: Verifies identical `${VAR:default}` resolution across languages.
+3. **Live `SafeSocket` & WireTap Transport Echo (`transport_echo_test.sh`, 4/4)**: Boots a live Go `SafeSocket` echo server and exercises Go, Python, Rust, and C++17 `ManagedConnection` clients (`REQUIRE_SAFESOCKET=true` or `CI=true` fails fast if `libsafesocket` is unavailable).
 
 **Validated Models:**
 - **MarketEvent**: L1/L2 Market Data envelope.
@@ -21,11 +24,12 @@ The matrix validates that any language can produce data that any other language 
 - **Signal**: Strategy generated signals.
 
 ## Running the Matrix
-Ensure all language environments are set up and the Go bridge is compiled:
+Ensure all language environments are set up and the Go shared libraries (`libdistconf`, `libsafesocket`) are compiled:
 
 ```bash
-chmod +x run_tests.sh
+chmod +x run_tests.sh transport_echo_test.sh
 ./run_tests.sh
+REQUIRE_SAFESOCKET=true ./transport_echo_test.sh
 ```
 
 Success is mandatory for all Pull Requests. The matrix verifies the **Mirroring Mandate** at the wire-protocol level.

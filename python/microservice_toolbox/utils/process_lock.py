@@ -17,7 +17,7 @@ KEY PARAMETERS:
 """
 
 from os import (
-    O_RDWR as osO_RDWR,
+    O_RDWR as osORdwr,
     close as osClose,
     getpid as osGetpid,
     kill as osKill,
@@ -90,18 +90,18 @@ class ProcessLock:
                 self.lock_file.truncate(0)
                 self.lock_file.write(str(osGetpid()))
                 self.lock_file.flush()
-            except Exception:
-                # Failing to write the PID is not fatal, but we keep the lock
-                pass
+            except OSError as exc:
+                sysStderr.write(f"ProcessLock : unable to write PID to {self.lock_path}: {exc}\n")
 
             return True
 
-        except Exception:
+        except OSError as exc:
+            sysStderr.write(f"ProcessLock : acquire error for {self.lock_path}: {exc}\n")
             if self.lock_file:
                 try:
                     self.lock_file.close()
-                except Exception:
-                    pass
+                except OSError as close_err:
+                    sysStderr.write(f"ProcessLock : close error after failed acquire: {close_err}\n")
                 self.lock_file = None
             return False
 
@@ -117,14 +117,16 @@ class ProcessLock:
                 else:
                     fcntlFlock(self.lock_file, fcntlLOCK_UN)
                 self.lock_file.close()
-            except Exception:
-                pass
+            except OSError as exc:
+                sysStderr.write(f"ProcessLock : unlock/close notice for {self.lock_path}: {exc}\n")
             finally:
                 self.lock_file = None
                 try:
                     osUnlink(self.lock_path)
-                except Exception:
+                except FileNotFoundError:  # safe:ignore — lock file already removed by peer teardown
                     pass
+                except OSError as unlink_err:
+                    sysStderr.write(f"ProcessLock : unlink notice for {self.lock_path}: {unlink_err}\n")
 
     def __enter__(self) -> "ProcessLock":
         if not self.acquire():
@@ -182,17 +184,17 @@ def is_process_running(service_name: str) -> typeOptional[dict]:
 
     pid = None
     try:
-        with open(lock_path, "r") as f:
+        with open(lock_path, "r", encoding="utf-8") as f:
             content = f.read().strip()
             if content.isdigit():
                 pid = int(content)
-    except Exception:
-        pass
+    except OSError as exc:
+        sysStderr.write(f"ProcessLock : failed reading PID from {lock_path}: {exc}\n")
 
     # Non-destructive lock acquisition test (does not truncate or unlink)
     lock_held = False
     try:
-        fd = osOpen(lock_path, osO_RDWR)
+        fd = osOpen(lock_path, osORdwr)
         try:
             if osName == "nt":
                 msvcrtLocking(fd, msvcrtLK_NBLCK, 1)
@@ -213,8 +215,10 @@ def is_process_running(service_name: str) -> typeOptional[dict]:
             if not is_pid_alive(pid):
                 try:
                     osUnlink(lock_path)
-                except Exception:
+                except FileNotFoundError:  # safe:ignore — stale lock already removed concurrently
                     pass
+                except OSError as exc:
+                    sysStderr.write(f"ProcessLock : failed cleaning stale lock {lock_path}: {exc}\n")
         return None
 
     # Lock is genuinely held by a running process

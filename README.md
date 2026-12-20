@@ -28,12 +28,13 @@ The `microservice-toolbox` provides common operational patterns for the Bastien-
 
 ## Core Features
 
-### 1. Smart Configuration Loader
+### 1. Smart Configuration Loader & Explicit `ConfigMode`
 Implements the fleet's single authoritative configuration contract (wrapping `distributed-config` via `distributed_config.NewE` in Go and `libdistconf` FFI across Python/Rust/C++/VBA, with zero silent hardcoded capability fallbacks and strict cold-path `(IP, Port)` uniqueness enforcement — Go delegates `ValidateUniquePorts()` directly to `distributed-config`, while Python/Rust/C++ combine `libdistconf` validation with post-CLI `validate_unique_ports` checks):
-1.  **Command Line Overrides** (`--key`, `--host`, `--port`, `--grpc_host`, `--grpc_port`, `--conf`): Highest priority on native hosts; network flags are suppressed inside containers (`DOCKER_ENV=true`) by the **CLI Docker Guard**.
-2.  **Explicit Config Path Overrides** (`CONFIG_PATH`, `SHARED_CONFIG_PATH`): Direct file or directory pointer to the authoritative YAML profile (fails fast if an explicit `CONFIG_PATH` does not exist).
-3.  **Local YAML Static Profile & `${VAR:default}` Expansion** (`<profile>.yaml` / `standalone.yaml`): Authoritative source for static `common`, `capabilities`, and non-shared `local:` settings (re-applied over static sections via `applyFileOverride` in non-standalone modes), with OS environment variable expansion (`${VAR:default}`, `BASTIEN_PRIVATE_KEY_PATH`).
-4.  **Remote `config-server` Dynamic `LiveConfig` Sync (Atomic RCU)**: For `test`, `staging`, and `production`, `distributed-config` connects to `config-server` (`GET_SYNC` + `Watch()`) and atomically updates the lock-free `LiveConfig` snapshot and service registry without overwriting non-shared `local:` settings.
+1.  **Command Line Overrides** (`--name`, `--host`, `--port`, `--grpc_host`, `--grpc_port`, `--conf`, `--log_level`, `--key`, `--profile`/`-p`, `--config_mode`): Highest priority on native hosts; network flags are suppressed inside containers (`DOCKER_ENV=true`) by the **CLI Docker Guard**. In Go, prefer single-parser registration via `BootstrapService(serviceName, specificFlags...)` (`appConfig.Args.Extra`); services using stdlib `flag.CommandLine` MUST call `flag.Parse()` before `BootstrapService` (mirrored as read-only typed shadow flags preserving defaults, 1-char shorthands, and type-collision checks).
+2.  **Explicit `ConfigMode` & Observable `ConfigStatus`**: Supports `LOCAL_ONLY` (disables remote sync), `REMOTE_OPTIONAL` (starts degraded if `config-server` is offline), and `REMOTE_REQUIRED` (fails fast at boot if remote sync fails), inspected via `Status()` / `get_status()` / `status()` / `GetStatus()` (`ConfigStatus` + `RemoteSyncState`: `CONNECTED`, `DEGRADED`, `DISABLED`).
+3.  **Explicit Config Path Overrides** (`CONFIG_PATH`, `SHARED_CONFIG_PATH`): Direct file or directory pointer to the authoritative YAML profile (fails fast if an explicit `CONFIG_PATH` does not exist).
+4.  **Local YAML Static Profile & `${VAR:default}` Expansion** (`<profile>.yaml` / `standalone.yaml`): Authoritative source for static `common`, `capabilities`, and non-shared `local:` settings (re-applied over static sections via `applyFileOverride` in non-standalone modes), with OS environment variable expansion (`${VAR:default}`, `BASTIEN_PRIVATE_KEY_PATH`).
+5.  **Remote `config-server` Dynamic `LiveConfig` Sync (Atomic RCU)**: For `test`, `staging`, and `production`, `distributed-config` connects to `config-server` (`GET_SYNC` + `Watch()`) and atomically updates the lock-free `LiveConfig` snapshot and service registry without overwriting non-shared `local:` settings.
 
 > [!NOTE]
 > **Static vs. Dynamic Precedence**: Local `<profile>.yaml` (or explicit `CONFIG_PATH`) is authoritative for static `common`/`capabilities`/`local:` sections across all profiles, while `config-server` continuously governs the dynamic `LiveConfig` key/value snapshot via atomic RCU pointer swaps.
@@ -64,16 +65,24 @@ Centralized NATS connection factories and configuration schemas to eliminate boi
 ### 6. Declarative `ServiceSpec` & Authoritative Exchange Contracts (`spec` & `contracts`)
 Unified OpenMFE service registration and microservice-owned Exchange Contract descriptors published to `web-interface` (`POST /api/v1/register`) and exposed over HTTP (`GET /api/v1/contracts`) — never hand-rolled in microservices or fabricated in `web-interface`:
 - **Auto-Enrichment via `BuildSpecFromConfig` / `PublishWithLifecycle`**: Automatically validates required metadata fail-fast and derives `URL` (from `rest_addr`/`listen_addr`), `%s` port interpolation in `Framing`, `DataStructure` (`version` via `appConfig.GetVersion()`, `capability`, `ports`, `node`), `NavRoute`, `Canvas`, and `Health` directly from `AppConfig`.
-- **Typed Contract Model**: `ExchangeContract`, `ContractPeer`, `ContractOperation`, and `ContractsEnvelope` (`reliable`, `exhaustive`, `generatedAt` UTC, `contracts[]`).
-- **Built-In Schema & Route Extractors**: Built-in extractors for raw `.proto` IDLs (`ExtractProtoTextOperations` / `extract_proto_operations`), Cap'n Proto wire specs (`ExtractCapnpOperations` / `extract_capnp_operations`), compiled `protoreflect` descriptors (`RenderProtoIDL` in Go), live FastAPI routes (`extract_fastapi_operations` in Python), plus `DisplayAddress`, `ResolveContractPort`, and `NewContractsEnvelope`.
+- **Typed Contract Model**: `ExchangeContract`, `ContractPeer`, `ContractOperation`, `EnvelopeOptions`, and `ContractsEnvelope` (`reliable`, `exhaustive` explicitly configurable via `NewContractsEnvelopeWithOptions`, `generatedAt` UTC, `contracts[]`).
+- **Built-In Schema & Route Extractors**: Built-in comment-safe extractors for raw `.proto` IDLs (`ExtractProtoTextOperations` / `extract_proto_operations`), Cap'n Proto wire specs (`ExtractCapnpOperations` / `extract_capnp_operations`), compiled `protoreflect` descriptors (`ExtractProtoDescriptorOperations` / `RenderProtoIDL` in Go), live FastAPI routes (`extract_fastapi_operations` in Python), plus `DisplayAddress`, `ResolveContractPort`, and `NewContractsEnvelope`.
 - **Polyglot Support**: Go (`go/pkg/spec`), Python (`microservice_toolbox.contracts` / `spec`), Rust (`rust/src/spec.rs` + `rust/src/lib.rs::contracts`), C++17 (`cpp/include/microservice_toolbox/spec/contracts.hpp` & `spec.hpp`), and pure C11/C99 (`cpp/include/microservice_toolbox/spec/contracts.h`).
 
 ### 7. Real-Time Transport WireTap (`wiretap`)
 Switchable, low-overhead real-time inter-service connection and segregated channel telemetry across **SafeSocket TCP**, **gRPC**, **NATS**, **HTTP REST**, and **External Gateways/MCP Clients** in **Go, Python, Rust, and C++17**:
-- **Atomic Fast-Off & Per-Language Synchronization**: Controlled via `common.wiretap_enabled` (or `local.wiretap_enabled`) in `AppConfig` (`SetEnabled(bool)` / `set_enabled(bool)`) with zero-lock fast-off across all languages: lock-free `sync.Map` + atomics in Go, read-mostly `RwLock`/`shared_mutex` + cache-padded atomic counters in Rust and C++, and a thread-safe `threading.Lock` store in Python.
-- **Per-Reporter Aggregation & Bounded Cardinality**: Tracks per-edge logical sub-channels (`safesocket:lifecycle`, `safesocket:frame`, `RegisterService`, `mcp:tool:*`, NATS subjects) with hard cardinality caps (`MaxEdges = 512`, `MaxChannelsPerEdge = 128` + `_overflow` bucket) and instance-keyed `MergeRemotePayload` aggregation with TTL expiry, accurate `ActiveConns == 0` tracking, and service-restart counter handling.
+- **Atomic Fast-Off & Per-Language Synchronization**: Controlled via `common.wiretap_enabled` (or `local.wiretap_enabled`) in `AppConfig` (`SetEnabled(bool)` / `set_enabled(bool)`) with zero-lock fast-off across all languages: `sync.Map` + atomic CAS edge-slot reservation in Go, read-mostly `RwLock`/`shared_mutex` + cache-padded atomic counters in Rust and C++, and a thread-safe `threading.Lock` store in Python.
+- **Instance Identity, Bounded Cardinality & `ReporterHealth`**: Separates logical `service_id` from per-process `instance_id` (`<service>@<host>:<pid>:<boot_nonce>`), tracks per-edge logical sub-channels (`safesocket:lifecycle`, `safesocket:frame`, `RegisterService`, `mcp:tool:*`, NATS subjects) with hard caps (`MaxEdges = 512`, `MaxChannelsPerEdge = 128` + `_overflow`, `MaxReporters = 256` oldest-eviction), accurate `ActiveConns == 0` / restart handling, and `ReporterHealth` diagnostics (`last_success_ms`, `last_error_ms`, `dropped_reports`, `last_latency_ms`).
 - **UTF-8 256-Byte Payload Cap & Secret Redaction**: `SanitizePayloadSummary` automatically redacts `ENC(...)` blocks (`ENC([REDACTED])`), `Bearer` tokens, and credential key-value pairs (`password=`, `secret=`, `api_key=`, `token=`), truncating strictly at UTF-8 codepoint boundaries to at most 256 bytes (`...`).
-- **Zero-Touch Mesh Integration**: Automatically initialized by `BootstrapService` (Go) and `init_microservice` (Python), or configured via `ConfigureFromConfig` / `configure_from_config` in C++ and Rust, streaming `EdgeReport` snapshots to `web-interface` (`/api/v1/system/wiretap/ingest`) with optional M2M Bearer authentication.
+- **Zero-Touch Mesh Integration & HTTPS Reporting**: Automatically initialized by `BootstrapService` (Go) and `init_microservice` (Python), or configured via `ConfigureFromConfig` / `configure_from_config` in C++ and Rust, streaming `EdgeReport` snapshots to `web-interface` (`/api/v1/system/wiretap/ingest`) with optional M2M Bearer authentication and HTTPS support across Go (`net/http`), Python (`urllib`), Rust (`rustls`), and C++ (optional `libcurl`).
+
+### 8. Authoritative `SafeSocket` Connection Manager & Cooperative Lifecycle (`conn_manager`, `lifecycle`)
+- **Unified `SafeSocket` Transport & 3-State Write Outcome (`SafeSocket_SendEx`)**: Go, Python, Rust (`safesock_ffi.rs`), and C++ (`SafeSocketBridge.hpp`) all default to the authoritative `SafeSocket` framed TCP/mTLS transport (with `LocalTLSConfig` propagation, post-jitter backoff clamped `<= max_delay`, and 3-state write classification: `OK`, `NOT_SENT` safe inline reconnect/retry, and `DELIVERY_UNKNOWN` closing the socket with **zero automatic replay**).
+- **Cooperative `LifecycleManager` Shutdown**: Standardized `10s` per-hook timeout, idempotent `ExecuteCleanups()`, post-shutdown hook rejection, and native cancellation tokens (`TryRegisterContext` in Go, `register_with_cancel` in Python/Rust, `RegisterWithCancel` in C++17).
+
+### 9. Shared Behavioral Specifications (`specs/`) & Modular Packaging
+- **Single-Owner Map & Executable Golden Vectors**: [`specs/ownership.yaml`](specs/ownership.yaml) defines one authoritative owner per concern (`safe-socket`, `distributed-config`, `universal-logger`, `microservice-toolbox`, official client SDKs), and [`specs/test-vectors/`](specs/test-vectors/) runs identical JSON conformance vectors across Go, Python, Rust, and C++17.
+- **Lean Opt-In Packaging**: Python base install (`pip install ./python`) requires only `pyyaml` and `cryptography` (with lazy `msgpack` in `[serialization]` and optional `[grpc]`, `[messaging]`, `[ecosystem]`, `[all]`); Rust defaults to `default = ["core", "observability"]` with opt-in `transport`, `messaging`, `business`, `teleremote`, `notification`, and `full` features.
 
 ---
 
@@ -166,15 +175,15 @@ This repository uses a comprehensive, cross-language test suite to ensure archit
 ### Running Unit Tests
 - **All Languages (Root)**: `make test`
 - **Go**: `go test -count=1 -v -race ./go/...`
-- **Python**: `cd python && pytest -v`
-- **Rust**: `cd rust && cargo test`
-- **C++**: `make -C cpp test && make -C cpp clean`
+- **Python**: `pip install -e "./python[all]" && cd python && pytest -v tests`
+- **Rust**: `cd rust && cargo test --locked && cargo test --features full --locked`
+- **C++ (Authoritative CMake + CTest — 7/7 suites)**: `cd cpp && cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel && ctest --test-dir build --output-on-failure` (or `make -C cpp test && make -C cpp clean`)
 
 ### Integration Tests
-Cross-language compatibility (e.g., Go -> Python serialization) is validated via the integration runner:
+Cross-language serialization compatibility (`32/32` Go/Python/Rust/C++ × JSON/MsgPack) and live 4-language `SafeSocket` + WireTap transport echo (`4/4` Go/Python/Rust/C++17) are validated via:
 ```bash
-chmod +x integration/run_tests.sh
 ./integration/run_tests.sh
+REQUIRE_SAFESOCKET=true ./integration/transport_echo_test.sh
 ```
 
 ### CI/CD

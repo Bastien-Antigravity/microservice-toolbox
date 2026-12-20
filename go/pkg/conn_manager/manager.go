@@ -168,6 +168,9 @@ func (nm *NetworkManager) GetNextDelay(attempt int) time.Duration {
 	if jitter > 0 {
 		jitterVal := rand.Float64() * jitter * delay
 		delay += jitterVal
+		if delay > float64(maxDelay) {
+			delay = float64(maxDelay)
+		}
 	}
 
 	return time.Duration(delay)

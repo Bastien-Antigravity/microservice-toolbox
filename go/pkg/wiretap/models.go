@@ -58,11 +58,23 @@ type EdgeReport struct {
 }
 
 // IngestPayload is the wire format posted by microservices to web-interface.
+// Reporter preserves logical service_id compatibility for legacy consumers, while
+// ServiceID and InstanceID explicitly separate logical service identity from process identity.
 type IngestPayload struct {
-	Reporter  string       `json:"reporter"`
-	Timestamp string       `json:"timestamp"`
-	Enabled   bool         `json:"enabled"`
-	Edges     []EdgeReport `json:"edges"`
+	Reporter   string       `json:"reporter"`
+	ServiceID  string       `json:"service_id,omitempty"`
+	InstanceID string       `json:"instance_id,omitempty"`
+	Timestamp  string       `json:"timestamp"`
+	Enabled    bool         `json:"enabled"`
+	Edges      []EdgeReport `json:"edges"`
+}
+
+// ReporterHealth exposes observable metrics for the background WireTap reporter.
+type ReporterHealth struct {
+	LastSuccessMs  int64  `json:"last_success_ms"`
+	LastErrorMs    int64  `json:"last_error_ms"`
+	DroppedReports uint64 `json:"dropped_reports"`
+	LastLatencyMs  int64  `json:"last_latency_ms"`
 }
 
 // IngestResponse is returned by web-interface to synchronize the global toggle state.
@@ -108,6 +120,8 @@ const (
 	MaxPayloadSummaryBytes = 256
 	// MaxEdges caps local tracked edges to prevent unbounded memory growth.
 	MaxEdges = 512
+	// MaxReporters caps unique remote reporting process instances retained in memory.
+	MaxReporters = 256
 	// MaxChannelsPerEdge caps distinct segregated channels per edge before routing to OverflowChannelName.
 	MaxChannelsPerEdge = 128
 	// OverflowChannelName aggregates metrics once an edge reaches MaxChannelsPerEdge.
