@@ -36,22 +36,25 @@ from time import sleep as timeSleep
 from typing import Any as typeAny, Dict as typeDict, Optional as typeOptional, Union as typeUnion
 from urllib.request import Request as urlRequest, urlopen as urlOpen
 
-from microservice_toolbox.contracts import ExchangeContract
 from microservice_toolbox.spec_builder import (
-    _extract_port,
-    _extract_public_ip,
-    _is_docker_internal_host,
-    _resolve_capability_str,
-    build_spec_from_config,
-    resolve_mfe_url,
+    build_spec_from_config as microserviceToolboxSpecBuilderBuildSpecFromConfig,
+    resolve_mfe_url as microserviceToolboxSpecBuilderResolveMfeUrl,
 )
 from microservice_toolbox.spec_models import (
-    CanvasSpec,
-    DependencySpec,
-    HealthSpec,
-    ProtocolSpec,
-    ServiceSpec,
+    CanvasSpec as microserviceToolboxSpecModelsCanvasSpec,
+    DependencySpec as microserviceToolboxSpecModelsDependencySpec,
+    HealthSpec as microserviceToolboxSpecModelsHealthSpec,
+    ProtocolSpec as microserviceToolboxSpecModelsProtocolSpec,
+    ServiceSpec as microserviceToolboxSpecModelsServiceSpec,
 )
+
+build_spec_from_config = microserviceToolboxSpecBuilderBuildSpecFromConfig
+resolve_mfe_url = microserviceToolboxSpecBuilderResolveMfeUrl
+CanvasSpec = microserviceToolboxSpecModelsCanvasSpec
+DependencySpec = microserviceToolboxSpecModelsDependencySpec
+HealthSpec = microserviceToolboxSpecModelsHealthSpec
+ProtocolSpec = microserviceToolboxSpecModelsProtocolSpec
+ServiceSpec = microserviceToolboxSpecModelsServiceSpec
 
 
 # -----------------------------------------------------------------------------------------------
@@ -211,8 +214,9 @@ def _background_publisher(
             active_web_addr = app_config.get_listen_addr("web_interface")
             if active_web_addr:
                 reg_url = f"http://{active_web_addr}/api/v1/register"
-        except Exception:
-            pass
+        except Exception as exc:
+            if logger and hasattr(logger, "debug"):
+                logger.debug(f"spec._background_publisher: Keeping previous web_interface URL ({exc})")
 
         registered = False
         try:
@@ -352,13 +356,15 @@ def publish_with_lifecycle(
         if hasattr(lm, "register") and callable(lm.register):
             try:
                 lm.register(f"OpenMFEPublisher_{capability}", stop_event.set)
-            except Exception:
-                pass
+            except Exception as exc:
+                if logger and hasattr(logger, "warning"):
+                    logger.warning(f"spec.publish_with_lifecycle: failed to register shutdown hook: {exc}")
         elif hasattr(lm, "add_shutdown_hook") and callable(lm.add_shutdown_hook):
             try:
                 lm.add_shutdown_hook(stop_event.set)
-            except Exception:
-                pass
+            except Exception as exc:
+                if logger and hasattr(logger, "warning"):
+                    logger.warning(f"spec.publish_with_lifecycle: failed to add shutdown hook: {exc}")
 
     t = thThread(
         target=_background_publisher,

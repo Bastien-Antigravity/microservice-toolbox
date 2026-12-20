@@ -26,6 +26,7 @@ graph TD
 ```
 
 - **Local Overrides namespace (local:)**: Enables developers to declare sandbox-specific variables that are never synchronized or checked in to the remote configuration server.
+- **Explicit `ConfigMode` & Observable `ConfigStatus`**: Supports `LOCAL_ONLY`, `REMOTE_OPTIONAL`, and `REMOTE_REQUIRED` (`--config_mode`) with explicit readiness introspection via `Status()` / `get_status()` / `status()` / `GetStatus()` (`RemoteSyncState`: `CONNECTED`, `DEGRADED`, `DISABLED`).
 - **Universal Override Policy**: The local file override acts as an authoritative, unconditional override across all profiles (including production and staging environments) to ensure absolute alignment.
 - **UnmarshalLocal Mapping & LocalTLSConfig**: Maps raw local sections directly into native structures in Go, Python, Rust, and C++, and resolves `local.tls` via `GetLocalTLSConfig` (`cert_file`, `key_file`, `ca_file`, `verify_client`).
 
@@ -97,8 +98,8 @@ func SerializeMarketEvent(evt business.MarketEvent) ([]byte, error) {
 The `conn_manager` provides polyglot connection resilience (Go, Python, Rust, C++) with automatic reconnection, backoff, and error reporting.
 
 #### Unified NetworkManager & AppConfig Integration
-- **Unified Constructor**: Initialized via `NewNetworkManager(appConfig, logger)` (Go), `new_network_manager(app_config, logger)` (Python), `NetworkManager::New(app_config, logger)` (C++), and `new_network_manager(app_config, logger)` (Rust).
-- **Automated Capability Resolution**: `ConnectCapability(capabilityName, mode)` resolves downstream target coordinates from `AppConfig` and binds dynamic self-healing directly to the connection.
+- **Unified Constructor**: Initialized via `NewNetworkManager(appConfig, logger)` (Go), `new_network_manager(app_config, logger)` (Python), `NetworkManager::New(app_config, logger)` (C++), and `NetworkManager::new_with_config(app_config, logger)` (Rust).
+- **Automated Capability Resolution**: `ConnectCapability(capabilityName, mode)` resolves downstream target coordinates from `AppConfig` and binds dynamic self-healing directly to the connection. All 4 languages default to the authoritative `SafeSocket` framed TCP/mTLS transport (`libsafesocket` C ABI `SafeSocket_SendEx` in Python, Rust, and C++).
 
 #### Lock-Free Atomic Endpoint Pointer Architecture
 - **Immutable Precalculated `Endpoint`**: Target coordinates (`IP`, `Port`, `PublicIP`, `Profile`, and `Address`) are encapsulated into an immutable `Endpoint` pointer structure constructed once on the cold path.
@@ -117,10 +118,11 @@ The `conn_manager` provides polyglot connection resilience (Go, Python, Rust, C+
 #### Retry Strategies & Polyglot Parity
 - **Infinite Retries (`max_retries = -1`)**: Used for critical self-healing. Reconnection loops run indefinitely, blocking the connection/writing tasks until the dependency recovers. **This is a design requirement, not a bug.**
 - **Finite Retries (`max_retries > 0`)**: Standard strategies terminate reconnection attempts after the limit is reached and return a `MaxRetriesReached` error.
+- **Bounded Backoff Jitter Ceiling**: Across all 4 SDKs, `GetNextDelay` clamps post-jitter delays strictly `<= max_delay` (verified by `specs/test-vectors/transport_retry.json`).
 
 #### Best Practices
 1. **Asynchronous Handshake**: Use `NonBlocking` mode to prevent microservice startup from hanging when downstream dependencies are offline.
-2. **Synchronous Write Alert**: Synchronous calls to `Write`/`Send` trigger immediate inline reconnection upon failure. To prevent business logic from blocking during outages, wrap writes in buffered queues or handle reconnection events.
+2. **3-State Write Outcome (`SafeSocket_SendEx`)**: Synchronous `Write`/`Send` calls distinguish `OK` (entire frame sent), `NOT_SENT` (`0` wire bytes transmitted — safe to close, reconnect inline, and retry once), and `DELIVERY_UNKNOWN` (`>0` wire bytes transmitted before error — immediately closes/invalidates the socket and returns `ErrDeliveryUnknown` / `DeliveryUnknownError` with **zero automatic replay** to prevent duplicate non-idempotent mutations or frame corruption). Wrap writes in buffered queues if business logic must never block during reconnects.
 
 ## Quality & Alignment Observations
 

@@ -19,7 +19,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 
 	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/utils"
@@ -29,23 +28,13 @@ import (
 // -ldflags="-X 'github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/version.BuildVersion=$(VERSION)'"
 var BuildVersion string
 
-var (
-	cachedVersion atomic.Pointer[string]
-	resolveMutex  sync.Mutex
-)
+var cachedVersion atomic.Pointer[string]
 
 // -----------------------------------------------------------------------------
 
 // Get returns the cached semantic version of the running microservice.
-// It resolves the version on first call, caches the result, and panics fail-fast if unresolved.
+// It resolves the version on first call, caches the result lock-free, and panics fail-fast if unresolved.
 func Get() string {
-	if ptr := cachedVersion.Load(); ptr != nil {
-		return *ptr
-	}
-
-	resolveMutex.Lock()
-	defer resolveMutex.Unlock()
-
 	if ptr := cachedVersion.Load(); ptr != nil {
 		return *ptr
 	}
@@ -130,8 +119,6 @@ func Set(v string) {
 
 // Reset clears the cached version so the next Get() will re-resolve. Primarily for testing.
 func Reset() {
-	resolveMutex.Lock()
-	defer resolveMutex.Unlock()
 	cachedVersion.Store(nil)
 }
 

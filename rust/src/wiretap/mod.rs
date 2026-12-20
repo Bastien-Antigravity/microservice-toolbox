@@ -16,19 +16,21 @@
 
 use crate::config::loader::AppConfig;
 use chrono::SecondsFormat;
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Once, OnceLock, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub mod models;
 pub use models::{
     AtomicChannelEntry, AtomicEdgeEntry, ChannelMetric, DEFAULT_REPORTER_TTL_MS, EdgeReport,
     IngestPayload, IngestResponse, MAX_CHANNELS_PER_EDGE, MAX_EDGES, MAX_PAYLOAD_SUMMARY_BYTES,
-    OVERFLOW_CHANNEL_NAME, sanitize_payload_summary,
+    MAX_REPORTERS, OVERFLOW_CHANNEL_NAME, ReporterHealth, sanitize_payload_summary,
 };
 
 // -----------------------------------------------------------------------------
@@ -38,6 +40,62 @@ pub use models::{
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static REPORTER_ONCE: Once = Once::new();
 static REPORTER_TTL_MS: AtomicI64 = AtomicI64::new(DEFAULT_REPORTER_TTL_MS);
+static REPORTER_LAST_SUCCESS_MS: AtomicI64 = AtomicI64::new(0);
+static REPORTER_LAST_ERROR_MS: AtomicI64 = AtomicI64::new(0);
+static REPORTER_DROPPED_REPORTS: AtomicU64 = AtomicU64::new(0);
+static REPORTER_LAST_LATENCY_MS: AtomicI64 = AtomicI64::new(0);
+
+pub fn reporter_health() -> ReporterHealth {
+    ReporterHealth {
+        last_success_ms: REPORTER_LAST_SUCCESS_MS.load(Ordering::Relaxed),
+        last_error_ms: REPORTER_LAST_ERROR_MS.load(Ordering::Relaxed),
+        dropped_reports: REPORTER_DROPPED_REPORTS.load(Ordering::Relaxed),
+        last_latency_ms: REPORTER_LAST_LATENCY_MS.load(Ordering::Relaxed),
+    }
+}
+
+fn boot_nonce() -> &'static str {
+    static NONCE: OnceLock<String> = OnceLock::new();
+    NONCE.get_or_init(|| format!("{:08x}", rand::random::<u32>()))
+}
+
+fn build_instance_id(service_id: &str) -> String {
+    let host = std::env::var("HOSTNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "local".to_string());
+    format!("{}@{}:{}:{}", service_id, host.trim(), std::process::id(), boot_nonce())
+}
+
+fn get_instance_id_lock() -> &'static RwLock<String> {
+    static INST_ID: OnceLock<RwLock<String>> = OnceLock::new();
+    INST_ID.get_or_init(|| RwLock::new(build_instance_id("unknown_service")))
+}
+
+pub fn set_instance_id(id: &str) {
+    let trimmed = id.trim();
+    let val = if trimmed.is_empty() {
+        build_instance_id(&get_local_service())
+    } else {
+        trimmed.to_string()
+    };
+    if let Ok(mut lock) = get_instance_id_lock().write() {
+        *lock = val;
+    }
+}
+
+pub fn get_instance_id() -> String {
+    get_instance_id_lock()
+        .read()
+        .map(|l| {
+            if l.is_empty() {
+                build_instance_id(&get_local_service())
+            } else {
+                l.clone()
+            }
+        })
+        .unwrap_or_else(|_| build_instance_id(&get_local_service()))
+}
 
 struct RemoteReporterState {
     last_seen_ms: i64,
@@ -117,12 +175,16 @@ fn get_local_service_lock() -> &'static RwLock<String> {
 
 pub fn set_local_service_name(service_name: &str) {
     let norm = normalize_service_id(service_name);
+    let effective = if norm.is_empty() {
+        "unknown_service".to_string()
+    } else {
+        norm
+    };
     if let Ok(mut lock) = get_local_service_lock().write() {
-        *lock = if norm.is_empty() {
-            "unknown_service".to_string()
-        } else {
-            norm
-        };
+        *lock = effective.clone();
+    }
+    if let Ok(mut lock) = get_instance_id_lock().write() {
+        *lock = build_instance_id(&effective);
     }
 }
 
@@ -190,9 +252,21 @@ pub fn configure_from_config(service_name: &str, app_config: &AppConfig) {
     let initial_enabled = raw_enabled.is_empty() || raw_enabled.eq_ignore_ascii_case("true");
     set_enabled(initial_enabled);
 
-    if let Ok(web_addr) = app_config.get_listen_addr("web_interface") {
-        if !web_addr.trim().is_empty() {
-            set_web_hub_url(&format!("http://{}", web_addr.trim()));
+    let custom_hub = app_config
+        .get_local("wiretap_hub_url")
+        .map(yaml_scalar_to_string)
+        .filter(|s| !s.is_empty());
+    if let Some(hub) = custom_hub {
+        set_web_hub_url(&hub);
+    } else if let Ok(web_addr) = app_config.get_listen_addr("web_interface") {
+        let trimmed = web_addr.trim();
+        if !trimmed.is_empty() {
+            let low = trimmed.to_ascii_lowercase();
+            if low.starts_with("http://") || low.starts_with("https://") {
+                set_web_hub_url(trimmed);
+            } else {
+                set_web_hub_url(&format!("http://{}", trimmed));
+            }
         }
     }
 
@@ -227,20 +301,80 @@ pub fn configure_from_config(service_name: &str, app_config: &AppConfig) {
     }
 }
 
+fn build_https_client_config() -> Option<Arc<ClientConfig>> {
+    static TLS_CFG: OnceLock<Option<Arc<ClientConfig>>> = OnceLock::new();
+    TLS_CFG
+        .get_or_init(|| {
+            let mut roots = RootCertStore::empty();
+            let native = rustls_native_certs::load_native_certs();
+            for cert in native.certs {
+                let _ = roots.add(cert);
+            }
+            let ca_candidates = [
+                std::env::var("BASTIEN_TLS_CA_FILE").ok(),
+                std::env::var("BASTIEN_TLS_DIR")
+                    .ok()
+                    .map(|d| format!("{}/ca.crt", d.trim_end_matches('/'))),
+            ];
+            for cand in ca_candidates.into_iter().flatten() {
+                if let Ok(file) = std::fs::File::open(cand.trim()) {
+                    let mut reader = BufReader::new(file);
+                    for cert in rustls_pemfile::certs(&mut reader).flatten() {
+                        let _ = roots.add(cert);
+                    }
+                }
+            }
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let cfg = ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .ok()?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            Some(Arc::new(cfg))
+        })
+        .clone()
+}
+
 fn post_ingest_once(hub_url: &str, body_json: &str) -> Option<IngestResponse> {
     let trimmed = hub_url.trim().trim_end_matches('/');
-    if trimmed.to_ascii_lowercase().starts_with("https://") {
-        // Explicit security policy: refuse silent HTTPS -> plaintext TCP downgrade.
-        return None;
-    }
-    let rest = trimmed.strip_prefix("http://").unwrap_or(trimmed);
-    let (host_port, base_path) = match rest.find('/') {
+    let low = trimmed.to_ascii_lowercase();
+    let is_https = low.starts_with("https://");
+    let rest = if is_https {
+        &trimmed[8..]
+    } else if low.starts_with("http://") {
+        &trimmed[7..]
+    } else {
+        trimmed
+    };
+    let (host_port_raw, base_path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, ""),
     };
-    if host_port.is_empty() {
+    if host_port_raw.is_empty() {
         return None;
     }
+
+    let (host_only, connect_addr) = if host_port_raw.starts_with('[') {
+        if let Some(end_b) = host_port_raw.find(']') {
+            let h = &host_port_raw[1..end_b];
+            let has_port = host_port_raw[end_b + 1..].starts_with(':');
+            let addr = if has_port {
+                host_port_raw.to_string()
+            } else {
+                format!("{}:{}", host_port_raw, if is_https { 443 } else { 80 })
+            };
+            (h.to_string(), addr)
+        } else {
+            return None;
+        }
+    } else if let Some((h, _p)) = host_port_raw.rsplit_once(':') {
+        (h.to_string(), host_port_raw.to_string())
+    } else {
+        (
+            host_port_raw.to_string(),
+            format!("{}:{}", host_port_raw, if is_https { 443 } else { 80 }),
+        )
+    };
 
     let path = format!("{}/api/v1/system/wiretap/ingest", base_path.trim_end_matches('/'));
     let auth_tok = get_auth_token();
@@ -252,20 +386,31 @@ fn post_ingest_once(hub_url: &str, body_json: &str) -> Option<IngestResponse> {
     let request = format!(
         "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nX-Bastien-Service: {}\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
         path,
-        host_port,
+        host_port_raw,
         get_local_service(),
         auth_hdr,
         body_json.len(),
         body_json
     );
 
-    let mut stream = TcpStream::connect(host_port).ok()?;
+    let mut stream = TcpStream::connect(&connect_addr).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(1500)));
-    stream.write_all(request.as_bytes()).ok()?;
 
     let mut raw_resp = String::new();
-    let _ = stream.read_to_string(&mut raw_resp);
+    if is_https {
+        let tls_cfg = build_https_client_config()?;
+        let server_name = ServerName::try_from(host_only).ok()?;
+        let conn = ClientConnection::new(tls_cfg, server_name).ok()?;
+        let mut tls_stream = StreamOwned::new(conn, stream);
+        tls_stream.write_all(request.as_bytes()).ok()?;
+        tls_stream.flush().ok()?;
+        let _ = tls_stream.read_to_string(&mut raw_resp);
+    } else {
+        stream.write_all(request.as_bytes()).ok()?;
+        let _ = stream.read_to_string(&mut raw_resp);
+    }
+
     let body_start = raw_resp.find("\r\n\r\n").map(|i| i + 4)?;
     serde_json::from_str::<IngestResponse>(raw_resp[body_start..].trim()).ok()
 }
@@ -283,19 +428,35 @@ fn reporter_loop() {
         } else {
             Vec::new()
         };
+        let svc_id = get_local_service();
         let payload = IngestPayload {
-            reporter: get_local_service(),
+            reporter: svc_id.clone(),
+            service_id: Some(svc_id),
+            instance_id: Some(get_instance_id()),
             timestamp: chrono::Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
             enabled: is_enabled(),
             edges: current_edges,
         };
 
+        let start = Instant::now();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
         if let Ok(body_json) = serde_json::to_string(&payload) {
             if let Some(resp) = post_ingest_once(&hub, &body_json) {
+                REPORTER_LAST_LATENCY_MS.store(start.elapsed().as_millis() as i64, Ordering::Relaxed);
+                REPORTER_LAST_SUCCESS_MS.store(now_ms, Ordering::Relaxed);
                 if !resp.status.is_empty() && resp.enabled != is_enabled() {
                     set_enabled(resp.enabled);
                 }
+            } else {
+                REPORTER_DROPPED_REPORTS.fetch_add(1, Ordering::Relaxed);
+                REPORTER_LAST_ERROR_MS.store(now_ms, Ordering::Relaxed);
             }
+        } else {
+            REPORTER_DROPPED_REPORTS.fetch_add(1, Ordering::Relaxed);
+            REPORTER_LAST_ERROR_MS.store(now_ms, Ordering::Relaxed);
         }
     }
 }
@@ -807,31 +968,62 @@ fn normalize_remote_edges(incoming: &[EdgeReport], now_ms: i64) -> Vec<EdgeRepor
 }
 
 /// Replaces the authoritative snapshot for a single reporting process instance.
+/// Keys by unique instance_id (falling back to service_id / reporter) and enforces MAX_REPORTERS.
 pub fn merge_remote_payload(payload: IngestPayload) {
     if !is_enabled() {
         return;
     }
-    let reporter = {
-        let norm = normalize_service_id(&payload.reporter);
-        if norm.is_empty() {
-            "_legacy_remote".to_string()
-        } else {
-            norm
-        }
-    };
+    let logical_service = payload
+        .service_id
+        .as_deref()
+        .map(normalize_service_id)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| normalize_service_id(&payload.reporter));
+
+    let instance_key = payload
+        .instance_id
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if !logical_service.is_empty() {
+                logical_service.clone()
+            } else {
+                "_legacy_remote".to_string()
+            }
+        });
+
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    let normalized = normalize_remote_edges(&payload.edges, now_ms);
+
+    let mut edges_in = payload.edges;
+    if !logical_service.is_empty() {
+        for e in &mut edges_in {
+            if e.source.trim().is_empty() {
+                e.source = logical_service.clone();
+            }
+        }
+    }
+    let normalized = normalize_remote_edges(&edges_in, now_ms);
     let ttl_ms = REPORTER_TTL_MS.load(Ordering::Relaxed);
 
     if let Ok(mut remotes) = get_remote_reporters().write() {
         if ttl_ms > 0 {
             remotes.retain(|_, st| now_ms - st.last_seen_ms <= ttl_ms);
         }
+        if !remotes.contains_key(&instance_key) && remotes.len() >= MAX_REPORTERS {
+            if let Some(oldest_key) = remotes
+                .iter()
+                .min_by_key(|(_, st)| st.last_seen_ms)
+                .map(|(k, _)| k.clone())
+            {
+                remotes.remove(&oldest_key);
+            }
+        }
         remotes.insert(
-            reporter,
+            instance_key,
             RemoteReporterState {
                 last_seen_ms: now_ms,
                 edges: normalized,

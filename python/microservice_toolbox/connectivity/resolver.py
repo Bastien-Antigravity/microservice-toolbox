@@ -15,7 +15,7 @@ KEY PARAMETERS:
 
 from os import getenv as osGetenv
 from socket import (
-    AF_INET as socketAF_INET,
+    AF_INET as socketAfInet,
     getaddrinfo as socketGetAddrInfo,
     gethostname as socketGetHostName,
 )
@@ -90,13 +90,15 @@ class Resolver:
         Finds the first non-loopback IPv4 address for the local host without hardcoded probe IPs.
         """
         try:
-            infos = socketGetAddrInfo(socketGetHostName(), None, socketAF_INET)
+            infos = socketGetAddrInfo(socketGetHostName(), None, socketAfInet)
             for info in infos:
                 ip = info[4][0]
                 if ip and not self.is_loopback(ip):
                     return ip
-        except OSError:
-            pass
+        except OSError as exc:
+            raise RuntimeError(
+                "{0} : no primary network interface found ({1})".format(self.Name, exc)
+            ) from exc
         raise RuntimeError("{0} : no primary network interface found".format(self.Name))
 
 

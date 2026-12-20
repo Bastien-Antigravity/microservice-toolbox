@@ -1,0 +1,73 @@
+# Authoritative Component Ownership Map for Bastien-Antigravity Polyglot SDK
+# Machine-validated by microservice-toolbox conformance tests (zero prose drift).
+schema_version: 1
+architecture: standards-first-thin-adapter
+
+responsibilities:
+  tcp_framing_tls_handshake:
+    owner: safe-socket
+    toolbox_role: thin_adapter
+    layer: 2
+    forbidden_duplication:
+      - raw_tcp_framing_in_conn_manager
+      - custom_tls_handshake_in_toolbox
+  reliable_udp_delivery:
+    owner: safe-socket
+    toolbox_role: thin_adapter
+    layer: 2
+    forbidden_duplication:
+      - tcp_reconnection_in_safe_socket_udp_layer
+  connection_retry_policy:
+    owner: microservice-toolbox
+    toolbox_role: authoritative_owner
+    layer: 3
+    forbidden_duplication:
+      - per_service_reconnect_loops
+  config_resolution_live_sync:
+    owner: distributed-config
+    toolbox_role: thin_adapter
+    layer: 2
+    forbidden_duplication:
+      - silent_production_local_fallback_when_remote_required
+  secret_encryption:
+    owner: distributed-config
+    toolbox_role: thin_adapter
+    layer: 2
+    forbidden_duplication:
+      - custom_rsa_oaep_crypto_per_service
+  logging_backend:
+    owner: universal-logger
+    toolbox_role: thin_adapter
+    layer: 2
+    forbidden_duplication:
+      - custom_log_sink_engines_in_toolbox
+  lifecycle_shutdown:
+    owner: microservice-toolbox
+    toolbox_role: authoritative_owner
+    layer: 3
+    forbidden_duplication:
+      - raw_signal_notify_in_microservices
+  wiretap_telemetry:
+    owner: microservice-toolbox
+    toolbox_role: authoritative_owner
+    layer: 3
+    forbidden_duplication:
+      - bespoke_wiretap_http_shippers
+  service_spec_contracts:
+    owner: microservice-toolbox
+    toolbox_role: authoritative_owner
+    layer: 3
+    forbidden_duplication:
+      - bespoke_register_retry_loops
+  nats_messaging:
+    owner: official-client-sdk
+    toolbox_role: optional_extension
+    layer: 4
+    forbidden_duplication:
+      - custom_nats_wire_protocol
+  serialization:
+    owner: official-client-sdk
+    toolbox_role: optional_extension
+    layer: 4
+    forbidden_duplication:
+      - custom_json_or_msgpack_encoders

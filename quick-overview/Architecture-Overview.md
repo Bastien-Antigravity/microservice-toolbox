@@ -33,10 +33,10 @@ graph TD
     end
 
     subgraph Cross-Language FFI Bridging
-        PythonSDK[Python SDK] -- ctypes --> GoCore
-        RustSDK[Rust SDK] -- cargo/linkage --> GoCore
-        CPPSDK[C++ SDK] -- static/dynamic bind --> GoCore
-        VBASDK[VBA Module] -- DLL import --> GoCore
+        PythonSDK[Python SDK] -- "ctypes (libdistconf, libsafesocket, libnotif, libunilog)" --> GoCore
+        RustSDK[Rust SDK] -- "dlopen / cargo linkage" --> GoCore
+        CPPSDK[C++ SDK] -- "dlopen / shared lib bind" --> GoCore
+        VBASDK[VBA Module] -- "DLL import" --> GoCore
     end
 
     subgraph Data Standards
@@ -53,7 +53,7 @@ The toolbox consolidates shared infrastructure into reusable polyglot modules so
 2. **Versioning (`version` via `AppConfig.GetVersion()`)**: Dedicated `AppConfig` method resolving `VERSION.txt` strictly (fail-fast if absent; zero `"0.0.1"` fallbacks or runtime env overrides).
 3. **Secret Management**: Standardized on-demand RSA decryption via `libdistconf`; secrets remain encrypted as `ENC(...)` in memory.
 4. **Connectivity & Lifecycle (`connectivity`, `conn_manager`, `lifecycle`, `network`)**: Config-verbatim `Resolver`, infinite-retry `conn_manager`, LIFO `LifecycleManager`, and gRPC server builders.
-5. **Declarative Specs, Contracts & WireTap (`spec`, `wiretap`)**: Auto-enriched OpenMFE `ServiceSpec` registration, `ExchangeContract`/IDL extractors (including pure C11 `contracts.h`), and lock-free `WireTap` telemetry.
+5. **Declarative Specs, Contracts & WireTap (`spec`, `wiretap`, `specs/`)**: Auto-enriched OpenMFE `ServiceSpec` registration, `ExchangeContract`/IDL extractors (`EnvelopeOptions`, `ExtractProtoDescriptorOperations`, pure C11 `contracts.h`), atomic fast-off `WireTap` telemetry (with `service_id`/`instance_id`, `MaxReporters = 256`, `ReporterHealth`, HTTPS), and shared executable golden vectors (`specs/ownership.yaml`, `specs/test-vectors/*.json`).
 6. **Direct Alerts, Bot Control & Messaging (`notification`, `teleremote`, `messaging`, `business`, `serializers`)**: Multi-channel `notif-server` client, Telegram menu streams, NATS connectors, canonical domain models, and JSON/MsgPack serializers.
 
 ## Repository Anatomy
@@ -76,17 +76,18 @@ microservice-toolbox/
 │   ├── teleremote/       # TeleRemote bi-di gRPC client
 │   ├── utils/            # Logger, TUI helpers
 │   ├── version/          # Internal VERSION.txt engine backing AppConfig.GetVersion()
-│   └── wiretap/          # Lock-free real-time transport telemetry aggregator
+│   └── wiretap/          # Atomic fast-off real-time transport telemetry aggregator
 ├── python/               # Python SDK (incl. contracts.py, spec.py, wiretap.py)
-├── rust/                 # Rust SDK (incl. spec.rs, contracts re-export, wiretap)
+├── rust/                 # Rust SDK (incl. spec/, contracts re-export, wiretap, safesock_ffi)
 ├── cpp/                  # C++17 header SDK & pure C11 spec/contracts.h
 ├── vba/                  # COM-compatible Excel modules (AppConfig, NotificationClient)
+├── specs/                # ownership.yaml & 4-language executable JSON golden test vectors
 ├── schemas/              # Unified Cap'n Proto definitions
-└── integration/          # Multi-language matrix verification suite
+└── integration/          # Multi-language serialization (32/32) & SafeSocket echo (4/4) suite
 ```
 
 ## Language Bridging Strategy
-To prevent logic drift and ensure security alignment, non-Go implementations interact with the Go reference implementation via a high-performance **CGO Bridge** (`libdistconf`).
+To prevent logic drift and ensure security alignment, non-Go implementations interact with the authoritative Go infrastructure engines via validated **CGO Shared Libraries** (`libdistconf` for configuration/RSA decryption, `libsafesocket` for framed TCP/mTLS transport & `SafeSocket_SendEx`, `libnotif` for direct gRPC alerts, and `libunilog` for structured logging).
 
 - **FFI Memory Mirroring (Full Sync)**: To eliminate FFI latency, Python, Rust, and C++ implement a "Full Sync" pattern where the entire Go-managed configuration is mirrored locally in memory at startup.
 - **Single Cryptographic Boundary**: Complex logic like RSA decryption remains centralized in the Go core.

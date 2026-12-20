@@ -18,14 +18,14 @@ KEY PARAMETERS:
 - mcp_url: SSE endpoint URL for obsidian_rag migration.
 """
 
-from json import dump as jsonDump, loads as jsonLoads
+from json import JSONDecodeError as jsonDecodeError, dump as jsonDump, loads as jsonLoads
 from os.path import (
     basename as osPathBasename,
     dirname as osPathDirname,
-    exists as osPathExists,
     isdir as osPathIsDir,
 )
 from re import compile as reCompile, search as reSearch, sub as reSub
+from sys import stderr as sysStderr
 
 # -----------------------------------------------------------------------------------------------
 
@@ -37,7 +37,10 @@ def safe_load_and_repair_json(filepath: str, label: str, mcp_url=None) -> dict:
     to avoid wiping custom user preferences (like files.exclude).
     Also migrates any obsidian_rag stdio command configuration to SSE URL.
     """
-    if not osPathExists(filepath):
+    try:
+        with open(filepath, "r", encoding="utf-8") as f:
+            content = f.read()
+    except FileNotFoundError:
         if mcp_url:
             parent_dir = osPathDirname(filepath)
             if parent_dir and osPathIsDir(parent_dir):
@@ -52,17 +55,13 @@ def safe_load_and_repair_json(filepath: str, label: str, mcp_url=None) -> dict:
                 try:
                     with open(filepath, "w", encoding="utf-8") as f:
                         jsonDump(initial_data, f, indent=2, ensure_ascii=False)
-                    print(f"✅ Initialized new MCP configuration at {label}")
+                    sysStderr.write(f"mcp_ai_config : Initialized new MCP configuration at {label}\n")
                     return initial_data
-                except Exception:
-                    pass
+                except OSError as init_err:
+                    sysStderr.write(f"mcp_ai_config : Failed to initialize {label}: {init_err}\n")
         return {}
-
-    try:
-        with open(filepath, "r", encoding="utf-8") as f:
-            content = f.read()
-    except Exception as e:
-        print(f"⚠️ Error reading {label}: {e}")
+    except OSError as e:
+        sysStderr.write(f"mcp_ai_config : Error reading {label}: {e}\n")
         return {}
 
     data = None
@@ -71,11 +70,11 @@ def safe_load_and_repair_json(filepath: str, label: str, mcp_url=None) -> dict:
     # 1. Try strict JSON parse first
     try:
         data = jsonLoads(content)
-    except Exception:
-        pass
+    except jsonDecodeError as parse_err:
+        sysStderr.write(f"mcp_ai_config : Strict JSON parse failed for {label}: {parse_err}\n")
 
     if data is None:
-        print(f"⚠️ Corruption detected in {label}. Attempting non-destructive repair...")
+        sysStderr.write(f"mcp_ai_config : Corruption detected in {label}. Attempting non-destructive repair...\n")
         repaired = True
 
         # 2. Save raw corrupted file as backup for user troubleshooting
@@ -83,9 +82,9 @@ def safe_load_and_repair_json(filepath: str, label: str, mcp_url=None) -> dict:
             bak_err_path = filepath + ".err"
             with open(bak_err_path, "w", encoding="utf-8") as f:
                 f.write(content)
-            print(f"📦 Saved raw corrupted file to {osPathBasename(bak_err_path)}")
-        except Exception:
-            pass
+            sysStderr.write(f"mcp_ai_config : Saved raw corrupted file to {osPathBasename(bak_err_path)}\n")
+        except OSError as bak_err:
+            sysStderr.write(f"mcp_ai_config : Could not write backup for {label}: {bak_err}\n")
 
         # 3. Clean up the known source of corruption: the mcpServers key.
         cleaned = content
@@ -123,8 +122,8 @@ def safe_load_and_repair_json(filepath: str, label: str, mcp_url=None) -> dict:
                 else:
                     # Fallback to replacing standard non-brace patterns
                     cleaned = reSub(r'"mcpServers"\s*:\s*[a-zA-Z0-9_{}]+', '"mcpServers": {}', cleaned)
-        except Exception:
-            pass
+        except Exception as clean_err:
+            sysStderr.write(f"mcp_ai_config : Regex sanitization notice for {label}: {clean_err}\n")
 
         # 4. Clean up trailing commas
         cleaned = reSub(r',\s*([}\]])', r'\1', cleaned)
@@ -132,9 +131,9 @@ def safe_load_and_repair_json(filepath: str, label: str, mcp_url=None) -> dict:
         # 5. Try parsing the cleaned content
         try:
             data = jsonLoads(cleaned)
-            print(f"✅ Successfully repaired {label} non-destructively.")
-        except Exception as e_repair:
-            print(f"❌ Non-destructive repair failed for {label}: {e_repair}")
+            sysStderr.write(f"mcp_ai_config : Successfully repaired {label} non-destructively.\n")
+        except jsonDecodeError as e_repair:
+            sysStderr.write(f"mcp_ai_config : Non-destructive repair failed for {label}: {e_repair}\n")
 
         # 6. Fallback: try to extract and preserve files.exclude if present
         if data is None:
@@ -144,16 +143,16 @@ def safe_load_and_repair_json(filepath: str, label: str, mcp_url=None) -> dict:
                     exclude_str = match.group(1)
                     exclude_str = reSub(r',\s*([}\]])', r'\1', exclude_str)
                     exclude_dict = jsonLoads(exclude_str)
-                    print(f"🛡️ Recovered files.exclude from corrupted {label}.")
+                    sysStderr.write(f"mcp_ai_config : Recovered files.exclude from corrupted {label}.\n")
                     data = {
                         "files.exclude": exclude_dict,
                         "mcpServers": {}
                     }
-            except Exception:
-                pass
+            except (jsonDecodeError, ValueError) as exc_err:
+                sysStderr.write(f"mcp_ai_config : Could not recover files.exclude for {label}: {exc_err}\n")
 
     if data is None:
-        print(f"⚠️ Reverting to clean default for {label}.")
+        sysStderr.write(f"mcp_ai_config : Reverting to clean default for {label}.\n")
         data = {}
         repaired = True
 
@@ -188,9 +187,8 @@ def safe_load_and_repair_json(filepath: str, label: str, mcp_url=None) -> dict:
         try:
             with open(filepath, "w", encoding="utf-8") as f:
                 jsonDump(data, f, indent=2, ensure_ascii=False)
-            print(f"💾 Wrote updated and repaired configuration to {label}")
-        except Exception:
-            # Catch permissions/IO errors for protected files silently
-            pass
+            sysStderr.write(f"mcp_ai_config : Wrote updated and repaired configuration to {label}\n")
+        except OSError as write_err:
+            sysStderr.write(f"mcp_ai_config : Could not write repaired configuration to {label}: {write_err}\n")
 
     return data

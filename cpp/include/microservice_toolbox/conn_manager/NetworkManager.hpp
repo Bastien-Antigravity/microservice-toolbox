@@ -99,6 +99,9 @@ public:
             thread_local std::mt19937 rng(std::random_device{}());
             std::uniform_real_distribution<double> dist(0, jitter * delay);
             delay += dist(rng);
+            if (delay > max_delay.count()) {
+                delay = max_delay.count();
+            }
         }
 
         return std::chrono::milliseconds(static_cast<long long>(delay));

@@ -116,6 +116,17 @@ public:
         try {
             sock->send(data);
             EmitIoTelemetry("outbound", data.size(), false);
+        } catch (const DeliveryUnknownError& e) {
+            EmitIoTelemetry("outbound", static_cast<size_t>(e.bytes_written()), true);
+            if (nm_ && nm_->logger) {
+                nm_->logger->Error(
+                    "ManagedConnection: DELIVERY_UNKNOWN after partial write (" +
+                    std::to_string(e.bytes_written()) + " bytes). Closing stream without replay: " +
+                    std::string(e.what())
+                );
+            }
+            InvalidateSocket(sock);
+            throw;
         } catch (const std::exception& e) {
             EmitIoTelemetry("outbound", 0, true);
             if (closed_.load(std::memory_order_acquire)) return;

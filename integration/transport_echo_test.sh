@@ -19,6 +19,10 @@ for candidate in \
 done
 
 if [ -z "$SAFESOCK_LIB" ]; then
+    if [ "${CI:-false}" = "true" ] || [ "${REQUIRE_SAFESOCKET:-false}" = "true" ]; then
+        echo "ERROR: libsafesocket shared library not found and required in CI/strict mode!" >&2
+        exit 1
+    fi
     echo ">>> [SKIP] libsafesocket shared library not found; skipping live SafeSocket transport echo matrix."
     exit 0
 fi
@@ -71,7 +75,7 @@ echo "  [2/4] Python ManagedConnection -> SafeSocket server (:$PORT)"
 PYTHONPATH="python:$ROOT_DIR/../safe-socket/safesock/python:${PYTHONPATH:-}" python3 ./integration/echo_client.py "$PORT"
 
 echo "  [3/4] Rust ManagedConnection -> SafeSocket server (:$PORT)"
-cargo run --quiet --manifest-path rust/Cargo.toml --bin transport_echo -- "$PORT"
+cargo run --quiet --manifest-path rust/Cargo.toml --features transport --bin transport_echo -- "$PORT"
 
 if [ -f "$DISTCONF_DIR/libdistconf.h" ]; then
     echo "  [4/4] C++17 ManagedConnection -> SafeSocket server (:$PORT)"

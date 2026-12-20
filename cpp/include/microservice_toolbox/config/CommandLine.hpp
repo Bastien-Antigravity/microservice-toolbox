@@ -30,6 +30,7 @@ struct CLIArgs {
   std::string log_level;
   std::string key;
   std::string profile;
+  std::string config_mode;
   std::map<std::string, std::string> extras;
 };
 
@@ -92,6 +93,8 @@ public:
       if (parse_str("--key", args.key))
         continue;
       if (parse_str("--profile", args.profile) || parse_str("-p", args.profile))
+        continue;
+      if (parse_str("--config_mode", args.config_mode) || parse_str("--config-mode", args.config_mode))
         continue;
 
       // Check specific flags

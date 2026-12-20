@@ -18,13 +18,17 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"flag"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	distconf "github.com/Bastien-Antigravity/distributed-config"
 	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/connectivity"
 	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/logger"
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -730,6 +734,20 @@ func TestAppConfig_FailFastOverridesAndInvalidCLI(t *testing.T) {
 	assert.Contains(t, err.Error(), "failed to parse YAML override")
 }
 
+type repeatableTagFlag []string
+
+func (r *repeatableTagFlag) String() string {
+	return strings.Join(*r, ",")
+}
+
+func (r *repeatableTagFlag) Set(val string) error {
+	if val == "INVALID" {
+		return fmt.Errorf("rejected tag %q", val)
+	}
+	*r = append(*r, val)
+	return nil
+}
+
 func TestAppConfig_StdlibCommandLineFlagsAndSingleDashCompatibility(t *testing.T) {
 	tmpDir := t.TempDir()
 	validPath := filepath.Join(tmpDir, "standalone.yaml")
@@ -739,23 +757,43 @@ func TestAppConfig_StdlibCommandLineFlagsAndSingleDashCompatibility(t *testing.T
 	origCmdLine := flag.CommandLine
 	defer func() { flag.CommandLine = origCmdLine }()
 
-	testFS := flag.NewFlagSet("watchdog-agent", flag.ContinueOnError)
-	testFS.Bool("build", true, "Automatically build binaries on startup")
-	testFS.String("mode", "", "Operational mode")
-	testFS.Bool("https", false, "Enable HTTPS mode")
-	testFS.String("profile", "standalone", "Configuration profile")
-	flag.CommandLine = testFS
-
 	oldArgs := os.Args
 	defer func() { os.Args = oldArgs }()
 
-	// 1. Exact local startup invocation: watchdog-agent -build=false --profile standalone
-	os.Args = []string{"watchdog-agent", "-build=false", "--profile", "standalone"}
+	// 1. Reproduce real watchdog-agent startup sequence: flag.CommandLine.Parse() -> LoadConfig()
+	testFS := flag.NewFlagSet("watchdog-agent", flag.ContinueOnError)
+	buildFlag := testFS.Bool("build", true, "Automatically build binaries on startup")
+	modeFlag := testFS.String("mode", "", "Operational mode")
+	httpsFlag := testFS.Bool("https", false, "Enable HTTPS mode")
+	timeoutFlag := testFS.Duration("timeout", 5*time.Second, "Request timeout")
+	workersFlag := testFS.Int("workers", 2, "Worker count")
+	verboseFlag := testFS.Bool("v", false, "Verbose logging")
+	profileFlag := testFS.String("profile", "standalone", "Configuration profile")
+	flag.CommandLine = testFS
+
+	os.Args = []string{
+		"watchdog-agent",
+		"-build=false",
+		"-https",
+		"-mode", "supervisor",
+		"-timeout=3s",
+		"-workers", "6",
+		"-v",
+		"--profile", "standalone",
+	}
+	require.NoError(t, flag.CommandLine.Parse(os.Args[1:]))
 	ac, err := LoadConfig("production", nil)
 	require.NoError(t, err)
+	assert.False(t, *buildFlag, "stdlib buildFlag must receive false")
+	assert.Equal(t, "supervisor", *modeFlag, "stdlib modeFlag must receive supervisor")
+	assert.True(t, *httpsFlag, "stdlib httpsFlag must receive true")
+	assert.Equal(t, 3*time.Second, *timeoutFlag, "stdlib timeoutFlag must receive 3s")
+	assert.Equal(t, 6, *workersFlag, "stdlib workersFlag must receive 6")
+	assert.True(t, *verboseFlag, "stdlib 1-char verboseFlag must receive true")
+	assert.Equal(t, "standalone", *profileFlag)
 	assert.Equal(t, "standalone", ac.Profile)
 
-	// 2. Single-dash boolean + value + profile= syntax (web-interface / watchdog-agent)
+	// 2. Single-dash profile= syntax (web-interface / watchdog-agent)
 	os.Args = []string{"watchdog-agent", "-https", "-mode", "supervisor", "-profile=standalone"}
 	ac, err = LoadConfig("production", nil)
 	require.NoError(t, err)
@@ -772,4 +810,92 @@ func TestAppConfig_StdlibCommandLineFlagsAndSingleDashCompatibility(t *testing.T
 	_, err = LoadConfig("standalone", nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid CLI arguments")
+}
+
+func TestAppConfig_StdlibFlagTypesShorthandsAndCollisionFailFast(t *testing.T) {
+	tmpDir := t.TempDir()
+	validPath := filepath.Join(tmpDir, "standalone.yaml")
+	require.NoError(t, os.WriteFile(validPath, []byte("common:\n  name: cli-guard-svc\n"), 0644))
+	t.Setenv("CONFIG_PATH", validPath)
+
+	origCmdLine := flag.CommandLine
+	defer func() { flag.CommandLine = origCmdLine }()
+
+	oldArgs := os.Args
+	defer func() { os.Args = oldArgs }()
+
+	// 1. Preserve non-bool types, real defaults, 1-char shorthands, and zero custom flag double-mutation
+	testFS := flag.NewFlagSet("cli-guard-svc", flag.ContinueOnError)
+	testFS.Bool("build", true, "Build toggle")
+	testFS.Duration("timeout", 5*time.Second, "Timeout")
+	testFS.Int("workers", 2, "Workers")
+	testFS.Bool("v", true, "Verbose")
+	testFS.Int("n", 1, "Count")
+	var tags repeatableTagFlag
+	testFS.Var(&tags, "tag", "Repeatable tag")
+	flag.CommandLine = testFS
+
+	// Verify shadow FlagSet preserves real DefValue metadata
+	probeFS := pflag.NewFlagSet("probe", pflag.ContinueOnError)
+	require.NoError(t, registerStdlibFlags(probeFS))
+	require.NotNil(t, probeFS.Lookup("build"))
+	assert.Equal(t, "true", probeFS.Lookup("build").DefValue)
+	require.NotNil(t, probeFS.Lookup("timeout"))
+	assert.Equal(t, "5s", probeFS.Lookup("timeout").DefValue)
+	assert.Equal(t, "duration", probeFS.Lookup("timeout").Value.Type())
+	require.NotNil(t, probeFS.ShorthandLookup("v"))
+	require.NotNil(t, probeFS.ShorthandLookup("n"))
+
+	// Invalid non-boolean stdlib flag values must fail fast even before flag.Parse
+	os.Args = []string{"cli-guard-svc", "-timeout=not-a-duration"}
+	_, err := LoadConfig("standalone", nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid CLI arguments")
+
+	os.Args = []string{"cli-guard-svc", "-workers=not-an-int"}
+	_, err = LoadConfig("standalone", nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid CLI arguments")
+
+	// Single-char flags (-v, -v=false, -n 4, -n=4, -p=standalone) succeed; invalid/unknown fail fast
+	os.Args = []string{"cli-guard-svc", "-v=false", "-n", "4", "-p=standalone"}
+	ac, err := LoadConfig("production", nil)
+	require.NoError(t, err)
+	assert.Equal(t, "standalone", ac.Profile)
+
+	os.Args = []string{"cli-guard-svc", "-v", "-n=8"}
+	_, err = LoadConfig("standalone", nil)
+	require.NoError(t, err)
+
+	os.Args = []string{"cli-guard-svc", "-v=notabool"}
+	_, err = LoadConfig("standalone", nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid CLI arguments")
+
+	os.Args = []string{"cli-guard-svc", "-z"}
+	_, err = LoadConfig("standalone", nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid CLI arguments")
+
+	// Custom flag.Value: real startup parse + LoadConfig must NOT invoke Set() twice
+	os.Args = []string{"cli-guard-svc", "-tag", "alpha"}
+	require.NoError(t, flag.CommandLine.Parse(os.Args[1:]))
+	_, err = LoadConfig("standalone", nil)
+	require.NoError(t, err)
+	assert.Equal(t, repeatableTagFlag{"alpha"}, tags, "ParseCLIArgsE must not double-mutate custom flag.Value")
+
+	// Invalid custom flag.Value must fail fast via detached clone validation
+	os.Args = []string{"cli-guard-svc", "-tag=INVALID"}
+	_, err = LoadConfig("standalone", nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid CLI arguments")
+
+	// 2. Type-incompatible collision with reserved toolbox flag (--port is int) must fail fast
+	conflictFS := flag.NewFlagSet("conflict-svc", flag.ContinueOnError)
+	conflictFS.Bool("port", false, "Conflicting bool port flag")
+	flag.CommandLine = conflictFS
+	os.Args = []string{"conflict-svc"}
+	_, err = LoadConfig("standalone", nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "conflicts with reserved toolbox flag")
 }

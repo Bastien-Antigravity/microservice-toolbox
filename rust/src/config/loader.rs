@@ -40,11 +40,86 @@ fn get_reg_cb() -> &'static Mutex<Option<CbBox>> {
     REG_CB.get_or_init(|| Mutex::new(None))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigMode {
+    LocalOnly,
+    RemoteOptional,
+    RemoteRequired,
+}
+
+impl ConfigMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ConfigMode::LocalOnly => "LOCAL_ONLY",
+            ConfigMode::RemoteOptional => "REMOTE_OPTIONAL",
+            ConfigMode::RemoteRequired => "REMOTE_REQUIRED",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "LOCAL_ONLY" => Ok(ConfigMode::LocalOnly),
+            "REMOTE_OPTIONAL" => Ok(ConfigMode::RemoteOptional),
+            "REMOTE_REQUIRED" => Ok(ConfigMode::RemoteRequired),
+            _ => Err(format!(
+                "invalid config_mode '{}': expected LOCAL_ONLY, REMOTE_OPTIONAL, or REMOTE_REQUIRED",
+                raw
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteSyncState {
+    Connected,
+    Degraded,
+    Disabled,
+}
+
+impl RemoteSyncState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RemoteSyncState::Connected => "CONNECTED",
+            RemoteSyncState::Degraded => "DEGRADED",
+            RemoteSyncState::Disabled => "DISABLED",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigStatus {
+    pub ready: bool,
+    pub mode: ConfigMode,
+    pub remote_sync: RemoteSyncState,
+    pub last_sync: String,
+    pub source: String,
+}
+
+impl Default for ConfigStatus {
+    fn default() -> Self {
+        Self {
+            ready: true,
+            mode: ConfigMode::LocalOnly,
+            remote_sync: RemoteSyncState::Disabled,
+            last_sync: String::new(),
+            source: "in_memory".to_string(),
+        }
+    }
+}
+
+fn is_local_only_profile(profile: &str) -> bool {
+    matches!(
+        profile.trim().to_ascii_lowercase().as_str(),
+        "" | "standalone" | "test" | "empty" | "local" | "default"
+    )
+}
+
 pub struct AppConfig {
     pub profile: String,
     pub data: Value,
     pub cli_args: ToolboxArgs,
     pub logger: Arc<dyn Logger>,
+    status: ConfigStatus,
     _handle: Option<usize>,
     _live_cb: Option<Box<dyn Fn(serde_json::Value) + Send + Sync>>,
     _reg_cb: Option<Box<dyn Fn(serde_json::Value) + Send + Sync>>,
@@ -78,6 +153,7 @@ impl Default for AppConfig {
             data: Value::Mapping(serde_yml::Mapping::new()),
             cli_args: ToolboxArgs::default(),
             logger: ensure_safe_logger(None),
+            status: ConfigStatus::default(),
             _handle: None,
             _live_cb: None,
             _reg_cb: None,
@@ -86,6 +162,11 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// Returns the observable configuration authority mode and remote synchronization state.
+    pub fn status(&self) -> ConfigStatus {
+        self.status.clone()
+    }
+
     /// Creates an AppConfig wrapping explicit yaml value data.
     pub fn from_value(data: Value) -> Self {
         Self {
@@ -93,6 +174,7 @@ impl AppConfig {
             data,
             cli_args: ToolboxArgs::default(),
             logger: ensure_safe_logger(None),
+            status: ConfigStatus::default(),
             _handle: None,
             _live_cb: None,
             _reg_cb: None,
@@ -134,9 +216,30 @@ impl AppConfig {
             data: Value::Mapping(serde_yml::Mapping::new()),
             cli_args,
             logger: final_logger,
+            status: ConfigStatus::default(),
             _handle: None,
             _live_cb: None,
             _reg_cb: None,
+        };
+
+        let explicit_mode = {
+            let cli_hint = ac
+                .cli_args
+                .config_mode
+                .clone()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let env_hint = std::env::var("CONFIG_MODE")
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let raw_hint = if !cli_hint.is_empty() { cli_hint } else { env_hint };
+            if raw_hint.is_empty() {
+                None
+            } else {
+                Some(ConfigMode::parse(&raw_hint)?)
+            }
         };
 
         // Build search candidates (matches distributed-config locality)
@@ -203,7 +306,11 @@ impl AppConfig {
             || std::env::var("BASTIEN_REQUIRE_FFI_CONFIG")
                 .map(|v| v.trim().eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
-        let ffi_lib = crate::config::ffi::get_lib();
+        let ffi_lib = if explicit_mode == Some(ConfigMode::LocalOnly) {
+            None
+        } else {
+            crate::config::ffi::get_lib()
+        };
         if let Some(lib) = ffi_lib {
             let profile_c = CString::new(actual_profile.clone()).unwrap();
             let handle = (lib.dist_conf_new)(profile_c.as_ptr());
@@ -214,7 +321,17 @@ impl AppConfig {
             }
         }
         if ac._handle.is_none() {
-            let allow_native = std::env::var("BASTIEN_ALLOW_NATIVE_CONFIG_FALLBACK")
+            if explicit_mode == Some(ConfigMode::RemoteRequired) {
+                return Err(format!(
+                    "CONFIG_MODE=REMOTE_REQUIRED requires libdistconf and live config-server sync for profile '{}'",
+                    actual_profile
+                )
+                .into());
+            }
+            let allow_native = matches!(
+                explicit_mode,
+                Some(ConfigMode::LocalOnly) | Some(ConfigMode::RemoteOptional)
+            ) || std::env::var("BASTIEN_ALLOW_NATIVE_CONFIG_FALLBACK")
                 .map(|v| v.trim().eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
             if should_fail_missing_ffi_bridge(
@@ -271,7 +388,100 @@ impl AppConfig {
         ac.load_public_key();
         
         ac.validate_unique_ports()?;
-        
+
+        let resolved_mode = match explicit_mode {
+            Some(m) => m,
+            None => {
+                let local_mode = ac
+                    .get_local("config_mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if !local_mode.trim().is_empty() {
+                    ConfigMode::parse(local_mode.trim())?
+                } else if std::env::var("BASTIEN_ALLOW_NATIVE_CONFIG_FALLBACK")
+                    .map(|v| v.trim().eq_ignore_ascii_case("true"))
+                    .unwrap_or(false)
+                {
+                    ConfigMode::RemoteOptional
+                } else if is_local_only_profile(&actual_profile) {
+                    ConfigMode::LocalOnly
+                } else {
+                    ConfigMode::RemoteOptional
+                }
+            }
+        };
+
+        match resolved_mode {
+            ConfigMode::LocalOnly => {
+                ac.status = ConfigStatus {
+                    ready: true,
+                    mode: ConfigMode::LocalOnly,
+                    remote_sync: RemoteSyncState::Disabled,
+                    last_sync: String::new(),
+                    source: "local_yaml".to_string(),
+                };
+            }
+            ConfigMode::RemoteOptional => {
+                let remote_ok = if let (Some(handle), Some(lib)) = (ac._handle, crate::config::ffi::get_lib())
+                    && !is_local_only_profile(&actual_profile)
+                {
+                    (lib.dist_conf_sync)(handle) != 0
+                } else {
+                    false
+                };
+                if remote_ok {
+                    ac.status = ConfigStatus {
+                        ready: true,
+                        mode: ConfigMode::RemoteOptional,
+                        remote_sync: RemoteSyncState::Connected,
+                        last_sync: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                        source: "distributed_config_remote".to_string(),
+                    };
+                } else {
+                    ac.status = ConfigStatus {
+                        ready: true,
+                        mode: ConfigMode::RemoteOptional,
+                        remote_sync: RemoteSyncState::Degraded,
+                        last_sync: String::new(),
+                        source: "local_yaml_degraded".to_string(),
+                    };
+                }
+            }
+            ConfigMode::RemoteRequired => {
+                if is_local_only_profile(&actual_profile) {
+                    return Err(format!(
+                        "CONFIG_MODE=REMOTE_REQUIRED cannot operate on local-only profile '{}'",
+                        actual_profile
+                    )
+                    .into());
+                }
+                let Some(handle) = ac._handle else {
+                    return Err(format!(
+                        "CONFIG_MODE=REMOTE_REQUIRED lacks active libdistconf session for profile '{}'",
+                        actual_profile
+                    )
+                    .into());
+                };
+                let Some(lib) = crate::config::ffi::get_lib() else {
+                    return Err("CONFIG_MODE=REMOTE_REQUIRED lacks libdistconf library".into());
+                };
+                if (lib.dist_conf_sync)(handle) == 0 {
+                    return Err(format!(
+                        "CONFIG_MODE=REMOTE_REQUIRED failed remote config-server synchronization for profile '{}'",
+                        actual_profile
+                    )
+                    .into());
+                }
+                ac.status = ConfigStatus {
+                    ready: true,
+                    mode: ConfigMode::RemoteRequired,
+                    remote_sync: RemoteSyncState::Connected,
+                    last_sync: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                    source: "distributed_config_remote".to_string(),
+                };
+            }
+        }
+
         Ok(ac)
     }
 
@@ -912,6 +1122,7 @@ mod tests {
             data: Value::Mapping(serde_yml::Mapping::new()),
             cli_args: ToolboxArgs::default(),
             logger: ensure_safe_logger(None),
+            status: ConfigStatus::default(),
             _handle: None,
             _live_cb: None,
             _reg_cb: None,
@@ -932,6 +1143,7 @@ mod tests {
             data: Value::Mapping(serde_yml::Mapping::new()),
             cli_args: ToolboxArgs::default(),
             logger: ensure_safe_logger(None),
+            status: ConfigStatus::default(),
             _handle: None,
             _live_cb: None,
             _reg_cb: None,
@@ -952,6 +1164,7 @@ mod tests {
             data,
             cli_args: ToolboxArgs::default(),
             logger: ensure_safe_logger(None),
+            status: ConfigStatus::default(),
             _handle: None,
             _live_cb: None,
             _reg_cb: None,
@@ -994,6 +1207,7 @@ mod tests {
             data,
             cli_args: ToolboxArgs::default(),
             logger: ensure_safe_logger(None),
+            status: ConfigStatus::default(),
             _handle: None,
             _live_cb: None,
             _reg_cb: None,
@@ -1012,6 +1226,7 @@ mod tests {
             data,
             cli_args: ToolboxArgs::default(),
             logger: ensure_safe_logger(None),
+            status: ConfigStatus::default(),
             _handle: None,
             _live_cb: None,
             _reg_cb: None,
@@ -1037,6 +1252,7 @@ mod tests {
             data,
             cli_args: ToolboxArgs::default(),
             logger: ensure_safe_logger(None),
+            status: ConfigStatus::default(),
             _handle: None,
             _live_cb: None,
             _reg_cb: None,
@@ -1053,6 +1269,7 @@ mod tests {
             data: Value::Mapping(serde_yml::Mapping::new()),
             cli_args: ToolboxArgs::default(),
             logger: ensure_safe_logger(None),
+            status: ConfigStatus::default(),
             _handle: None,
             _live_cb: None,
             _reg_cb: None,
@@ -1078,6 +1295,7 @@ mod tests {
                 ..Default::default()
             },
             logger: ensure_safe_logger(None),
+            status: ConfigStatus::default(),
             _handle: None,
             _live_cb: None,
             _reg_cb: None,

@@ -2,6 +2,7 @@ from .connection import ManagedConnection
 from .errors import (
     ConnectionManagerError,
     ConnectionRefusedError,
+    DeliveryUnknownError,
     MaxRetriesReachedError,
     NoConnectionError,
     WriteFailedError,
@@ -14,6 +15,7 @@ __all__ = [
     "ManagedConnection",
     "ConnectionManagerError",
     "ConnectionRefusedError",
+    "DeliveryUnknownError",
     "MaxRetriesReachedError",
     "NoConnectionError",
     "WriteFailedError",

@@ -17,9 +17,13 @@ KEY PARAMETERS:
 from json import JSONDecodeError as jsonJSONDecodeError, dumps as jsonDumps, loads as jsonLoads
 from typing import Any as typeAny, Type as typeType
 
-from msgpack import packb as msgpackPackb, unpackb as msgpackUnpackb
-
 from .serializer import Serializer, T
+
+try:
+    from msgpack import packb as msgpackPackb, unpackb as msgpackUnpackb
+except ImportError:
+    msgpackPackb = None
+    msgpackUnpackb = None
 
 # -----------------------------------------------------------------------------------------------
 
@@ -62,6 +66,10 @@ class BinSerializer(Serializer):
     # -----------------------------------------------------------------------------------------------
 
     def marshal(self, data: typeAny) -> bytes:
+        if msgpackPackb is None:
+            raise RuntimeError(
+                f"{self.Name} : msgpack extra not installed (install microservice-toolbox[serialization])"
+            )
         try:
             return msgpackPackb(data, use_bin_type=True)
         except (TypeError, ValueError, Exception) as e:
@@ -70,6 +78,10 @@ class BinSerializer(Serializer):
     # -----------------------------------------------------------------------------------------------
 
     def unmarshal(self, data: bytes, cls: typeType[T]) -> T:
+        if msgpackUnpackb is None:
+            raise RuntimeError(
+                f"{self.Name} : msgpack extra not installed (install microservice-toolbox[serialization])"
+            )
         try:
             return msgpackUnpackb(data, raw=False)
         except (TypeError, ValueError, Exception) as e:

@@ -137,6 +137,8 @@ mod tests {
 
         merge_remote_payload(IngestPayload {
             reporter: "worker-a".to_string(),
+            service_id: None,
+            instance_id: None,
             timestamp: "2026-12-16T00:00:00Z".to_string(),
             enabled: true,
             edges: vec![EdgeReport {
@@ -155,6 +157,8 @@ mod tests {
         });
         merge_remote_payload(IngestPayload {
             reporter: "worker-b".to_string(),
+            service_id: None,
+            instance_id: None,
             timestamp: "2026-12-16T00:00:00Z".to_string(),
             enabled: true,
             edges: vec![EdgeReport {
@@ -180,6 +184,8 @@ mod tests {
         // Restart reset + zero active connections must replace previous reporter snapshot
         merge_remote_payload(IngestPayload {
             reporter: "worker-a".to_string(),
+            service_id: None,
+            instance_id: None,
             timestamp: "2026-12-16T00:00:05Z".to_string(),
             enabled: true,
             edges: vec![EdgeReport {

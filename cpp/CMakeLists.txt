@@ -89,6 +89,14 @@ else()
     message(STATUS "microservice_toolbox: optional libdistconf not found; exporting header-only interface")
 endif()
 
+# Optional libcurl discovery for native HTTPS WireTap hub reporting
+find_package(CURL QUIET)
+if(CURL_FOUND)
+    message(STATUS "microservice_toolbox: found optional libcurl; enabling HTTPS WireTap reporter")
+    target_compile_definitions(microservice_toolbox INTERFACE MICROSERVICE_TOOLBOX_WITH_CURL=1)
+    target_link_libraries(microservice_toolbox INTERFACE CURL::libcurl)
+endif()
+
 # -----------------------------------------------------------------------------
 # Standalone Header-Only Unit Tests (C11 & C++17)
 # -----------------------------------------------------------------------------
@@ -127,6 +135,11 @@ if(CMAKE_PROJECT_NAME STREQUAL PROJECT_NAME)
             target_link_libraries(test_notification PRIVATE microservice_toolbox::toolbox Threads::Threads ${CMAKE_DL_LIBS})
             set_target_properties(test_notification PROPERTIES BUILD_RPATH "${_DISTCONF_LIB_DIR}")
             add_test(NAME test_notification COMMAND test_notification WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
+            add_executable(test_specs_conformance tests/test_specs_conformance.cpp)
+            target_link_libraries(test_specs_conformance PRIVATE microservice_toolbox::toolbox Threads::Threads ${CMAKE_DL_LIBS})
+            set_target_properties(test_specs_conformance PROPERTIES BUILD_RPATH "${_DISTCONF_LIB_DIR}")
+            add_test(NAME test_specs_conformance COMMAND test_specs_conformance WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
         endif()
     endif()
 endif()

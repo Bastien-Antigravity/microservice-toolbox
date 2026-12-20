@@ -75,10 +75,12 @@ def resolve_version(caller_file: typeOptional[str] = None) -> str:
         curr = start_dir
         for _ in range(12):
             version_file = curr / "VERSION.txt"
-            if version_file.is_file():
+            try:
                 content = version_file.read_text(encoding="utf-8").strip()
                 if content:
                     return content
+            except (FileNotFoundError, IsADirectoryError):  # safe:ignore — climb upward until VERSION.txt is located
+                pass
 
             if (curr / ".git").exists() or curr.parent == curr:
                 break

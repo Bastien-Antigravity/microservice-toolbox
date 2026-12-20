@@ -32,10 +32,12 @@ namespace microservice_toolbox {
 namespace lifecycle {
 
 using ShutdownFunc = std::function<void()>;
+using CancelToken = std::shared_ptr<std::atomic<bool>>;
+using CancelShutdownFunc = std::function<void(const CancelToken&)>;
 
 struct CleanupEntry {
     std::string name;
-    ShutdownFunc func;
+    CancelShutdownFunc func;
 };
 
 namespace detail {
@@ -67,17 +69,32 @@ public:
         hook_timeout_ = timeout;
     }
 
+    void SetHookTimeoutMs(int64_t timeout_ms) {
+        SetHookTimeout(std::chrono::milliseconds(timeout_ms));
+    }
+
     std::chrono::milliseconds GetHookTimeout() const {
         return hook_timeout_;
     }
 
-    void Register(const std::string& name, ShutdownFunc fn) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        cleanups_.push_back({name, std::move(fn)});
+    bool Register(const std::string& name, ShutdownFunc fn) {
+        return RegisterWithCancel(name, [cb = std::move(fn)](const CancelToken&) {
+            cb();
+        });
     }
 
-    void register_hook(const std::string& name, ShutdownFunc fn) {
-        Register(name, std::move(fn));
+    bool RegisterWithCancel(const std::string& name, CancelShutdownFunc fn) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (shutting_down_) {
+            logger_->Warning("Lifecycle: Rejecting cleanup hook '" + name + "' registered after shutdown started");
+            return false;
+        }
+        cleanups_.push_back({name, std::move(fn)});
+        return true;
+    }
+
+    bool register_hook(const std::string& name, ShutdownFunc fn) {
+        return Register(name, std::move(fn));
     }
 
     void Wait() {
@@ -111,22 +128,32 @@ public:
         std::chrono::milliseconds timeout;
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            if (shutting_down_) {
+                return;
+            }
+            shutting_down_ = true;
             hooks.swap(cleanups_);
             timeout = hook_timeout_;
         }
-        // Execute cleanups in reverse order (LIFO) with bounded per-hook timeout parity
+        // Execute cleanups in reverse order (LIFO) with cooperative cancellation tokens
         for (auto it = hooks.rbegin(); it != hooks.rend(); ++it) {
             logger_->Info("Lifecycle: Running cleanup '" + it->name + "'...");
+            CancelToken token = std::make_shared<std::atomic<bool>>(false);
             if (timeout.count() > 0) {
-                auto task = std::make_shared<std::packaged_task<void()>>(it->func);
+                auto task = std::make_shared<std::packaged_task<void()>>(
+                    [fn = it->func, token]() { fn(token); }
+                );
                 auto fut = task->get_future();
-                std::thread([task]() { (*task)(); }).detach();
+                std::thread worker([task]() { (*task)(); });
                 if (fut.wait_for(timeout) == std::future_status::timeout) {
+                    token->store(true, std::memory_order_release);
+                    worker.detach();
                     logger_->Error(
                         "Lifecycle: Cleanup '" + it->name + "' timed out after " +
-                        std::to_string(timeout.count()) + "ms; advancing to remaining hooks"
+                        std::to_string(timeout.count()) + "ms; cancellation signaled, advancing to remaining hooks"
                     );
                 } else {
+                    worker.join();
                     try {
                         fut.get();
                     } catch (const std::exception& e) {
@@ -137,7 +164,7 @@ public:
                 }
             } else {
                 try {
-                    it->func();
+                    it->func(token);
                 } catch (const std::exception& e) {
                     logger_->Error("Lifecycle: Cleanup '" + it->name + "' failed: " + e.what());
                 } catch (...) {
@@ -166,6 +193,7 @@ private:
 
     std::shared_ptr<utils::Logger> logger_;
     std::vector<CleanupEntry> cleanups_;
+    bool shutting_down_{false};
     std::atomic<bool> shutdown_requested_;
     std::chrono::milliseconds hook_timeout_;
     std::mutex mutex_;

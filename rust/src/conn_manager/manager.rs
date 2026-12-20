@@ -209,6 +209,9 @@ impl NetworkManager {
         if self.jitter > 0.0 && current_delay > 0.0 {
             let jitter_val = rand::thread_rng().gen_range(0.0..(self.jitter * current_delay));
             current_delay += jitter_val;
+            if current_delay > self.max_delay.as_secs_f64() {
+                current_delay = self.max_delay.as_secs_f64();
+            }
         }
 
         Duration::from_secs_f64(current_delay.max(0.0))
@@ -506,6 +509,7 @@ mod tests {
                 writes.fetch_add(1, Ordering::SeqCst);
                 Err(TransportWriteError {
                     bytes_written: 3,
+                    delivery_unknown: true,
                     error: Error::Io(std::io::Error::new(
                         std::io::ErrorKind::BrokenPipe,
                         "mid-frame broken pipe",

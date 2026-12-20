@@ -16,6 +16,8 @@ KEY PARAMETERS:
 - specific_flags: Optional list of CLI flags to parse.
 """
 
+from dataclasses import dataclass as dcDataclass
+from datetime import datetime as dtDateTime, timezone as dtTimezone
 from json import dumps as jsonDumps, loads as jsonLoads
 from os import environ as osEnviron, getenv as osGetenv
 from os.path import basename as osPathBasename, exists as osPathExists, join as osPathJoin
@@ -30,6 +32,39 @@ from .merger import deep_merge
 from .yaml_helpers import read_and_expand_yaml_file, validate_unique_ports_for_config
 
 lib = load_libdistconf()
+
+CONFIG_MODE_LOCAL_ONLY = "LOCAL_ONLY"
+CONFIG_MODE_REMOTE_OPTIONAL = "REMOTE_OPTIONAL"
+CONFIG_MODE_REMOTE_REQUIRED = "REMOTE_REQUIRED"
+
+REMOTE_SYNC_CONNECTED = "CONNECTED"
+REMOTE_SYNC_DEGRADED = "DEGRADED"
+REMOTE_SYNC_DISABLED = "DISABLED"
+
+
+@dcDataclass(frozen=True)
+class ConfigStatus:
+    """Observable configuration authority mode and remote synchronization state."""
+
+    ready: bool
+    mode: str
+    remote_sync: str
+    last_sync: str
+    source: str
+
+
+def parse_config_mode(raw: str) -> str:
+    """Validates and normalizes an explicit configuration mode string."""
+    val = (raw or "").strip().upper()
+    if val in (CONFIG_MODE_LOCAL_ONLY, CONFIG_MODE_REMOTE_OPTIONAL, CONFIG_MODE_REMOTE_REQUIRED):
+        return val
+    raise ValueError(
+        f"Invalid config_mode '{raw}': expected LOCAL_ONLY, REMOTE_OPTIONAL, or REMOTE_REQUIRED"
+    )
+
+
+def _is_local_only_profile(profile: str) -> bool:
+    return (profile or "").strip().lower() in ("", "standalone", "test", "empty", "local", "default")
 
 # -----------------------------------------------------------------------------------------------
 
@@ -110,11 +145,14 @@ class AppConfig:
                 osPathJoin(base_dir, "config", "standalone.yaml"),
             ])
 
-        # ### PHASE 1: Initialize Bridge (The Master Source of Truth) ###
+        # ### PHASE 1: Resolve explicit ConfigMode hint & Initialize Bridge ###
+        raw_mode_hint = (getattr(self.cli_args, "config_mode", None) or osGetenv("CONFIG_MODE") or "").strip()
+        explicit_mode = parse_config_mode(raw_mode_hint) if raw_mode_hint else ""
+
         self._handle = None
         self._callback_refs = {}  # Keep references to avoid GC
 
-        if lib:
+        if lib and explicit_mode != CONFIG_MODE_LOCAL_ONLY:
             try:
                 self._handle = lib.DistConf_New(profile.encode('utf-8'))
                 if self._handle:
@@ -131,13 +169,18 @@ class AppConfig:
 
         # ### PHASE 2: Native Fallback (Only if Bridge is missing or failed) ###
         if not self._handle:
+            if explicit_mode == CONFIG_MODE_REMOTE_REQUIRED:
+                raise RuntimeError(
+                    f"{self.Name} : CONFIG_MODE=REMOTE_REQUIRED requires libdistconf and live config-server sync for profile '{profile}'"
+                )
             allow_native_fallback = (
-                (osGetenv("BASTIEN_ALLOW_NATIVE_CONFIG_FALLBACK") or "").strip().lower() == "true"
+                explicit_mode in (CONFIG_MODE_LOCAL_ONLY, CONFIG_MODE_REMOTE_OPTIONAL)
+                or (osGetenv("BASTIEN_ALLOW_NATIVE_CONFIG_FALLBACK") or "").strip().lower() == "true"
             )
             if profile in ("production", "staging") and not allow_native_fallback:
                 raise RuntimeError(
                     f"{self.Name} : libdistconf FFI bridge is mandatory for profile '{profile}' "
-                    "(set BASTIEN_ALLOW_NATIVE_CONFIG_FALLBACK=true only for explicit offline diagnostics)"
+                    "(set CONFIG_MODE=REMOTE_OPTIONAL or BASTIEN_ALLOW_NATIVE_CONFIG_FALLBACK=true only for explicit offline operation)"
                 )
 
             found_path = None
@@ -201,8 +244,90 @@ class AppConfig:
         # ### PHASE 4: Load Public Key ###
         self._load_public_key()
 
-        # ### PHASE 5: Validate Unique Ports ###
+        # ### PHASE 5: Validate Unique Ports & Finalize ConfigStatus ###
         self.validate_unique_ports()
+
+        resolved_mode = explicit_mode
+        if not resolved_mode:
+            local_mode_raw = str(self.get_local("config_mode") or "").strip()
+            if local_mode_raw:
+                resolved_mode = parse_config_mode(local_mode_raw)
+            elif (osGetenv("BASTIEN_ALLOW_NATIVE_CONFIG_FALLBACK") or "").strip().lower() == "true":
+                resolved_mode = CONFIG_MODE_REMOTE_OPTIONAL
+            elif _is_local_only_profile(self.profile):
+                resolved_mode = CONFIG_MODE_LOCAL_ONLY
+            else:
+                resolved_mode = CONFIG_MODE_REMOTE_OPTIONAL
+
+        if resolved_mode == CONFIG_MODE_LOCAL_ONLY:
+            self._status = ConfigStatus(
+                ready=True,
+                mode=CONFIG_MODE_LOCAL_ONLY,
+                remote_sync=REMOTE_SYNC_DISABLED,
+                last_sync="",
+                source="local_yaml",
+            )
+        elif resolved_mode == CONFIG_MODE_REMOTE_OPTIONAL:
+            remote_ok = False
+            if self._handle and lib and not _is_local_only_profile(self.profile):
+                try:
+                    remote_ok = bool(lib.DistConf_Sync(self._handle) != 0)
+                except Exception:
+                    remote_ok = False
+            if remote_ok:
+                now_iso = dtDateTime.now(tz=dtTimezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                self._status = ConfigStatus(
+                    ready=True,
+                    mode=CONFIG_MODE_REMOTE_OPTIONAL,
+                    remote_sync=REMOTE_SYNC_CONNECTED,
+                    last_sync=now_iso,
+                    source="distributed_config_remote",
+                )
+            else:
+                self._status = ConfigStatus(
+                    ready=True,
+                    mode=CONFIG_MODE_REMOTE_OPTIONAL,
+                    remote_sync=REMOTE_SYNC_DEGRADED,
+                    last_sync="",
+                    source="local_yaml_degraded",
+                )
+        else:
+            if not self._handle or not lib or _is_local_only_profile(self.profile):
+                raise RuntimeError(
+                    f"{self.Name} : CONFIG_MODE=REMOTE_REQUIRED cannot operate without remote config-server sync (profile='{self.profile}')"
+                )
+            if lib.DistConf_Sync(self._handle) == 0:
+                raise RuntimeError(
+                    f"{self.Name} : CONFIG_MODE=REMOTE_REQUIRED failed remote config-server synchronization for profile '{self.profile}'"
+                )
+            now_iso = dtDateTime.now(tz=dtTimezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            self._status = ConfigStatus(
+                ready=True,
+                mode=CONFIG_MODE_REMOTE_REQUIRED,
+                remote_sync=REMOTE_SYNC_CONNECTED,
+                last_sync=now_iso,
+                source="distributed_config_remote",
+            )
+
+    # -----------------------------------------------------------------------------------------------
+
+    @property
+    def status(self) -> ConfigStatus:
+        """Returns observable configuration readiness, mode, and remote sync state."""
+        return self.get_status()
+
+    def get_status(self) -> ConfigStatus:
+        """Returns observable configuration readiness, mode, and remote sync state."""
+        st = getattr(self, "_status", None)
+        if st is not None:
+            return st
+        return ConfigStatus(
+            ready=True,
+            mode=CONFIG_MODE_LOCAL_ONLY,
+            remote_sync=REMOTE_SYNC_DISABLED,
+            last_sync="",
+            source="in_memory",
+        )
 
     # -----------------------------------------------------------------------------------------------
 

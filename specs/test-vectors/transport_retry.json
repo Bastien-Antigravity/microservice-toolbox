@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "retry_attempt_cases": [
+    {
+      "name": "single_attempt_no_retry",
+      "max_attempts": 1,
+      "fail_count": 5,
+      "expected_attempts": 1,
+      "expect_success": false
+    },
+    {
+      "name": "three_attempts_exhausted",
+      "max_attempts": 3,
+      "fail_count": 5,
+      "expected_attempts": 3,
+      "expect_success": false
+    },
+    {
+      "name": "three_attempts_succeeds_on_third",
+      "max_attempts": 3,
+      "fail_count": 2,
+      "expected_attempts": 3,
+      "expect_success": true
+    },
+    {
+      "name": "unlimited_attempts_succeeds_after_four_failures",
+      "max_attempts": -1,
+      "fail_count": 4,
+      "expected_attempts": 5,
+      "expect_success": true
+    }
+  ],
+  "backoff_ceiling_case": {
+    "base_delay_ms": 200,
+    "max_delay_ms": 5000,
+    "multiplier": 2.0,
+    "jitter": 0.2,
+    "max_probe_attempt": 12
+  },
+  "write_outcome_cases": [
+    {
+      "name": "write_ok_no_retry",
+      "status_code": 0,
+      "status": "OK",
+      "allow_automatic_replay": false,
+      "invalidate_socket": false
+    },
+    {
+      "name": "write_not_sent_safe_to_retry",
+      "status_code": 1,
+      "status": "NOT_SENT",
+      "allow_automatic_replay": true,
+      "invalidate_socket": true
+    },
+    {
+      "name": "write_delivery_unknown_forbid_replay",
+      "status_code": 2,
+      "status": "DELIVERY_UNKNOWN",
+      "allow_automatic_replay": false,
+      "invalidate_socket": true
+    }
+  ]
+}

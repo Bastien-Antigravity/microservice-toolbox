@@ -22,6 +22,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 pub const MAX_PAYLOAD_SUMMARY_BYTES: usize = 256;
 pub const MAX_EDGES: usize = 512;
+pub const MAX_REPORTERS: usize = 256;
 pub const MAX_CHANNELS_PER_EDGE: usize = 128;
 pub const OVERFLOW_CHANNEL_NAME: &str = "_overflow";
 pub const DEFAULT_REPORTER_TTL_MS: i64 = 15_000;
@@ -124,9 +125,21 @@ pub struct EdgeReport {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IngestPayload {
     pub reporter: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
     pub timestamp: String,
     pub enabled: bool,
     pub edges: Vec<EdgeReport>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReporterHealth {
+    pub last_success_ms: i64,
+    pub last_error_ms: i64,
+    pub dropped_reports: u64,
+    pub last_latency_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

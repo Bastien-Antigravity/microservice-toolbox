@@ -8,10 +8,11 @@ Python does not re-implement the configuration resolution logic. Instead:
 - It creates a Go-managed session.
 - All decryption and network resolution is delegated to the Go bridge.
 
-## 2. In-Memory Mirroring (Full Sync)
-To minimize FFI overhead, the Python toolbox performs a **Full Sync** on startup:
-- It calls `DistConf_GetFullConfig()` to fetch the entire state as JSON.
-- It stores this state in a local dictionary (`self.data`).
+## 2. In-Memory Mirroring (Full Sync) & Explicit `ConfigMode`
+To minimize FFI overhead, the Python toolbox performs an atomic **Full Sync** (`_sync_from_bridge`) on startup and live updates:
+- It calls `DistConf_GetFullConfig()` to fetch the authoritative Go state as JSON.
+- It atomically replaces remote/static keys in `self.data` (purging keys deleted remotely while preserving the non-shared `local:` namespace).
+- Explicit `ConfigMode` (`LOCAL_ONLY`, `REMOTE_OPTIONAL`, `REMOTE_REQUIRED`) and `get_status()` (`ConfigStatus` / `RemoteSyncState`) expose remote sync health cleanly.
 - All subsequent lookups are resolved in-memory within Python, making it as fast as native Go.
 
 ## 3. Hierarchy of Truth
@@ -27,4 +28,4 @@ To minimize FFI overhead, the Python toolbox performs a **Full Sync** on startup
 - **Unified Constructor**: `new_network_manager(app_config=..., logger=...)` binds `AppConfig` and logger pointers directly.
 - **Lock-Free Atomic Endpoint Pointer Architecture**: Coordinates are encapsulated in an immutable `Endpoint` instance (`ip`, `port`, `public_ip`, `profile`, `address`). Hot-path reads access `self.endpoint.address` directly without temporary local string variables. Reference assignments under the Python GIL guarantee atomic coordinate swaps.
 - **Direct `AppConfig` Resolution on Reconnect**: Reconnection loops handle severed sockets by querying `app_config.get_listen_addr(capability)` directly. Target coordinate changes dynamically swap the `Endpoint` pointer without requiring microservice restarts.
-- **Write Recovery**: On broken socket write errors (`send`), the severed socket is closed and cleared, inline reconnection is triggered, and the pending write retries once on the restored connection.
+- **3-State Write Recovery (`SafeSocket_SendEx`)**: On broken socket writes, `NOT_SENT` (`0` wire bytes transmitted) closes/clears the severed socket, triggers inline reconnection, and retries once; `DELIVERY_UNKNOWN` (`>0` wire bytes transmitted before error) immediately closes/invalidates the socket and raises `DeliveryUnknownError` with **zero automatic replay**.

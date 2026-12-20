@@ -42,7 +42,39 @@ var (
 	remoteReportersMu sync.RWMutex
 	remoteReporters   = make(map[string]remoteReporterState)
 	reporterTTLMs     atomic.Int64
+
+	reporterLastSuccessMs  atomic.Int64
+	reporterLastErrorMs    atomic.Int64
+	reporterDroppedReports atomic.Uint64
+	reporterLastLatencyMs  atomic.Int64
 )
+
+// GetReporterHealth returns atomic health metrics for the background WireTap reporter.
+func GetReporterHealth() ReporterHealth {
+	return ReporterHealth{
+		LastSuccessMs:  reporterLastSuccessMs.Load(),
+		LastErrorMs:    reporterLastErrorMs.Load(),
+		DroppedReports: reporterDroppedReports.Load(),
+		LastLatencyMs:  reporterLastLatencyMs.Load(),
+	}
+}
+
+// tryReserveEdgeSlot atomically reserves one local edge slot under MaxEdges via CAS,
+// evicting the oldest inactive edge when at capacity.
+func tryReserveEdgeSlot() bool {
+	for {
+		cur := edgeCount.Load()
+		if cur >= MaxEdges {
+			if !evictOldestInactiveEdge() {
+				return false
+			}
+			continue
+		}
+		if edgeCount.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
 
 func init() {
 	reporterTTLMs.Store(DefaultReporterTTL.Milliseconds())
@@ -398,19 +430,36 @@ func normalizeRemoteEdges(incoming []EdgeReport, nowMs int64) []EdgeReport {
 }
 
 // MergeRemotePayload stores/replaces the authoritative snapshot for a single reporting
-// process instance. Replacing per-reporter state fixes multi-reporter summation,
-// service-restart counter resets, stale reporter expiration, and ActiveConns == 0 updates.
+// process instance. Keys per unique instance_id (falling back to service_id / reporter),
+// enforces MaxReporters eviction, and handles multi-instance summation, restarts, and ActiveConns == 0.
 func MergeRemotePayload(payload IngestPayload) {
 	if !enabled.Load() {
 		return
 	}
-	reporter := NormalizeServiceID(payload.Reporter)
-	if reporter == "" {
-		reporter = "_legacy_remote"
+	logicalService := NormalizeServiceID(payload.ServiceID)
+	if logicalService == "" {
+		logicalService = NormalizeServiceID(payload.Reporter)
+	}
+	instanceKey := strings.TrimSpace(payload.InstanceID)
+	if instanceKey == "" {
+		instanceKey = logicalService
+	}
+	if instanceKey == "" {
+		instanceKey = "_legacy_remote"
 	}
 
 	nowMs := time.Now().UnixMilli()
-	normalized := normalizeRemoteEdges(payload.Edges, nowMs)
+	edgesInput := payload.Edges
+	if logicalService != "" {
+		edgesInput = make([]EdgeReport, len(payload.Edges))
+		copy(edgesInput, payload.Edges)
+		for i := range edgesInput {
+			if strings.TrimSpace(edgesInput[i].Source) == "" {
+				edgesInput[i].Source = logicalService
+			}
+		}
+	}
+	normalized := normalizeRemoteEdges(edgesInput, nowMs)
 
 	ttlMs := reporterTTLMs.Load()
 	remoteReportersMu.Lock()
@@ -421,7 +470,22 @@ func MergeRemotePayload(payload IngestPayload) {
 			}
 		}
 	}
-	remoteReporters[reporter] = remoteReporterState{
+	if _, exists := remoteReporters[instanceKey]; !exists && len(remoteReporters) >= MaxReporters {
+		var oldestKey string
+		var oldestMs int64 = 1<<62 - 1
+		found := false
+		for repID, st := range remoteReporters {
+			if !found || st.lastSeenMs < oldestMs {
+				found = true
+				oldestMs = st.lastSeenMs
+				oldestKey = repID
+			}
+		}
+		if found {
+			delete(remoteReporters, oldestKey)
+		}
+	}
+	remoteReporters[instanceKey] = remoteReporterState{
 		lastSeenMs: nowMs,
 		edges:      normalized,
 	}
@@ -494,31 +558,48 @@ func reporterLoop() {
 			currentEdges = localEdgesSnapshot()
 		}
 
+		svcID := GetLocalService()
 		payload := IngestPayload{
-			Reporter:  GetLocalService(),
-			Timestamp: time.Now().UTC().Format(time.RFC3339),
-			Enabled:   enabled.Load(),
-			Edges:     currentEdges,
+			Reporter:   svcID,
+			ServiceID:  svcID,
+			InstanceID: GetInstanceID(),
+			Timestamp:  time.Now().UTC().Format(time.RFC3339),
+			Enabled:    enabled.Load(),
+			Edges:      currentEdges,
 		}
 
 		body, err := json.Marshal(payload)
 		if err != nil {
+			reporterDroppedReports.Add(1)
+			reporterLastErrorMs.Store(time.Now().UnixMilli())
 			continue
 		}
 
 		req, err := http.NewRequest(http.MethodPost, *hubPtr+"/api/v1/system/wiretap/ingest", bytes.NewReader(body))
 		if err != nil {
+			reporterDroppedReports.Add(1)
+			reporterLastErrorMs.Store(time.Now().UnixMilli())
 			continue
 		}
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Bastien-Service", GetLocalService())
+		req.Header.Set("X-Bastien-Service", svcID)
 		if tok := GetAuthToken(); tok != "" {
 			req.Header.Set("Authorization", "Bearer "+tok)
 		}
 
+		start := time.Now()
 		resp, err := client.Do(req)
 		if err != nil {
+			reporterDroppedReports.Add(1)
+			reporterLastErrorMs.Store(time.Now().UnixMilli())
 			continue
+		}
+		reporterLastLatencyMs.Store(time.Since(start).Milliseconds())
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			reporterLastSuccessMs.Store(time.Now().UnixMilli())
+		} else {
+			reporterDroppedReports.Add(1)
+			reporterLastErrorMs.Store(time.Now().UnixMilli())
 		}
 
 		var ingestResp IngestResponse

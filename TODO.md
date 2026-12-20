@@ -18,9 +18,16 @@ tags:
 
 ## 🧪 Testing & CI/CD
 - [x] Cross-language parity tests for YAML expansion (Go, Python, Rust, C++ verified in integration/).
-- [ ] Full Matrix Integration: Expand matrix tests to cover all Serializer + Transport combinations.
+- [x] 4-Language JSON & MessagePack Serialization Matrix (`32/32` Go/Python/Rust/C++) + Live `SafeSocket` & WireTap Echo Matrix (`integration/transport_echo_test.sh`, `4/4`) + Shared `specs/test-vectors/*.json` Conformance Suites across Go, Python, Rust, and C++17.
+- [ ] `[PLANNED]` Cap'n Proto & VBA Cross-Language Matrix Expansion: Extend `integration/` to verify cross-language Cap'n Proto business schemas and VBA COM client roundtrips.
 
 ## ✅ Completed (Verified)
+- [x] Phase 0 Shared Ownership Map & Executable Golden Vectors (`specs/ownership.yaml`, `specs/test-vectors/{transport_retry,config_modes,wiretap_aggregation,lifecycle_shutdown}.json`) executed by Go, Python, Rust, and C++17 conformance suites.
+- [x] Authoritative `SafeSocket_SendEx` 3-State Write Contract (`OK`, `NOT_SENT`, `DELIVERY_UNKNOWN` with socket invalidation & zero automatic replay) and post-jitter `max_delay` backoff ceiling clamp across Go, Python, Rust, and C++17.
+- [x] Explicit `ConfigMode` (`LOCAL_ONLY`, `REMOTE_OPTIONAL`, `REMOTE_REQUIRED`), `--config_mode`, and observable `ConfigStatus` (`RemoteSyncState`) across Go, Python, Rust, and C++17, paired with Go typed stdlib `flag.CommandLine` read-only shadow flags (preserving defaults, 1-char shorthands, detached custom `flag.Value` validation, and type-collision fail-fast).
+- [x] WireTap Instance Identity & Hardening: Separated `service_id` vs per-process `instance_id`, enforced `MaxReporters = 256` oldest-eviction, added `ReporterHealth` metrics, Go atomic CAS edge-slot reservation, offline Rust `rustls` HTTPS reporting, and optional C++ `libcurl` HTTPS reporting.
+- [x] Cooperative Lifecycle Shutdown Cancellation: Standardized `TryRegisterContext` (Go), `register_with_cancel` (Python/Rust), `RegisterWithCancel` (C++17), idempotent `ExecuteCleanups()`, and post-shutdown hook rejection.
+- [x] Lean Modular Packaging & Debloat Cleanup: Slimmed Python base dependencies (`pyyaml`, `cryptography` + lazy `msgpack` in `[serialization]` + optional `[grpc]`/`[messaging]`/`[all]`), slimmed Rust defaults (`default = ["core", "observability"]` + `--features full`, removed unused `bincode`), hardened `master-ci.yml` & `release.yml`, and drove `debloat-audit` High/Medium findings to `0`.
 - [x] Initial BDD Spec migration: Moved all legacy specs to Obsidian vault.
 - [x] Standardize Business Data Models: MarketEvent, OHLCV, and Signal models are 1:1 across Go, Python, Rust, and C++.
 - [x] Standardize Lifecycle Manager across Go, Python, Rust, and C++.

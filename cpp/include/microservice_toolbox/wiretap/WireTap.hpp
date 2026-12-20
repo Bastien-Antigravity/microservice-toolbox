@@ -25,6 +25,7 @@
 #include <iomanip>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <regex>
 #include <shared_mutex>
 #include <sstream>
@@ -32,6 +33,10 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+
+#if defined(MICROSERVICE_TOOLBOX_WITH_CURL)
+#include <curl/curl.h>
+#endif
 
 #if defined(_WIN32)
 #include <winsock2.h>
@@ -163,18 +168,27 @@ struct IngestPayload {
     std::string timestamp;
     bool enabled{true};
     std::vector<EdgeReport> edges;
+    std::string service_id;
+    std::string instance_id;
 
     nlohmann::json to_json() const {
         nlohmann::json arr = nlohmann::json::array();
         for (const auto& e : edges) {
             arr.push_back(e.to_json());
         }
-        return {
+        nlohmann::json j = {
             {"reporter", reporter},
             {"timestamp", timestamp},
             {"enabled", enabled},
             {"edges", arr}
         };
+        if (!service_id.empty()) {
+            j["service_id"] = service_id;
+        }
+        if (!instance_id.empty()) {
+            j["instance_id"] = instance_id;
+        }
+        return j;
     }
 
     nlohmann::json ToJson() const { return to_json(); }
@@ -182,6 +196,8 @@ struct IngestPayload {
     static IngestPayload from_json(const nlohmann::json& j) {
         IngestPayload p;
         p.reporter = j.value("reporter", "");
+        p.service_id = j.value("service_id", "");
+        p.instance_id = j.value("instance_id", "");
         p.timestamp = j.value("timestamp", "");
         p.enabled = j.value("enabled", true);
         if (j.contains("edges") && j["edges"].is_array()) {
@@ -193,6 +209,13 @@ struct IngestPayload {
     }
 
     static IngestPayload FromJson(const nlohmann::json& j) { return from_json(j); }
+};
+
+struct ReporterHealth {
+    int64_t last_success_ms{0};
+    int64_t last_error_ms{0};
+    uint64_t dropped_reports{0};
+    int64_t last_latency_ms{0};
 };
 
 struct IngestResponse {
@@ -224,6 +247,7 @@ struct IngestResponse {
 
 static constexpr size_t kMaxPayloadSummaryBytes = 256;
 static constexpr size_t kMaxEdges = 512;
+static constexpr size_t kMaxReporters = 256;
 static constexpr size_t kMaxChannelsPerEdge = 128;
 static constexpr const char* kOverflowChannelName = "_overflow";
 static constexpr int64_t kDefaultReporterTTLMs = 15000;
@@ -432,6 +456,49 @@ inline std::string& GetLocalServiceRef() {
     return svc;
 }
 
+inline std::string& GetBootNonceRef() {
+    static std::string nonce = []() {
+        std::random_device rd;
+        std::mt19937 gen(rd());
+        std::uniform_int_distribution<uint32_t> dist;
+        std::ostringstream oss;
+        oss << std::hex << std::setw(8) << std::setfill('0') << dist(gen);
+        return oss.str();
+    }();
+    return nonce;
+}
+
+inline std::string BuildInstanceID(const std::string& service_id) {
+    std::string host = "local";
+#if !defined(_WIN32)
+    char hbuf[128] = {0};
+    if (gethostname(hbuf, sizeof(hbuf) - 1) == 0 && hbuf[0] != '\0') {
+        host = hbuf;
+    }
+    int pid = static_cast<int>(getpid());
+#else
+    int pid = 0;
+#endif
+    return service_id + "@" + host + ":" + std::to_string(pid) + ":" + GetBootNonceRef();
+}
+
+inline std::string& GetInstanceIDRef() {
+    static std::string inst = BuildInstanceID("unknown_service");
+    return inst;
+}
+
+struct ReporterHealthAtomics {
+    std::atomic<int64_t> last_success_ms{0};
+    std::atomic<int64_t> last_error_ms{0};
+    std::atomic<uint64_t> dropped_reports{0};
+    std::atomic<int64_t> last_latency_ms{0};
+};
+
+inline ReporterHealthAtomics& GetReporterHealthAtomics() noexcept {
+    static ReporterHealthAtomics h;
+    return h;
+}
+
 inline std::string& GetWebHubURLRef() {
     static std::string url;
     return url;
@@ -488,12 +555,38 @@ inline std::string GetAuthToken() {
 
 inline void SetLocalService(const std::string& serviceName) {
     std::string norm = NormalizeServiceID(serviceName);
+    std::string eff = norm.empty() ? "unknown_service" : norm;
     std::unique_lock<std::shared_mutex> lock(detail::GetStateMutex());
-    detail::GetLocalServiceRef() = norm.empty() ? "unknown_service" : norm;
+    detail::GetLocalServiceRef() = eff;
+    detail::GetInstanceIDRef() = detail::BuildInstanceID(eff);
 }
 
 inline void set_local_service(const std::string& serviceName) {
     SetLocalService(serviceName);
+}
+
+inline void SetInstanceID(const std::string& instanceId) {
+    std::string trimmed = instanceId;
+    while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.front()))) trimmed.erase(trimmed.begin());
+    while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.back()))) trimmed.pop_back();
+    std::unique_lock<std::shared_mutex> lock(detail::GetStateMutex());
+    detail::GetInstanceIDRef() = trimmed.empty() ? detail::BuildInstanceID(detail::GetLocalServiceRef()) : trimmed;
+}
+
+inline std::string GetInstanceID() {
+    std::shared_lock<std::shared_mutex> lock(detail::GetStateMutex());
+    const std::string& inst = detail::GetInstanceIDRef();
+    return inst.empty() ? detail::BuildInstanceID(detail::GetLocalServiceRef()) : inst;
+}
+
+inline ReporterHealth GetReporterHealth() noexcept {
+    const auto& h = detail::GetReporterHealthAtomics();
+    return ReporterHealth{
+        h.last_success_ms.load(std::memory_order_relaxed),
+        h.last_error_ms.load(std::memory_order_relaxed),
+        h.dropped_reports.load(std::memory_order_relaxed),
+        h.last_latency_ms.load(std::memory_order_relaxed)
+    };
 }
 
 inline std::string GetLocalService() {
@@ -995,12 +1088,26 @@ inline std::vector<EdgeReport> NormalizeRemoteEdges(const std::vector<EdgeReport
 
 inline void MergeRemotePayload(const IngestPayload& payload) {
     if (!IsEnabled()) return;
-    std::string reporter = NormalizeServiceID(payload.reporter);
-    if (reporter.empty()) reporter = "_legacy_remote";
+    std::string logical_service = NormalizeServiceID(payload.service_id);
+    if (logical_service.empty()) {
+        logical_service = NormalizeServiceID(payload.reporter);
+    }
+    std::string instance_key = payload.instance_id;
+    while (!instance_key.empty() && std::isspace(static_cast<unsigned char>(instance_key.front()))) instance_key.erase(instance_key.begin());
+    while (!instance_key.empty() && std::isspace(static_cast<unsigned char>(instance_key.back()))) instance_key.pop_back();
+    if (instance_key.empty()) {
+        instance_key = logical_service.empty() ? "_legacy_remote" : logical_service;
+    }
 
     auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
-    auto normalized = detail::NormalizeRemoteEdges(payload.edges, now_ms);
+    std::vector<EdgeReport> edges_in = payload.edges;
+    if (!logical_service.empty()) {
+        for (auto& e : edges_in) {
+            if (e.source.empty()) e.source = logical_service;
+        }
+    }
+    auto normalized = detail::NormalizeRemoteEdges(edges_in, now_ms);
     int64_t ttl_ms = detail::GetReporterTTLMs().load(std::memory_order_relaxed);
 
     std::unique_lock<std::shared_mutex> wlock(detail::GetRemoteReportersMutex());
@@ -1014,7 +1121,18 @@ inline void MergeRemotePayload(const IngestPayload& payload) {
             }
         }
     }
-    remotes[reporter] = detail::RemoteReporterState{now_ms, std::move(normalized)};
+    if (remotes.find(instance_key) == remotes.end() && remotes.size() >= kMaxReporters) {
+        auto oldest_it = remotes.begin();
+        for (auto it = remotes.begin(); it != remotes.end(); ++it) {
+            if (it->second.last_seen_ms < oldest_it->second.last_seen_ms) {
+                oldest_it = it;
+            }
+        }
+        if (oldest_it != remotes.end()) {
+            remotes.erase(oldest_it);
+        }
+    }
+    remotes[instance_key] = detail::RemoteReporterState{now_ms, std::move(normalized)};
 }
 
 inline void merge_remote_payload(const IngestPayload& payload) {
@@ -1081,8 +1199,54 @@ inline bool PostIngestHttp(const std::string& hubUrl, const std::string& payload
         return static_cast<char>(std::tolower(c));
     });
     if (low_prefix == "https://") {
-        // Explicit security policy: refuse silent HTTPS -> plaintext TCP downgrade.
+#if defined(MICROSERVICE_TOOLBOX_WITH_CURL)
+        CURL* curl = curl_easy_init();
+        if (!curl) return false;
+        std::string full_url = target;
+        while (!full_url.empty() && full_url.back() == '/') full_url.pop_back();
+        full_url += "/api/v1/system/wiretap/ingest";
+        std::string resp_body;
+        auto write_cb = +[](char* ptr, size_t size, size_t nmemb, void* userdata) -> size_t {
+            auto* out = static_cast<std::string*>(userdata);
+            out->append(ptr, size * nmemb);
+            return size * nmemb;
+        };
+        struct curl_slist* headers = nullptr;
+        headers = curl_slist_append(headers, "Content-Type: application/json");
+        std::string svc_hdr = "X-Bastien-Service: " + GetLocalService();
+        headers = curl_slist_append(headers, svc_hdr.c_str());
+        std::string auth_tok = GetAuthToken();
+        std::string auth_hdr;
+        if (!auth_tok.empty()) {
+            auth_hdr = "Authorization: Bearer " + auth_tok;
+            headers = curl_slist_append(headers, auth_hdr.c_str());
+        }
+        curl_easy_setopt(curl, CURLOPT_URL, full_url.c_str());
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, payloadJson.c_str());
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(payloadJson.size()));
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 1500L);
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp_body);
+        CURLcode res_code = curl_easy_perform(curl);
+        long http_status = 0;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_status);
+        curl_slist_free_all(headers);
+        curl_easy_cleanup(curl);
+        if (res_code != CURLE_OK || http_status < 200 || http_status >= 300) {
+            return false;
+        }
+        try {
+            auto parsed = nlohmann::json::parse(resp_body);
+            respOut = IngestResponse::from_json(parsed);
+            return true;
+        } catch (...) {
+            return false;
+        }
+#else
+        // Explicit security policy: refuse silent HTTPS -> plaintext TCP downgrade when libcurl is unavailable.
         return false;
+#endif
     }
     if (low_prefix.rfind("http://", 0) == 0) target = target.substr(7);
 
@@ -1190,10 +1354,14 @@ inline void ReporterLoop() {
         std::string hub = GetWebHubURL();
         if (hub.empty()) continue;
 
+        auto start = std::chrono::steady_clock::now();
         auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
+        std::string svc_id = GetLocalService();
         IngestPayload payload;
-        payload.reporter = GetLocalService();
+        payload.reporter = svc_id;
+        payload.service_id = svc_id;
+        payload.instance_id = GetInstanceID();
         payload.timestamp = FormatIso(now_ms);
         payload.enabled = IsEnabled();
         if (payload.enabled) {
@@ -1202,9 +1370,18 @@ inline void ReporterLoop() {
 
         IngestResponse resp;
         if (PostIngestHttp(hub, payload.to_json().dump(), resp) && !resp.status.empty()) {
+            auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start).count();
+            auto& h = GetReporterHealthAtomics();
+            h.last_latency_ms.store(elapsed_ms, std::memory_order_relaxed);
+            h.last_success_ms.store(now_ms, std::memory_order_relaxed);
             if (resp.enabled != IsEnabled()) {
                 SetEnabled(resp.enabled);
             }
+        } else {
+            auto& h = GetReporterHealthAtomics();
+            h.dropped_reports.fetch_add(1, std::memory_order_relaxed);
+            h.last_error_ms.store(now_ms, std::memory_order_relaxed);
         }
     }
 }

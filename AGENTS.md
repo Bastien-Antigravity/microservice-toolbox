@@ -1,13 +1,15 @@
 ---
-microservice: obsidian-brain
+microservice: microservice-toolbox
 type: note
 status: active
 tags:
-- '#service/obsidian-brain'
+- '#service/microservice-toolbox'
 - '#type/note'
 - '#state/active'
 - '#zone/3-fleet'
----# AGENTS.md: microservice-toolbox
+---
+
+# AGENTS.md: microservice-toolbox
 
 ## Service Mission & Architecture Role
 `microservice-toolbox` is the canonical, cross-language developer framework and facade for the Bastien-Antigravity ecosystem. It standardizes service initialization (`BootstrapService`), configuration loading (wrapping `distributed-config`), logging setup (wrapping `universal-logger`), lifecycle management, and inter-service client connectivity across Go, Python, Rust, C++, and VBA.
@@ -30,28 +32,29 @@ tags:
   - `go/pkg/version`: Internal `VERSION.txt`-only engine consumed directly by `appConfig.GetVersion()`
   - `go/pkg/schemas/logger`: Canonical Cap'n Proto `logger.capnp` wire schema SSoT and embedded `LoggerCapnpSchema` (symlinked at `schemas/platform/logger.capnp`)
   - `go/pkg/schemas/notifier`: Canonical Cap'n Proto `notifier.capnp` wire schema SSoT and embedded `NotifierCapnpSchema` (symlinked at `schemas/platform/notifier.capnp`)
-  - `go/pkg/spec`: Authoritative declarative `ServiceSpec`, `BuildSpecFromConfig` auto-enrichment (`URL`, `Framing` ports, `version` via `appConfig.GetVersion()`, `ports`, `node`, `Health`, `Canvas`), `PublishWithLifecycle`, and Exchange Contract models/IDL extractors (`contracts.go`)
-  - `go/pkg/wiretap`: Lock-free real-time transport telemetry aggregator (`SafeSocket`, gRPC, NATS, HTTP, MCP; mirrored in Python, Rust, and C++17)
+  - `go/pkg/spec`: Authoritative declarative `ServiceSpec`, `BuildSpecFromConfig` auto-enrichment (`URL`, `Framing` ports, `version` via `appConfig.GetVersion()`, `ports`, `node`, `Health`, `Canvas`), `PublishWithLifecycle`, and Exchange Contract models/IDL extractors (`contracts.go`, `EnvelopeOptions`, `ExtractProtoDescriptorOperations`)
+  - `go/pkg/wiretap`: Atomic fast-off real-time transport telemetry aggregator (`SafeSocket`, gRPC, NATS, HTTP, MCP; mirrored in Python, Rust, and C++17 with distinct `service_id` vs `instance_id`, `MaxReporters = 256`, and `ReporterHealth`)
+  - `specs/`: Single-owner responsibility map (`specs/ownership.yaml`) and 4-language executable golden test vectors (`specs/test-vectors/*.json`)
 - **Configuration Link**: `standalone.yaml -> ../docker-deployment/modes/local/config/native.yaml`
 
 ## Key Build & Test Commands
 ```bash
-# Test Go package
-go test -v ./go/...
+# Test Go package (with race detector)
+go test -count=1 -v -race ./go/...
 
-# Test Python bindings
-pytest python/
+# Test Python bindings (with optional extras installed: pip install -e "./python[all]")
+pytest python/tests
 
-# Test Rust crate
-cd rust && cargo test
+# Test Rust crate (default lean core+observability AND full feature set)
+cd rust && cargo test --locked && cargo test --features full --locked
 
-# Test C and C++ spec/contracts suites
-cd cpp && make test
+# Test C and C++17 suites via authoritative CMake + CTest (7/7 targets incl. test_specs_conformance)
+cd cpp && cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel && ctest --test-dir build --output-on-failure
 ```
 
 ## AI Development & Integration Guidelines
-1. **API Parity Across Languages**: Maintain conceptual and naming symmetry between Go, Python, and Rust implementations.
-2. **Never Bypass Engine Abstractions**: Go implementations wrap `distributed-config` and `universal-logger`. Do not introduce redundant config parsing.
+1. **API Parity & Shared Behavioral Vectors (`specs/`)**: Maintain conceptual, naming, and behavioral symmetry across Go, Python, Rust, C++17, and VBA, verified continuously against `specs/ownership.yaml` and `specs/test-vectors/*.json`.
+2. **Never Bypass Engine Abstractions & Explicit `ConfigMode`**: Go implementations wrap `distributed-config` and `universal-logger`; Python/Rust/C++/VBA bridge through `libdistconf`, `libsafesocket`, `libnotif`, and `libunilog`. Use explicit `ConfigMode` (`LOCAL_ONLY`, `REMOTE_OPTIONAL`, `REMOTE_REQUIRED`) via `--config_mode` and inspect readiness via `Status()` / `get_status()` / `status()` / `GetStatus()`. For Go CLI flags, prefer the single-parser contract `BootstrapService(serviceName, specificFlags...)` (`appConfig.Args.Extra`); services using stdlib `flag.CommandLine` MUST call `flag.Parse()` before `BootstrapService` (mirrored as read-only typed shadow flags with default/shorthand/collision checks).
 3. **Cold-Path Fail-Fast Validation vs. Hot-Path Purity**: Validate required configuration, capabilities, and `VERSION.txt` once at boot/ingress, emitting explicit fatal errors on missing values instead of silent `"0.0.1"` / `"127.0.0.1"` / `"0.0.0.0"` fallbacks. Downstream hot paths MUST trust pre-validated `AppConfig` strings directly without redundant re-checks.
 4. **Header Ritual**: All source files MUST contain the Triple-Block header (`ESSENTIAL PROCESS`, `DATA FLOW`, `KEY PARAMETERS`).
 5. **Section Dividers**: Use appropriate section dividers (`// ----...` for Go/Rust/C++, `# ----...` for Python).
@@ -61,7 +64,7 @@ cd cpp && make test
    - **Strict Mode Enforcement**: When `STRICT_LOGGER=true`, `EnsureSafeLogger` panics / raises `RuntimeError` immediately upon receiving `nil`, ensuring uninitialized dependencies fail-fast on boot rather than running dark.
 7. **L1 Resilience, Connectivity & Self-Healing Contract**:
    - All inter-service connections must leverage `conn_manager`, `teleremote`, or `messaging` with infinite retries (`MaxRetries: -1` in `NewCriticalStrategy`) and exponential backoff with randomized jitter (`GetNextDelay`). Infinite retry is a design requirement for autonomous recovery.
-   - **Unified NetworkManager & AppConfig Binding**: Initialize `NetworkManager` via `NewNetworkManager(appConfig, logger)` (Go), `new_network_manager(app_config, logger)` (Python), `NetworkManager::New(app_config, logger)` (C++), or `new_network_manager(app_config, logger)` (Rust). Call `ConnectCapability(cap, mode)` to bind capability resolution directly to `AppConfig`.
+   - **Unified NetworkManager & AppConfig Binding**: Initialize `NetworkManager` via `NewNetworkManager(appConfig, logger)` (Go), `new_network_manager(app_config, logger)` (Python), `NetworkManager::New(app_config, logger)` (C++), or `NetworkManager::new_with_config(app_config, logger)` (Rust). Call `ConnectCapability(cap, mode)` to bind capability resolution directly to `AppConfig`. All 4 SDKs default to the authoritative `SafeSocket` framed transport (`libsafesocket` C ABI `SafeSocket_SendEx` in Python/Rust/C++), enforce a 3-state write outcome (`OK`, `NOT_SENT`, `DELIVERY_UNKNOWN` closing the socket with **zero automatic replay**), clamp post-jitter backoff `<= max_delay`, and support cooperative lifecycle cancellation tokens (`TryRegisterContext` / `register_with_cancel` / `RegisterWithCancel`, `10s` per-hook timeout, idempotent `ExecuteCleanups`).
    - **Atomic Endpoint Pointer Architecture**: Destination coordinates (`IP`, `Port`, `PublicIP`, `Profile`, `Address`) are encapsulated into an immutable `Endpoint` pointer structure constructed once on the cold path. The hot path (`Write()`, `send()`, endpoint reads) uses lock-free atomic loads in Go (`atomic.Pointer[Endpoint]` and `atomic.Pointer[io.WriteCloser]` with `CompareAndSwap`) and C++ (`std::atomic_load`/`std::atomic_store` on `shared_ptr<const Endpoint>`), GIL-atomic reference assignment in Python, and reader-writer locks (`Arc<RwLock<Arc<Endpoint>>>`) in Rust — with zero defensive nil checks and zero local temporary variable unpacking.
    - **Direct `AppConfig` Resolution on Reconnect**: On severed sockets, `ManagedConnection` resolves the target capability directly from `AppConfig` (`LiveConfig` atomic pointer updated automatically by `config-server` broadcasts). If the target service restarted on a new port or a fallback registered its address, `ManagedConnection` atomically swaps its `Endpoint` pointer and reconnects immediately without requiring microservice restarts.
    - Non-blocking execution (`ModeNonBlocking`) is mandatory for peripheral discovery and registration hooks (such as OpenMFE) so microservice boot never hangs on offline downstream dependencies.
@@ -95,7 +98,7 @@ cd cpp && make test
 11. **Standardized Declarative `ServiceSpec`, OpenMFE & Exchange Contracts (`spec` & `contracts` — Never Reimplement)**:
     - **Standard Tools Provide Metadata & Enrichment Automatically**: Calling `BuildSpecFromConfig` / `PublishWithLifecycle` automatically populates `Version` (via `appConfig.GetVersion()`), `URL` (from `rest_addr` / `listen_addr` in `AppConfig`), `DataStructure` (`version`, `capability`, `ports`, `node`), `%s` port substitution in `Framing`, `NavRoute`, `Canvas`, and `Health`. Do NOT manually hand-roll `VERSION.txt` reads, `os.Hostname()`, `SplitHostPort`, or custom HTTP `/api/v1/register` loops.
     - **Canonical API Access Across Languages**:
-      - Go: `spec.PublishWithLifecycle(appConfig, logger, lm, capability, spec.ServiceSpec{...})` + `go/pkg/spec/contracts.go` (`ExchangeContract`, `ContractPeer`, `ContractOperation`, `NewContractsEnvelope`, `DisplayAddress`, `ResolveContractPort`, `ExtractProtoTextOperations`, `ExtractCapnpOperations`, `RenderProtoIDL`)
+      - Go: `spec.PublishWithLifecycle(appConfig, logger, lm, capability, spec.ServiceSpec{...})` + `go/pkg/spec/contracts.go` (`ExchangeContract`, `ContractPeer`, `ContractOperation`, `EnvelopeOptions`, `NewContractsEnvelope`, `NewContractsEnvelopeWithOptions`, `DisplayAddress`, `ResolveContractPort`, `ExtractProtoTextOperations`, `ExtractProtoDescriptorOperations`, `ExtractCapnpOperations`, `RenderProtoIDL`)
       - Python: `spec.publish_with_lifecycle(app_config, logger, lm, capability, spec=ServiceSpec(...))` + `microservice_toolbox.contracts` (`ExchangeContract`, `ContractsEnvelope`, `new_contracts_envelope`, `build_contracts_envelope`, `display_address`, `resolve_contract_port`, `extract_fastapi_operations`, `extract_proto_operations`, `extract_capnp_operations`)
       - Rust: `spec::publish_with_lifecycle(&app_config, logger, Some(&lm), capability, ServiceSpec{...})` + `microservice_toolbox::contracts` (`ExchangeContract`, `ContractsEnvelope`, `new_contracts_envelope`, `build_contracts_envelope`, `display_address`, `resolve_contract_port`, `extract_proto_operations`, `extract_capnp_operations`)
       - C++17: `SpecPublisher::PublishWithLifecycle(appConfig, logger, &lm, capability, ServiceSpec{...})` + `contracts.hpp` (`ExchangeContract`, `ContractsEnvelope`, `NewContractsEnvelope`, `BuildContractsEnvelope`, `DisplayAddress`, `ResolveContractPort`, `ExtractProtoTextOperations`, `ExtractCapnpOperations`)
@@ -105,7 +108,8 @@ cd cpp && make test
     - **Fail-Fast Synchronous Validation**: `PublishWithLifecycle` / `publish` strictly validates mandatory metadata synchronously on the cold startup path; missing metadata or unresolvable `web_interface` capability aborts boot immediately (fail-fast) before launching the background retry worker.
     - **Infinite Retry Background Registration**: Spec publication to `web-interface` runs in a non-blocking background thread/goroutine with exponential backoff and randomized jitter (`MaxRetries: -1`) so microservice boot never hangs on offline downstream UI dependencies.
 12. **Real-Time Transport WireTap Standard (`go/pkg/wiretap`, `python/microservice_toolbox/wiretap.py`, `rust/src/wiretap/mod.rs`, `cpp/.../wiretap/WireTap.hpp`)**:
-    - **Lock-Free Atomic Switch**: Controlled via `wiretap.SetEnabled(bool)` / `wiretap.IsEnabled()` (Go), `set_enabled(bool)` / `is_enabled()` (Python/Rust), and `SetEnabled(bool)` / `IsEnabled()` (C++). Configured via `common.wiretap_enabled` (or `local.wiretap_enabled`) in `AppConfig` and hot-reloadable at runtime via `OnLiveConfUpdate` or `web-interface` (`POST /api/v1/system/wiretap/toggle`).
+    - **Atomic Fast-Off Switch & Per-Language Synchronization**: Controlled via `wiretap.SetEnabled(bool)` / `wiretap.IsEnabled()` (Go), `set_enabled(bool)` / `is_enabled()` (Python/Rust), and `SetEnabled(bool)` / `IsEnabled()` (C++). Uses lock-free `sync.Map` + atomic CAS edge-slot reservation in Go, read-mostly `RwLock`/`shared_mutex` + atomics in Rust and C++, and `threading.Lock` in Python. Configured via `common.wiretap_enabled` (or `local.wiretap_enabled`) in `AppConfig` and hot-reloadable at runtime via `OnLiveConfUpdate` or `web-interface` (`POST /api/v1/system/wiretap/toggle`).
+    - **Instance Identity, Capacity Bounds & HTTPS Reporting**: Separates logical `service_id` from per-process `instance_id` (`<service>@<host>:<pid>:<boot_nonce>`), enforces `MaxEdges = 512`, `MaxChannelsPerEdge = 128`, and `MaxReporters = 256` oldest-eviction, exposes `ReporterHealth` metrics, and supports HTTPS reporting across Go (`net/http`), Python (`urllib`), Rust (`rustls`), and C++ (optional `libcurl`).
     - **Zero-Fallback `AppConfig` Contract**: `ConfigureFromConfig` (Go/C++) and `configure_from_config` (Python/Rust/C++) MUST read pre-validated string parameters directly from `AppConfig` (`GetListenAddr("web_interface")`, `GetLocal("wiretap_enabled")`, `common.wiretap_enabled`). Never add defensive `hasattr` chains, `try/except: pass` blocks, `os.Getenv` overrides, or hardcoded `"http://127.0.0.1:5000"` fallbacks.
     - **Explicit Error Logging on Init**: In `python/microservice_toolbox/utils/init.py`, any exception during `configure_from_config` initialization MUST be logged via `logger.error(f"Failed to initialize WireTap transport telemetry: {e}")` — silent `except Exception: pass` is strictly prohibited.
     - **Automatic Multi-Transport Wiring**:

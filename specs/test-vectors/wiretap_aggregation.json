@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "multi_instance_case": {
+    "service_id": "worker_pool",
+    "target": "timescale_db",
+    "protocol": "TCP",
+    "framing": "4B-BE",
+    "instances": [
+      {
+        "instance_id": "worker_pool@node1:101:aaaa",
+        "active_conns": 2,
+        "total_frames": 100,
+        "total_bytes": 10000,
+        "total_errors": 1
+      },
+      {
+        "instance_id": "worker_pool@node1:102:bbbb",
+        "active_conns": 1,
+        "total_frames": 80,
+        "total_bytes": 8000,
+        "total_errors": 0
+      }
+    ],
+    "expected_initial": {
+      "active_conns": 3,
+      "total_frames": 180,
+      "total_bytes": 18000,
+      "total_errors": 1
+    },
+    "restart_update": {
+      "instance_id": "worker_pool@node1:101:aaaa",
+      "active_conns": 0,
+      "total_frames": 15,
+      "total_bytes": 1500,
+      "total_errors": 0
+    },
+    "expected_after_restart": {
+      "active_conns": 1,
+      "total_frames": 95,
+      "total_bytes": 9500,
+      "total_errors": 0
+    }
+  },
+  "max_reporters_case": {
+    "max_reporters": 256,
+    "insert_count": 265,
+    "expected_max_retained": 256
+  }
+}

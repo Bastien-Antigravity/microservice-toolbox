@@ -24,10 +24,12 @@ KEY PARAMETERS:
 
 from datetime import datetime as dtDateTime, timezone as dtTimezone
 from json import dumps as jsonDumps, loads as jsonLoads
-from os import getenv as osGetenv
+from os import getenv as osGetenv, getpid as osGetpid
 from re import IGNORECASE as reIGNORECASE, compile as reCompile
+from secrets import token_hex as secretsTokenHex
+from socket import gethostname as socketGethostname
 from threading import Lock as threadingLock, Thread as threadingThread, local as threadingLocal
-from time import sleep as timeSleep, time as timeTime
+from time import monotonic as timeMonotonic, sleep as timeSleep, time as timeTime
 from typing import Any as typeAny, Dict as typeDict, List as typeList
 from urllib.request import Request as urllibRequest, urlopen as urllibUrlopen
 
@@ -37,6 +39,7 @@ from urllib.request import Request as urllibRequest, urlopen as urllibUrlopen
 
 MAX_PAYLOAD_SUMMARY_BYTES = 256
 MAX_EDGES = 512
+MAX_REPORTERS = 256
 MAX_CHANNELS_PER_EDGE = 128
 OVERFLOW_CHANNEL_NAME = "_overflow"
 DEFAULT_REPORTER_TTL_SEC = 15.0
@@ -48,14 +51,22 @@ _KV_SECRET_RE = reCompile(
     reIGNORECASE,
 )
 
+_boot_nonce: str = secretsTokenHex(4)
 _enabled: bool = True
 _local_service: str = "unknown_service"
+_instance_id: str = f"{_local_service}@{socketGethostname() or 'local'}:{osGetpid()}:{_boot_nonce}"
 _web_hub_url: str = ""
 _auth_token: str = ""
 _reporter_ttl_sec: float = DEFAULT_REPORTER_TTL_SEC
 _reporter_started: bool = False
 _lock = threadingLock()
 _sample_tls = threadingLocal()
+_reporter_health: typeDict[str, int] = {
+    "last_success_ms": 0,
+    "last_error_ms": 0,
+    "dropped_reports": 0,
+    "last_latency_ms": 0,
+}
 
 # _edges maps "source|target|protocol" -> dict of local edge metrics and channels dict
 _edges: typeDict[str, typeDict[str, typeAny]] = {}
@@ -128,16 +139,40 @@ def should_sample(mask: int = 0) -> bool:
     return (counter & mask) == 0
 
 
+def _build_instance_id(service_id: str) -> str:
+    host = (socketGethostname() or "local").strip() or "local"
+    return f"{service_id}@{host}:{osGetpid()}:{_boot_nonce}"
+
+
 def set_local_service(service_name: str) -> None:
     """Sets the canonical service identifier for this Python process."""
-    global _local_service
+    global _local_service, _instance_id
     norm = normalize_service_id(service_name)
     _local_service = norm or "unknown_service"
+    _instance_id = _build_instance_id(_local_service)
 
 
 def get_local_service() -> str:
     """Returns the canonical service identifier for this Python process."""
     return _local_service or "unknown_service"
+
+
+def set_instance_id(instance_id: str) -> None:
+    """Overrides the unique per-process WireTap reporter instance identifier."""
+    global _instance_id
+    cleaned = (instance_id or "").strip()
+    _instance_id = cleaned or _build_instance_id(get_local_service())
+
+
+def get_instance_id() -> str:
+    """Returns the unique per-process WireTap reporter instance identifier."""
+    return _instance_id or _build_instance_id(get_local_service())
+
+
+def get_reporter_health() -> typeDict[str, int]:
+    """Returns snapshot of WireTap background reporter health metrics."""
+    with _lock:
+        return dict(_reporter_health)
 
 
 def set_web_hub_url(url: str) -> None:
@@ -206,8 +241,15 @@ def configure_from_config(service_name: str, config: typeAny) -> None:
     )
     set_enabled(raw_enabled.lower() == "true")
 
-    web_addr = config.get_listen_addr("web_interface")
-    set_web_hub_url(f"http://{web_addr}")
+    custom_hub = str(config.get_local("wiretap_hub_url") or "").strip()
+    if custom_hub:
+        set_web_hub_url(custom_hub)
+    else:
+        web_addr = config.get_listen_addr("web_interface").strip()
+        if web_addr.lower().startswith(("http://", "https://")):
+            set_web_hub_url(web_addr)
+        else:
+            set_web_hub_url(f"http://{web_addr}")
 
     raw_tok = str(config.get_local("wiretap_token") or osGetenv("BASTIEN_M2M_TOKEN") or "").strip()
     if raw_tok.startswith("ENC(") and raw_tok.endswith(")"):
@@ -574,18 +616,37 @@ def _normalize_remote_edges(incoming: typeList[typeDict[str, typeAny]], now_ts: 
 
 
 def merge_remote_payload(payload: typeDict[str, typeAny]) -> None:
-    """Stores/replaces the authoritative edge snapshot for a single reporting instance."""
+    """Stores/replaces the authoritative edge snapshot for a single reporting process instance."""
     if not _enabled:
         return
-    reporter = normalize_service_id(str((payload or {}).get("reporter") or "")) or "_legacy_remote"
+    p = payload or {}
+    logical_service = normalize_service_id(str(p.get("service_id") or "")) or normalize_service_id(
+        str(p.get("reporter") or "")
+    )
+    instance_key = str(p.get("instance_id") or "").strip() or logical_service or "_legacy_remote"
     now_ts = timeTime()
-    normalized = _normalize_remote_edges((payload or {}).get("edges") or [], now_ts)
+    raw_edges = p.get("edges") or []
+    if logical_service:
+        prepared_edges = []
+        for rep in raw_edges:
+            if isinstance(rep, dict) and not str(rep.get("source") or "").strip():
+                copy_rep = dict(rep)
+                copy_rep["source"] = logical_service
+                prepared_edges.append(copy_rep)
+            else:
+                prepared_edges.append(rep)
+    else:
+        prepared_edges = raw_edges
+    normalized = _normalize_remote_edges(prepared_edges, now_ts)
     with _lock:
         if _reporter_ttl_sec > 0:
             expired = [k for k, v in _remote_reporters.items() if (now_ts - float(v["last_seen_ts"])) > _reporter_ttl_sec]
             for k in expired:
                 del _remote_reporters[k]
-        _remote_reporters[reporter] = {"last_seen_ts": now_ts, "edges": normalized}
+        if instance_key not in _remote_reporters and len(_remote_reporters) >= MAX_REPORTERS:
+            oldest_key = min(_remote_reporters.items(), key=lambda kv: float(kv[1]["last_seen_ts"]))[0]
+            del _remote_reporters[oldest_key]
+        _remote_reporters[instance_key] = {"last_seen_ts": now_ts, "edges": normalized}
 
 
 def merge_remote_snapshot(incoming: typeList[typeDict[str, typeAny]]) -> None:
@@ -651,11 +712,15 @@ def _reporter_loop() -> None:
         timeSleep(2.0)
         if not _web_hub_url:
             continue
+        start_mono = timeMonotonic()
         try:
             with _lock:
                 edges_data = _local_edges_snapshot_locked() if _enabled else []
+            svc_id = get_local_service()
             payload = {
-                "reporter": get_local_service(),
+                "reporter": svc_id,
+                "service_id": svc_id,
+                "instance_id": get_instance_id(),
                 "timestamp": dtDateTime.now(dtTimezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "enabled": _enabled,
                 "edges": edges_data,
@@ -663,7 +728,7 @@ def _reporter_loop() -> None:
             data_bytes = jsonDumps(payload).encode("utf-8")
             headers = {
                 "Content-Type": "application/json",
-                "X-Bastien-Service": get_local_service(),
+                "X-Bastien-Service": svc_id,
             }
             if _auth_token:
                 headers["Authorization"] = f"Bearer {_auth_token}"
@@ -675,11 +740,17 @@ def _reporter_loop() -> None:
             )
             with urllibUrlopen(req, timeout=1.5) as resp:
                 resp_body = resp.read().decode("utf-8")
+                elapsed_ms = int((timeMonotonic() - start_mono) * 1000)
+                with _lock:
+                    _reporter_health["last_latency_ms"] = elapsed_ms
+                    _reporter_health["last_success_ms"] = int(timeTime() * 1000)
                 if resp_body:
                     parsed = jsonLoads(resp_body)
                     if isinstance(parsed, dict) and "enabled" in parsed:
                         remote_enabled = bool(parsed["enabled"])
                         if remote_enabled != _enabled:
                             set_enabled(remote_enabled)
-        except Exception:  # safe:ignore
-            pass
+        except Exception:  # safe:ignore — background telemetry loop records error metrics instead of crashing service
+            with _lock:
+                _reporter_health["dropped_reports"] += 1
+                _reporter_health["last_error_ms"] = int(timeTime() * 1000)
