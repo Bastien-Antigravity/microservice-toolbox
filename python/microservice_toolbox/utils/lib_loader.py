@@ -54,19 +54,25 @@ CONFIG_CALLBACK_TYPE = ctypesCFUNCTYPE(None, ctypesCVoidP, ctypesCCharP)
 # typedef void (*logger_callback_cb)(const char* json_data);
 LOGGER_CALLBACK_TYPE = ctypesCFUNCTYPE(None, ctypesCCharP)
 
+# typedef void (*UniLogConfigCallbackEx)(uintptr_t handle, const char* json_data);
+LOGGER_CALLBACK_EX_TYPE = ctypesCFUNCTYPE(None, ctypesCSizeT, ctypesCCharP)
+
 # Generic callback alias for backward compatibility
 CALLBACK_TYPE = CONFIG_CALLBACK_TYPE
 
 
 def ffi_ptr_to_str(handle: typeOptional[ctypesCDLL], ptr: typeAny) -> typeOptional[str]:
-    """Converts a heap-allocated C string pointer (c_void_p) to str and frees it via DistConf_FreeString."""
+    """Converts a heap-allocated C string pointer (c_void_p) to str and frees it via library allocator."""
     if not ptr:
         return None
     try:
         return ctypesStringAt(ptr).decode("utf-8")
     finally:
-        if handle is not None and hasattr(handle, "DistConf_FreeString"):
-            handle.DistConf_FreeString(ptr)
+        if handle is not None:
+            if hasattr(handle, "UniLog_FreeString"):
+                handle.UniLog_FreeString(ptr)
+            elif hasattr(handle, "DistConf_FreeString"):
+                handle.DistConf_FreeString(ptr)
 
 # -----------------------------------------------------------------------------------------------
 # Dynamic Shared Library Discovery Engine
@@ -304,6 +310,9 @@ def load_libunilog() -> typeOptional[ctypesCDLL]:
         handle.UniLog_Close.argtypes = [ctypesCSizeT]
         handle.UniLog_Close.restype = None
 
+        handle.UniLog_FreeString.argtypes = [ctypesCVoidP]
+        handle.UniLog_FreeString.restype = None
+
         handle.UniLog_LogWithMetadata.argtypes = [ctypesCSizeT, ctypesCLonglong, ctypesCCharP, ctypesCCharP, ctypesCCharP, ctypesCCharP, ctypesCCharP]
         handle.UniLog_LogWithMetadata.restype = None
 
@@ -311,7 +320,13 @@ def load_libunilog() -> typeOptional[ctypesCDLL]:
         handle.UniLog_SetLevel.restype = None
 
         handle.UniLog_GetLevel.argtypes = [ctypesCSizeT]
-        handle.UniLog_GetLevel.restype = ctypesCInt
+        handle.UniLog_GetLevel.restype = ctypesCLonglong
+
+        handle.UniLog_Flush.argtypes = [ctypesCSizeT]
+        handle.UniLog_Flush.restype = None
+
+        handle.UniLog_FlushEx.argtypes = [ctypesCSizeT]
+        handle.UniLog_FlushEx.restype = ctypesCInt
 
         handle.UniLog_AddMetadata.argtypes = [ctypesCSizeT, ctypesCCharP, ctypesCCharP]
         handle.UniLog_AddMetadata.restype = None
@@ -325,14 +340,26 @@ def load_libunilog() -> typeOptional[ctypesCDLL]:
         handle.UniLog_Config_Get.argtypes = [ctypesCSizeT, ctypesCCharP, ctypesCCharP]
         handle.UniLog_Config_Get.restype = ctypesCVoidP
 
+        handle.UniLog_Config_GetInto.argtypes = [ctypesCSizeT, ctypesCCharP, ctypesCCharP, ctypesCVoidP, ctypesCSizeT, ctypesCVoidP]
+        handle.UniLog_Config_GetInto.restype = ctypesCInt
+
         handle.UniLog_Config_Set.argtypes = [ctypesCSizeT, ctypesCCharP, ctypesCCharP, ctypesCCharP]
-        handle.UniLog_Config_Set.restype = ctypesCInt
+        handle.UniLog_Config_Set.restype = None
+
+        handle.UniLog_Config_SetEx.argtypes = [ctypesCSizeT, ctypesCCharP, ctypesCCharP, ctypesCCharP]
+        handle.UniLog_Config_SetEx.restype = ctypesCInt
 
         handle.UniLog_OnConfigUpdate.argtypes = [ctypesCSizeT, LOGGER_CALLBACK_TYPE]
         handle.UniLog_OnConfigUpdate.restype = None
 
+        handle.UniLog_OnConfigUpdateEx.argtypes = [ctypesCSizeT, LOGGER_CALLBACK_EX_TYPE]
+        handle.UniLog_OnConfigUpdateEx.restype = ctypesCInt
+
         handle.UniLog_RegisterNotifCallback.argtypes = [ctypesCSizeT, LOGGER_CALLBACK_TYPE]
         handle.UniLog_RegisterNotifCallback.restype = None
+
+        handle.UniLog_RegisterNotifCallbackEx.argtypes = [ctypesCSizeT, LOGGER_CALLBACK_EX_TYPE]
+        handle.UniLog_RegisterNotifCallbackEx.restype = ctypesCInt
 
         # Bind DistConf symbols if present on consolidated library
         _bind_distconf_signatures(handle)
@@ -364,10 +391,10 @@ def _bind_distconf_signatures(handle: ctypesCDLL) -> None:
         handle.DistConf_Get.restype = ctypesCVoidP
 
         handle.DistConf_Set.argtypes = [ctypesCVoidP, ctypesCCharP, ctypesCCharP, ctypesCCharP]
-        handle.DistConf_Set.restype = ctypesCInt
+        handle.DistConf_Set.restype = ctypesCLonglong
 
         handle.DistConf_Sync.argtypes = [ctypesCVoidP]
-        handle.DistConf_Sync.restype = ctypesCInt
+        handle.DistConf_Sync.restype = ctypesCLonglong
 
         handle.DistConf_OnLiveConfUpdate.argtypes = [ctypesCVoidP, CONFIG_CALLBACK_TYPE]
         handle.DistConf_OnLiveConfUpdate.restype = None
@@ -401,7 +428,7 @@ def _bind_distconf_signatures(handle: ctypesCDLL) -> None:
         handle.DistConf_ApplyFileOverride.restype = ctypesCVoidP
 
         handle.DistConf_ShareConfig.argtypes = [ctypesCVoidP, ctypesCCharP]
-        handle.DistConf_ShareConfig.restype = ctypesCInt
+        handle.DistConf_ShareConfig.restype = ctypesCLonglong
 
         handle.DistConf_FreeString.argtypes = [ctypesCVoidP]
         handle.DistConf_FreeString.restype = None

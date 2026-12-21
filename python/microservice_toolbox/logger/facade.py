@@ -24,7 +24,7 @@ from asyncio import (
     get_event_loop as asyncioGetEventLoop,
     get_running_loop as asyncioGetRunningLoop,
 )
-from ctypes import c_int as ctypeC_int, string_at as ctypesStringAt
+from ctypes import c_int as ctypesCInt, string_at as ctypesStringAt
 from json import dumps as jsonDumps, loads as jsonLoads
 from os.path import basename as osPathBasename
 from sys import _getframe as sysGetFrame, stderr as sysStderr
@@ -34,10 +34,10 @@ from typing import (
     Dict as typeDict,
     List as typeList,
     Optional as typeOptional,
-    Set as typeSet,
     Tuple as typeTuple,
     Union as typeUnion,
 )
+from weakref import WeakSet as weakrefWeakSet
 
 from ..utils.lib_loader import LOGGER_CALLBACK_TYPE, load_libunilog
 from .logger import Logger
@@ -57,6 +57,7 @@ class ConfigUpdateListener:
     def __init__(self, parent: 'UniLog') -> None:
         self._parent: 'UniLog' = parent
         self._queue: asyncioQueue[typeDict[str, typeAny]] = asyncioQueue()
+        self._closed: bool = False
 
         # Capture the active event loop to ensure thread-safe dispatching
         try:
@@ -65,18 +66,41 @@ class ConfigUpdateListener:
             self._loop = asyncioGetEventLoop()
 
     def _put(self, data: typeDict[str, typeAny]) -> None:
-        self._loop.call_soon_threadsafe(self._queue.put_nowait, data)
+        if self._closed:
+            return
+        try:
+            self._loop.call_soon_threadsafe(self._queue.put_nowait, data)
+        except RuntimeError as err:
+            sysStderr.write(f"ConfigUpdateListener : event loop closed before update delivery ({err})\n")
+            self.close()
+
+    def close(self) -> None:
+        self._closed = True
+        if hasattr(self, '_parent'):
+            self._parent._async_listeners.discard(self)
+
+    async def aclose(self) -> None:
+        self.close()
 
     def __aiter__(self) -> 'ConfigUpdateListener':
-        self._parent._async_listeners.add(self)
+        if not self._closed:
+            self._parent._async_listeners.add(self)
         return self
 
     async def __anext__(self) -> typeDict[str, typeAny]:
+        if self._closed:
+            raise StopAsyncIteration
         try:
             return await self._queue.get()
         except asyncioCancelledError:
-            self._parent._async_listeners.discard(self)
+            self.close()
             raise
+
+    async def __aenter__(self) -> 'ConfigUpdateListener':
+        return self
+
+    async def __aexit__(self, exc_type: typeAny, exc_val: typeAny, exc_tb: typeAny) -> None:
+        await self.aclose()
 
     def __del__(self) -> None:
         if hasattr(self, '_parent'):
@@ -102,16 +126,17 @@ class UniLog(Logger):
             app_name.encode('utf-8'),
             config_profile.encode('utf-8'),
             logger_profile.encode('utf-8'),
-            ctypeC_int(level_val),
-            ctypeC_int(1 if use_local_notifier else 0),
+            ctypesCInt(level_val),
+            ctypesCInt(1 if use_local_notifier else 0),
             config_handle
         )
         if not self._handle:
             raise RuntimeError("UniLog_Init returned invalid null handle.")
         self._min_level: int = level_val
         self._callback_ref: typeOptional[typeAny] = None  # Keep reference to avoid GC
+        self._notif_callback_ref: typeOptional[typeAny] = None
         self._sync_subscribers: typeList[typeCallable[[typeDict[str, typeAny]], None]] = []
-        self._async_listeners: typeSet[ConfigUpdateListener] = set()
+        self._async_listeners: weakrefWeakSet[ConfigUpdateListener] = weakrefWeakSet()
         self._initialized_bridge: bool = False
 
     ##########################################################################
@@ -181,12 +206,26 @@ class UniLog(Logger):
         try:
             return ctypesStringAt(res_ptr).decode('utf-8')
         finally:
-            if hasattr(lib, "DistConf_FreeString"):
+            if hasattr(lib, "UniLog_FreeString"):
+                lib.UniLog_FreeString(res_ptr)
+            elif hasattr(lib, "DistConf_FreeString"):
                 lib.DistConf_FreeString(res_ptr)
 
     def set_config(self, section: str, key: str, value: str) -> None:
-        """Update a configuration value in the memory configuration."""
-        lib.UniLog_Config_Set(self._handle, section.encode('utf-8'), key.encode('utf-8'), value.encode('utf-8'))
+        """Update a configuration value in memory and raise RuntimeError on Go core failure."""
+        if not self._handle:
+            raise RuntimeError("UniLog session is closed")
+        rc = lib.UniLog_Config_SetEx(self._handle, section.encode('utf-8'), key.encode('utf-8'), value.encode('utf-8'))
+        if rc != 0:
+            raise RuntimeError(f"UniLog_Config_SetEx failed for [{section}.{key}] with code {rc}")
+
+    def flush(self) -> None:
+        """Flush buffered log entries to underlying sinks and raise on error."""
+        if not self._handle:
+            raise RuntimeError("UniLog session is closed")
+        rc = lib.UniLog_FlushEx(self._handle)
+        if rc != 0:
+            raise RuntimeError(f"UniLog_FlushEx failed with code {rc}")
 
     def _dispatch_update(self, json_data: bytes) -> None:
         """Internal bridge called from Go shared library background thread."""
@@ -194,8 +233,12 @@ class UniLog(Logger):
             raw_val = json_data.decode('utf-8')
             data = jsonLoads(raw_val)
 
+            logger_section = data.get("logger") if isinstance(data, dict) else None
+            if isinstance(logger_section, dict) and "level" in logger_section:
+                self._min_level = int(LogLevel.from_str(str(logger_section["level"])))
+
             # 1. Dispatch to synchronous subscribers
-            for cb in self._sync_subscribers:
+            for cb in list(self._sync_subscribers):
                 try:
                     cb(data)
                 except Exception as e:
@@ -284,9 +327,19 @@ class UniLog(Logger):
 
     def close(self) -> None:
         """Manually release the logger session and associated resources."""
-        if hasattr(self, '_handle') and self._handle:
-            lib.UniLog_Close(self._handle)
+        handle = getattr(self, '_handle', None)
+        if handle:
             self._handle = None
+            lib.UniLog_Close(handle)
+        if hasattr(self, '_async_listeners'):
+            for listener in list(self._async_listeners):
+                listener.close()
+            self._async_listeners.clear()
+        if hasattr(self, '_sync_subscribers'):
+            self._sync_subscribers.clear()
+        self._callback_ref = None
+        self._notif_callback_ref = None
+        self._initialized_bridge = False
 
     def __del__(self) -> None:
         self.close()
