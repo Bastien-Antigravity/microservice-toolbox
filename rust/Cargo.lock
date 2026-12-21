@@ -2130,7 +2130,7 @@ checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
 [[package]]
 name = "unilog-rs"
 version = "0.0.1"
-source = "git+https://github.com/Bastien-Antigravity/universal-logger?branch=develop#a499c70c26c6a9305ff9eda5d5cb03deb71dcc90"
+source = "git+https://github.com/Bastien-Antigravity/universal-logger?branch=develop#916342fd0368c62768b6b9728611e0d2b292b46f"
 dependencies = [
  "libc",
  "once_cell",
