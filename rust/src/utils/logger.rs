@@ -76,13 +76,26 @@ impl Logger for UniLogger {
 }
 
 
+#[cfg(test)]
+thread_local! {
+    static STRICT_LOGGER_TEST_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn is_strict_logger_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = STRICT_LOGGER_TEST_OVERRIDE.with(|c| c.get()) {
+        return enabled;
+    }
+    std::env::var("STRICT_LOGGER").as_deref() == Ok("true")
+}
+
 /// Ensures a valid logger is returned, falling back to `Arc<DefaultLogger>` if None.
 /// In strict mode (STRICT_LOGGER=true), panics to prevent microservices from running dark.
 pub fn ensure_safe_logger(logger: Option<Arc<dyn Logger>>) -> Arc<dyn Logger> {
     match logger {
         Some(l) => l,
         None => {
-            if std::env::var("STRICT_LOGGER").as_deref() == Ok("true") {
+            if is_strict_logger_enabled() {
                 panic!("CRITICAL ARCHITECTURAL VIOLATION: Nil logger passed to ensure_safe_logger in strict mode. Microservices must inject a valid logger via bootstrap.");
             }
             Arc::new(DefaultLogger)
@@ -98,8 +111,9 @@ mod tests {
 
     #[test]
     fn test_ensure_safe_logger_fallback() {
-        unsafe { std::env::remove_var("STRICT_LOGGER"); }
+        STRICT_LOGGER_TEST_OVERRIDE.with(|c| c.set(Some(false)));
         let log = ensure_safe_logger(None);
+        STRICT_LOGGER_TEST_OVERRIDE.with(|c| c.set(None));
         log.info("test info");
         log.debug("test debug");
         log.warning("test warning");
@@ -110,11 +124,11 @@ mod tests {
     #[test]
     #[should_panic(expected = "CRITICAL ARCHITECTURAL VIOLATION")]
     fn test_ensure_safe_logger_strict_mode() {
-        unsafe { std::env::set_var("STRICT_LOGGER", "true"); }
+        STRICT_LOGGER_TEST_OVERRIDE.with(|c| c.set(Some(true)));
         let _res = std::panic::catch_unwind(|| {
             let _ = ensure_safe_logger(None);
         });
-        unsafe { std::env::remove_var("STRICT_LOGGER"); }
+        STRICT_LOGGER_TEST_OVERRIDE.with(|c| c.set(None));
         if let Err(err) = _res {
             std::panic::resume_unwind(err);
         }
@@ -122,9 +136,10 @@ mod tests {
 
     #[test]
     fn test_ensure_safe_logger_passthrough() {
-        unsafe { std::env::remove_var("STRICT_LOGGER"); }
+        STRICT_LOGGER_TEST_OVERRIDE.with(|c| c.set(Some(false)));
         let custom: Arc<dyn Logger> = Arc::new(DefaultLogger);
         let log = ensure_safe_logger(Some(custom.clone()));
+        STRICT_LOGGER_TEST_OVERRIDE.with(|c| c.set(None));
         assert!(Arc::ptr_eq(&custom, &log));
     }
 }

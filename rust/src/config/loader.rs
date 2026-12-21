@@ -1178,23 +1178,33 @@ mod tests {
 
     #[test]
     fn test_unmarshal_local() -> Result<(), String> {
-        let _lock = ENV_MUTEX.lock().unwrap();
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join("rust_toolbox_unmarshal_local");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let yaml_path = dir.join("unmarshal.yaml");
         let yaml_str = "local:\n  local_setting: value_xyz\n  item_count: 5";
-        std::fs::write("unmarshal.yaml", yaml_str).map_err(|e| e.to_string())?;
-        
+        std::fs::write(&yaml_path, yaml_str).map_err(|e| e.to_string())?;
+        unsafe {
+            std::env::set_var("CONFIG_PATH", &yaml_path);
+        }
+
         #[derive(serde::Deserialize)]
         struct MyConfig {
             local_setting: String,
             item_count: u64,
         }
 
-        let ac = AppConfig::load_config("unmarshal", None).map_err(|e| e.to_string())?;
+        let load_res = AppConfig::load_config("unmarshal", None);
+        unsafe {
+            std::env::remove_var("CONFIG_PATH");
+        }
+        let _ = std::fs::remove_file(&yaml_path);
+
+        let ac = load_res.map_err(|e| e.to_string())?;
         let cfg: MyConfig = ac.unmarshal_local()?;
-        
+
         assert_eq!(cfg.local_setting, "value_xyz");
         assert_eq!(cfg.item_count, 5);
-        
-        std::fs::remove_file("unmarshal.yaml").ok();
         Ok(())
     }
 
@@ -1311,7 +1321,7 @@ mod tests {
 
     #[test]
     fn test_load_config_from_file() {
-        let _guard = ENV_MUTEX.lock().unwrap();
+        let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join("rust_toolbox_test");
         let _ = std::fs::create_dir_all(&dir);
         let yaml_str = "common:\n  name: file-test\ncapabilities:\n  svc:\n    ip: 5.6.7.8\n    port: '3000'\n    grpc_ip: 5.6.7.8\n    grpc_port: '3001'";
@@ -1334,7 +1344,7 @@ mod tests {
 
     #[test]
     fn test_missing_file_returns_error() {
-        let _guard = ENV_MUTEX.lock().unwrap();
+        let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join("rust_toolbox_missing");
         let _ = std::fs::create_dir_all(&dir);
         let old_dir = std::env::current_dir().unwrap();
@@ -1348,7 +1358,7 @@ mod tests {
 
     #[test]
     fn test_explicit_missing_config_path_and_malformed_yaml_fail_fast() {
-        let _guard = ENV_MUTEX.lock().unwrap();
+        let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join("rust_toolbox_fail_fast");
         let _ = std::fs::create_dir_all(&dir);
 
@@ -1387,7 +1397,7 @@ mod tests {
 
     #[test]
     fn test_env_expansion() {
-        let _guard = ENV_MUTEX.lock().unwrap();
+        let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let yaml_str = "local:\n  host: \"${TEST_HOST:localhost}\"\n  port: \"${TEST_PORT:8080}\"\n  ls_port: \"${LS_PORT:-9020}\"";
         let dir = std::env::temp_dir().join("rust_toolbox_env");
         let _ = std::fs::create_dir_all(&dir);
