@@ -2,8 +2,8 @@ capnproto.org/go/capnp/v3 v3.1.0-alpha.2 h1:93ISpqHf2/3WQlfrBP0tT8Dg/RQc3uq6DV36
 capnproto.org/go/capnp/v3 v3.1.0-alpha.2/go.mod h1:2vT5D2dtG8sJGEoEKU17e+j7shdaYp1Myl8X03B3hmc=
 github.com/Bastien-Antigravity/distributed-config v0.0.2-0.20261220205633-fe9d40f37a24 h1:yOJFVmnFb0AUovUuWxjlyxDR5s1kqOga1u7ZulLUxRE=
 github.com/Bastien-Antigravity/distributed-config v0.0.2-0.20261220205633-fe9d40f37a24/go.mod h1:BIWOzx6gwhjUyTJiElcTICba3vGQS7YnTnLC5Iqt8rM=
-github.com/Bastien-Antigravity/flexible-logger v0.0.2-0.20261221230804-488ce6a1c3ac h1:g+7FD8s5s4hlkcL35CvBAdYbToIXlWYlg2VMfY+fnTI=
-github.com/Bastien-Antigravity/flexible-logger v0.0.2-0.20261221230804-488ce6a1c3ac/go.mod h1:ne9iRq5Z6VTizKUUzNNkHcuoHNFtaqnq6A9yd4fR0KY=
+github.com/Bastien-Antigravity/flexible-logger v0.0.2-0.20261222184606-efc09a78d67d h1:8c2mwIKRCoiG3dvRF347FEeDraJh5RT2QQOQOQUVJR8=
+github.com/Bastien-Antigravity/flexible-logger v0.0.2-0.20261222184606-efc09a78d67d/go.mod h1:xg5ymzA/kFAB6wPjfJr/cGib4HdMPjF9kGuVjhrNL6o=
 github.com/Bastien-Antigravity/safe-socket v0.0.2-0.20261220140017-d3c537d7b719 h1:gi/ZWpEXnBOM8vuCUkNR4Za6omUnDwD5y2xjSvNbA2Y=
 github.com/Bastien-Antigravity/safe-socket v0.0.2-0.20261220140017-d3c537d7b719/go.mod h1:vcz4NwO7YTF1uGea+FYbL1BP+45Ah+FnapZvhpdl1vI=
 github.com/Bastien-Antigravity/universal-logger v0.0.2-0.20261221230902-ede0cc278633 h1:7I4W4ymgXz7JIH2wDONC5NA6Tgl6SZsM5Z8/xLnaA1c=
