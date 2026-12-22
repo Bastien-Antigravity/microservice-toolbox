@@ -206,7 +206,7 @@ impl TeleRemoteService for MockTeleRemoteService {
 async fn test_teleclient_e2e_streaming() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    drop(listener);
+    let incoming = tonic::transport::server::TcpIncoming::from(listener);
 
     let (cmd_tx, cmd_rx) = mpsc::channel(10);
     let registrations = Arc::new(tokio::sync::Mutex::new(Vec::new()));
@@ -218,21 +218,17 @@ async fn test_teleclient_e2e_streaming() {
         cmd_rx: Arc::new(tokio::sync::Mutex::new(Some(cmd_rx))),
     };
 
-    let server_addr = format!("127.0.0.1:{}", port).parse().unwrap();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
     let server_handle = tokio::spawn(async move {
         tonic::transport::Server::builder()
             .add_service(TeleRemoteServiceServer::new(service))
-            .serve_with_shutdown(server_addr, async {
+            .serve_with_incoming_shutdown(incoming, async {
                 let _ = shutdown_rx.await;
             })
             .await
             .unwrap();
     });
-
-    // Wait a brief moment for server to bind
-    tokio::time::sleep(Duration::from_millis(50)).await;
 
     let cmd_executed = Arc::new(AtomicBool::new(false));
     let cmd_executed_clone = cmd_executed.clone();
@@ -255,7 +251,7 @@ async fn test_teleclient_e2e_streaming() {
     client.start();
 
     // 1. Verify Registration sent to server
-    for _ in 0..30 {
+    for _ in 0..80 {
         let regs = registrations.lock().await;
         if !regs.is_empty() {
             break;
@@ -279,7 +275,7 @@ async fn test_teleclient_e2e_streaming() {
     let res = client.send_telemetry("E2E Telemetry Message").await;
     assert!(res.is_ok(), "Telemetry should succeed when connected: {:?}", res);
 
-    for _ in 0..30 {
+    for _ in 0..80 {
         let tels = telemetries.lock().await;
         if !tels.is_empty() {
             break;
@@ -302,7 +298,7 @@ async fn test_teleclient_e2e_streaming() {
     };
     cmd_tx.send(Ok(bot_cmd)).await.unwrap();
 
-    for _ in 0..30 {
+    for _ in 0..80 {
         if cmd_executed.load(Ordering::SeqCst) {
             break;
         }
@@ -621,7 +617,7 @@ async fn test_teleclient_e2e_mtls_and_auth_metadata() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    drop(listener);
+    let incoming = tonic::transport::server::TcpIncoming::from(listener);
 
     let received_auth = Arc::new(tokio::sync::Mutex::new(None));
     let registrations = Arc::new(tokio::sync::Mutex::new(Vec::new()));
@@ -631,21 +627,18 @@ async fn test_teleclient_e2e_mtls_and_auth_metadata() {
         registrations: registrations.clone(),
     };
 
-    let server_addr = format!("127.0.0.1:{}", port).parse().unwrap();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let server_handle = tokio::spawn(async move {
         tonic::transport::Server::builder()
             .tls_config(server_tls)
             .unwrap()
             .add_service(TeleRemoteServiceServer::new(service))
-            .serve_with_shutdown(server_addr, async {
+            .serve_with_incoming_shutdown(incoming, async {
                 let _ = shutdown_rx.await;
             })
             .await
             .unwrap();
     });
-
-    tokio::time::sleep(Duration::from_millis(50)).await;
 
     let client = TeleClient::new("SecureApp", "127.0.0.1", port, None);
     client.set_priority(5);
@@ -667,7 +660,7 @@ async fn test_teleclient_e2e_mtls_and_auth_metadata() {
         .await;
     client.start();
 
-    for _ in 0..30 {
+    for _ in 0..80 {
         if !registrations.lock().await.is_empty() {
             break;
         }

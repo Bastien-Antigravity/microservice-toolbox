@@ -7,7 +7,6 @@
 // -----------------------------------------------------------------------------
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use tokio::sync::Mutex;
 use tonic::{Request, Response, Status};
@@ -46,7 +45,7 @@ impl NotifService for MockNotifServer {
 async fn start_mock_server(success: bool) -> (Arc<Mutex<Option<NotifRequest>>>, String, tokio::sync::oneshot::Sender<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    drop(listener);
+    let incoming = tonic::transport::server::TcpIncoming::from(listener);
 
     let received_req = Arc::new(Mutex::new(None));
     let service = MockNotifServer {
@@ -54,20 +53,18 @@ async fn start_mock_server(success: bool) -> (Arc<Mutex<Option<NotifRequest>>>, 
         received_req: received_req.clone(),
     };
 
-    let server_addr = format!("127.0.0.1:{}", port).parse().unwrap();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
     tokio::spawn(async move {
         tonic::transport::Server::builder()
             .add_service(NotifServiceServer::new(service))
-            .serve_with_shutdown(server_addr, async {
+            .serve_with_incoming_shutdown(incoming, async {
                 let _ = shutdown_rx.await;
             })
             .await
             .unwrap();
     });
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
     (received_req, format!("127.0.0.1:{}", port), shutdown_tx)
 }
 
