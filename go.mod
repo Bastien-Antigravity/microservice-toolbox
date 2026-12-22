@@ -17,7 +17,7 @@ require (
 )
 
 require (
-	github.com/Bastien-Antigravity/flexible-logger v0.0.2-0.20261221230804-488ce6a1c3ac // indirect
+	github.com/Bastien-Antigravity/flexible-logger v0.0.2-0.20261222184606-efc09a78d67d // indirect
 	github.com/colega/zeropool v0.0.0-20230505084239-6fb4a4f75381 // indirect
 	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc // indirect
 	github.com/edsrzf/mmap-go v1.2.0 // indirect
