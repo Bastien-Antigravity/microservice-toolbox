@@ -488,3 +488,85 @@ func TestDialTransportCredentials(t *testing.T) {
 		assert.Nil(t, creds)
 	})
 }
+
+func TestAppConfigServerCredentialsOption(t *testing.T) {
+	pki := generateTestPKI(t)
+
+	t.Run("HasProvisionedTLSKeypair checks both regular files", func(t *testing.T) {
+		assert.False(t, HasProvisionedTLSKeypair(config.LocalTLSConfig{}))
+		assert.False(t, HasProvisionedTLSKeypair(config.LocalTLSConfig{
+			CertFile: "/nonexistent/srv.crt",
+			KeyFile:  "/nonexistent/srv.key",
+		}))
+		assert.True(t, HasProvisionedTLSKeypair(config.LocalTLSConfig{
+			CertFile: pki.ServerCertFile,
+			KeyFile:  pki.ServerKeyFile,
+		}))
+	})
+
+	t.Run("auto mode degrades to local plaintext when pre-populated certs missing", func(t *testing.T) {
+		t.Setenv("BASTIEN_TLS_MODE", "")
+		ac := &config.AppConfig{
+			Local: map[string]interface{}{
+				"tls": map[string]interface{}{
+					"mode": "auto",
+				},
+				"notif_server": map[string]interface{}{
+					"tls": map[string]interface{}{
+						"cert_file": "/nonexistent/notif.crt",
+						"key_file":  "/nonexistent/notif.key",
+					},
+				},
+			},
+		}
+
+		policy := ResolveAppConfigTLSPolicy(ac, "notif_server")
+		assert.False(t, policy.Enabled)
+		assert.Equal(t, "auto", policy.Mode)
+
+		opt, err := NewAppConfigServerCredentialsOption(ac, "notif_server", "127.0.0.1:8444")
+		require.NoError(t, err)
+		assert.NotNil(t, opt)
+	})
+
+	t.Run("strict mode fails fast when certs missing", func(t *testing.T) {
+		t.Setenv("BASTIEN_TLS_MODE", "strict")
+		ac := &config.AppConfig{
+			Local: map[string]interface{}{
+				"config_server": map[string]interface{}{
+					"tls": map[string]interface{}{
+						"cert_file": "/nonexistent/config.crt",
+						"key_file":  "/nonexistent/config.key",
+					},
+				},
+			},
+		}
+
+		opt, err := NewAppConfigServerCredentialsOption(ac, "config_server", "127.0.0.1:3307")
+		assert.Error(t, err)
+		assert.Nil(t, opt)
+	})
+
+	t.Run("provisioned keypair enables dynamic TLS server option", func(t *testing.T) {
+		t.Setenv("BASTIEN_TLS_MODE", "")
+		ac := &config.AppConfig{
+			Local: map[string]interface{}{
+				"config_server": map[string]interface{}{
+					"tls": map[string]interface{}{
+						"cert_file": pki.ServerCertFile,
+						"key_file":  pki.ServerKeyFile,
+						"ca_file":   pki.CAFile,
+					},
+				},
+			},
+		}
+
+		policy := ResolveAppConfigTLSPolicy(ac, "config_server")
+		assert.True(t, policy.Enabled)
+		assert.Equal(t, "auto", policy.Mode)
+
+		opt, err := NewAppConfigServerCredentialsOption(ac, "config_server", "127.0.0.1:3307")
+		require.NoError(t, err)
+		assert.NotNil(t, opt)
+	})
+}

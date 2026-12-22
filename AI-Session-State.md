@@ -154,3 +154,9 @@ Status: Active / Ready
 - **Roles**: `FleetArchitect` / `FleetCommander`
 - **Summary**: Published `safe-socket` (Tier 0), `distributed-config` (Tier 1), and `microservice-toolbox` (Tier 2) to `develop` in dependency order. FleetCommander synced toolbox dependency pins and passed the standalone Go build before pushing.
 - **Verification**: Toolbox strict compliance passed; targeted Python tests passed (20/20). Full Python test collection remains blocked by missing `libsafesocket.dylib`; GitHub Actions status lookup returned HTTP 401. All three repositories reported clean worktrees after push.
+
+
+---
+
+## 2026-12-22 (UTC) — TeleClient Reconnect Hardening & gRPC TLS Promotion (Mission: `ECOSYSTEM-STABILIZATION-2026-12-22`)
+- **Summary**: Propagated handshake `stream.write` errors in `python/microservice_toolbox/teleremote/client.py` before logging registration, downgraded mid-stream `push_menu_update` write failures to `WARNING`, added rate-limited reconnect warning throttling (`tests/test_teleclient_reconnect.py`, `13 passed`), and promoted `HasProvisionedTLSKeypair`, `ResolveAppConfigTLSPolicy`, and `NewAppConfigServerCredentialsOption` into `go/pkg/network/tls.go` (`GOWORK=off go test -race ./go/pkg/network/...` green; `0` promotion candidates fleet-wide).

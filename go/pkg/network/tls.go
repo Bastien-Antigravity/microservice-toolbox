@@ -26,6 +26,7 @@ import (
 
 	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/config"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -390,4 +391,60 @@ func (d *DynamicTransportCredentials) Clone() credentials.TransportCredentials {
 // OverrideServerName is a no-op retained to satisfy credentials.TransportCredentials.
 func (d *DynamicTransportCredentials) OverrideServerName(_ string) error {
 	return nil
+}
+
+// -----------------------------------------------------------------------------
+
+// HasProvisionedTLSKeypair reports whether both cert_file and key_file are configured
+// and exist on disk as regular (non-directory) files.
+func HasProvisionedTLSKeypair(localTLS config.LocalTLSConfig) bool {
+	certPath := strings.TrimSpace(localTLS.CertFile)
+	keyPath := strings.TrimSpace(localTLS.KeyFile)
+	if certPath == "" || keyPath == "" {
+		return false
+	}
+	certInfo, certErr := os.Stat(certPath)
+	keyInfo, keyErr := os.Stat(keyPath)
+	return certErr == nil && !certInfo.IsDir() && keyErr == nil && !keyInfo.IsDir()
+}
+
+// -----------------------------------------------------------------------------
+
+// ResolveAppConfigTLSPolicy resolves a service's TLSPolicy from AppConfig and
+// BASTIEN_TLS_MODE, degrading cleanly to local-only plaintext in "auto" mode when
+// pre-populated certificate files are not present on disk.
+func ResolveAppConfigTLSPolicy(appConfig *config.AppConfig, serviceKey string) TLSPolicy {
+	var localTLS config.LocalTLSConfig
+	var tlsMode string
+	if appConfig != nil {
+		localTLS = appConfig.GetLocalTLSConfig(serviceKey)
+		tlsMode = strings.TrimSpace(appConfig.GetLocalString("tls.mode"))
+	}
+	if tlsMode == "" {
+		tlsMode = strings.TrimSpace(os.Getenv("BASTIEN_TLS_MODE"))
+	}
+	return TLSPolicy{
+		Enabled:  HasProvisionedTLSKeypair(localTLS),
+		Mode:     NormalizeTLSMode(tlsMode),
+		LocalTLS: localTLS,
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+// NewAppConfigServerCredentialsOption constructs a gRPC ServerOption enforcing the
+// service's DynamicTransportCredentials policy resolved from AppConfig.
+func NewAppConfigServerCredentialsOption(appConfig *config.AppConfig, serviceKey, bindAddr string) (grpc.ServerOption, error) {
+	if appConfig == nil {
+		return nil, fmt.Errorf("appConfig is required to resolve gRPC TLS credentials")
+	}
+	bindHost := strings.TrimSpace(bindAddr)
+	if host, _, err := net.SplitHostPort(bindHost); err == nil {
+		bindHost = host
+	}
+	creds, err := NewDynamicTransportCredentials(bindHost, ResolveAppConfigTLSPolicy(appConfig, serviceKey))
+	if err != nil {
+		return nil, err
+	}
+	return grpc.Creds(creds), nil
 }
