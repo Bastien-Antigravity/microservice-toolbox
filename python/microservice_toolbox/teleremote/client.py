@@ -121,6 +121,10 @@ class TeleClient:
         self._tls_mode: str = "auto"
         self._explicit_ssl_credentials = None
 
+        # Rate-limited transient reconnect warning state (Invariant 11.5)
+        self._suppressed_reconnect_warnings: int = 0
+        self._last_reconnect_warn_mono: float = 0.0
+
     # -------------------------------------------------------------------------------------------
 
     def set_priority(self, priority: int) -> "TeleClient":
@@ -360,13 +364,39 @@ class TeleClient:
 
     # -------------------------------------------------------------------------------------------
 
+    def _log_transient_reconnect_warning(self, *, attempt: int, message: str) -> None:
+        """Rate-limits repeated transient reconnect warnings (1st attempt, every 10th, or >=60s)."""
+        now = timeMonotonic()
+        should_warn = (
+            attempt == 0
+            or self._last_reconnect_warn_mono == 0.0
+            or (attempt % 10 == 0)
+            or (now - self._last_reconnect_warn_mono) >= 60.0
+        )
+        if should_warn:
+            suppressed = self._suppressed_reconnect_warnings
+            self._suppressed_reconnect_warnings = 0
+            self._last_reconnect_warn_mono = now
+            if suppressed > 0:
+                self.logger.warning(f"{message} (suppressed {suppressed} intermediate retry warnings)")
+            else:
+                self.logger.warning(message)
+        else:
+            self._suppressed_reconnect_warnings += 1
+            self.logger.debug(message)
+
+    # -------------------------------------------------------------------------------------------
+
     async def _connection_manager(self) -> None:
         addr = f"{self.target_ip}:{self.target_port}"
         backoff = new_critical_strategy(self.logger)
         attempt = 0
 
         while not self._closed:
-            self.logger.info(f"TeleClient connecting to {addr}...")
+            if attempt == 0:
+                self.logger.info(f"TeleClient connecting to {addr}...")
+            else:
+                self.logger.debug(f"TeleClient reconnecting to {addr} (attempt {attempt + 1})...")
             channel = None
             stream = None
             try:
@@ -383,10 +413,14 @@ class TeleClient:
                 except Exception as tls_err:
                     if not self._closed:
                         delay = backoff.get_next_delay(attempt)
-                        attempt += 1
-                        self.logger.warning(
-                            f"TeleClient failed to resolve TLS credentials for {addr}: {tls_err} (retrying in {delay:.2f}s)"
+                        self._log_transient_reconnect_warning(
+                            attempt=attempt,
+                            message=(
+                                f"TeleClient failed to resolve TLS credentials for {addr}: "
+                                f"{tls_err} (retrying in {delay:.2f}s)"
+                            ),
                         )
+                        attempt += 1
                         await asyncioSleep(delay)
                         continue
                     break
@@ -401,13 +435,16 @@ class TeleClient:
                     stream = client.Connect()
                 self._stream = stream
 
-                # 3. Handshake/Initial registration
-                await self._send_registration(stream)
+                # 3. Handshake/Initial registration (propagate write failure before logging registered)
+                await self._send_registration(stream, raise_on_error=True)
             except Exception as e:
                 if not self._closed:
                     delay = backoff.get_next_delay(attempt)
+                    self._log_transient_reconnect_warning(
+                        attempt=attempt,
+                        message=f"TeleClient stream handshake failed for {addr}: {e} (retrying in {delay:.2f}s)",
+                    )
                     attempt += 1
-                    self.logger.warning(f"TeleClient stream creation failed: {e} (retrying in {delay:.2f}s)")
                     if channel:
                         try:
                             await channel.close()
@@ -420,11 +457,19 @@ class TeleClient:
                 break
 
             connected_at = timeMonotonic()
-            self.logger.info("TeleClient successfully registered with tele-remote")
+            if attempt == 0:
+                self.logger.info("TeleClient successfully registered with tele-remote")
+            else:
+                self.logger.debug(f"TeleClient registration sent on reconnect attempt {attempt + 1}")
 
             # 4. Receive loop
             try:
                 async for cmd in stream:
+                    if attempt > 0 or self._suppressed_reconnect_warnings > 0:
+                        self.logger.info("TeleClient reconnected and registered with tele-remote")
+                        attempt = 0
+                        self._suppressed_reconnect_warnings = 0
+                        self._last_reconnect_warn_mono = 0.0
                     if is_enabled():
                         record_event(
                             source="tele_remote",
@@ -454,20 +499,28 @@ class TeleClient:
                         self.logger.warning("TeleClient command channel full, dropping command")
             except Exception as e:
                 if not self._closed:
-                    self.logger.warning(f"TeleClient disconnected from tele-remote: {e}")
+                    if (timeMonotonic() - connected_at) >= 5.0:
+                        self.logger.warning(f"TeleClient disconnected from tele-remote: {e}")
+                    else:
+                        self._log_transient_reconnect_warning(
+                            attempt=attempt,
+                            message=f"TeleClient disconnected from tele-remote: {e}",
+                        )
             finally:
                 await self._disconnect()
 
             if not self._closed:
                 if (timeMonotonic() - connected_at) >= 5.0:
                     attempt = 0
+                    self._suppressed_reconnect_warnings = 0
+                    self._last_reconnect_warn_mono = 0.0
                 delay = backoff.get_next_delay(attempt)
                 attempt += 1
                 await asyncioSleep(delay)
 
     # -------------------------------------------------------------------------------------------
 
-    async def _send_registration(self, stream: typeAny) -> None:
+    async def _send_registration(self, stream: typeAny, *, raise_on_error: bool = False) -> None:
         menu = self.generate_menu_json()
         reg_msg = teleremote_pb2.ComponentMessage(
             component_name=self.component_name,
@@ -491,7 +544,9 @@ class TeleClient:
                     conn_delta=1,
                 )
         except Exception as e:
-            self.logger.error(f"TeleClient failed to send registration: {e}")
+            if raise_on_error:
+                raise
+            self.logger.warning(f"TeleClient failed to push menu registration: {e}")
 
     # -------------------------------------------------------------------------------------------
 
