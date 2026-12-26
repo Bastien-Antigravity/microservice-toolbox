@@ -164,7 +164,7 @@ func LoadConfigWithLogger(profile string, l logger.Logger, specificFlags []strin
 	if explicitMode == ConfigModeLocalOnly && !isLocalOnlyProfile(actualProfile) {
 		engineProfile = "standalone"
 	}
-	dConf, err := distributed_config.NewE(engineProfile)
+	dConf, err := distributed_config.NewEWithLogger(engineProfile, safeLogger)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load distributed config for profile %s: %w", actualProfile, err)
 	}

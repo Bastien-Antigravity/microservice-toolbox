@@ -60,9 +60,12 @@ func (ac *AppConfig) GetPublicIP() string {
 
 // -----------------------------------------------------------------------------
 
-// SetLogger updates the logger after instantiation.
+// SetLogger updates the logger after instantiation and propagates it to distributed-config.
 func (ac *AppConfig) SetLogger(l logger.Logger) {
 	ac.Logger = logger.EnsureSafeLogger(l)
+	if ac.Config != nil {
+		ac.Config.SetLogger(ac.Logger)
+	}
 	ac.Logger.Info("Logger updated successfully")
 }
 
