@@ -8,7 +8,7 @@ require (
 	github.com/Bastien-Antigravity/safe-socket v0.0.2-0.20261226183338-5d485de1bf6b
 	github.com/Bastien-Antigravity/universal-logger v0.0.2-0.20261226054140-ec28e9f8eae6
 	github.com/nats-io/nats.go v1.52.0
-	github.com/spf13/pflag v1.0.10
+	github.com/spf13/pflag v1.1.0
 	github.com/stretchr/testify v1.11.1
 	github.com/vmihailenco/msgpack/v5 v5.4.1
 	google.golang.org/grpc v1.81.1
