@@ -31,6 +31,8 @@ import (
 	"time"
 
 	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/config"
+	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/logger"
+
 	safesocket "github.com/Bastien-Antigravity/safe-socket"
 )
 
@@ -38,8 +40,20 @@ import (
 // Lock-Free Internal State
 // -----------------------------------------------------------------------------
 
+type edgeKey struct {
+	source   string
+	target   string
+	protocol string
+}
+
+type safeSocketFramingKey struct {
+	transport string
+	profile   string
+}
+
 var (
 	// enabled is the lock-free atomic switch for the entire WireTap subsystem.
+	// Defaults to false (opt-in) until ConfigureFromConfig or SetEnabled(true) enables it.
 	enabled atomic.Bool
 
 	// localService stores the canonical service ID of the current process.
@@ -57,8 +71,11 @@ var (
 	// authToken stores the optional M2M bearer token sent on WireTap ingest POSTs.
 	authToken atomic.Pointer[string]
 
-	// edges stores observed local edges keyed by "source|target|protocol" using lock-free reads.
+	// edges stores observed local edges keyed by edgeKey{source, target, protocol} using lock-free reads.
 	edges sync.Map
+
+	// safeSocketFramingCache caches formatted "SafeSocket/<TRANSPORT> (<profile>)" strings.
+	safeSocketFramingCache sync.Map
 
 	// edgeCount tracks approximate local edge cardinality for MaxEdges enforcement.
 	edgeCount atomic.Int64
@@ -66,8 +83,14 @@ var (
 	// portServiceMap maps "port" -> canonical capability name for peer identification.
 	portServiceMap sync.Map
 
-	// reporterOnce ensures the background reporter goroutine starts at most once.
-	reporterOnce sync.Once
+	// reporterMu coordinates deterministic reporterLoop startup and Shutdown().
+	reporterMu      sync.Mutex
+	reporterStopCh  chan struct{}
+	reporterDoneCh  chan struct{}
+	reporterRunning bool
+
+	// reporterLogger stores an optional injected logger for 60s-throttled push failure warnings.
+	reporterLogger atomic.Pointer[logger.Logger]
 
 	// sampleCounter provides lock-free power-of-two sampling state.
 	sampleCounter atomic.Uint32
@@ -83,7 +106,7 @@ func init() {
 	defaultInst := buildInstanceID(defaultSvc)
 	instanceID.Store(&defaultInst)
 	safesocket.SetTelemetryHook(handleSafeSocketEvent)
-	SetEnabled(true)
+	SetEnabled(false)
 }
 
 func buildInstanceID(serviceID string) string {
@@ -189,10 +212,69 @@ func GetLocalService() string {
 // Configuration & Safe-Socket Bridge Initialization
 // -----------------------------------------------------------------------------
 
+// SetLogger binds an optional 11-level Logger for 60s-throttled WireTap background reporter warnings.
+func SetLogger(l logger.Logger) {
+	if l == nil {
+		reporterLogger.Store(nil)
+		return
+	}
+	reporterLogger.Store(&l)
+}
+
+// Shutdown deterministically stops the background WireTap reporter goroutine if running.
+func Shutdown() {
+	reporterMu.Lock()
+	if !reporterRunning {
+		reporterMu.Unlock()
+		return
+	}
+	stopCh := reporterStopCh
+	doneCh := reporterDoneCh
+	reporterRunning = false
+	reporterStopCh = nil
+	reporterDoneCh = nil
+	reporterMu.Unlock()
+
+	if stopCh != nil {
+		close(stopCh)
+	}
+	if doneCh != nil {
+		<-doneCh
+	}
+}
+
+func startReporterIfNeeded() {
+	reporterMu.Lock()
+	defer reporterMu.Unlock()
+	if reporterRunning {
+		return
+	}
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	reporterStopCh = stopCh
+	reporterDoneCh = doneCh
+	reporterRunning = true
+	go func() {
+		defer close(doneCh)
+		reporterLoop(stopCh)
+	}()
+}
+
 // ConfigureFromConfig initializes WireTap from validated AppConfig, registers the lock-free
 // safe-socket telemetry hook, populates the port-to-service lookup table from capabilities,
 // and starts the background reporter loop.
 func ConfigureFromConfig(serviceName string, appConfig *config.AppConfig) {
+	ConfigureFromConfigWithLogger(serviceName, appConfig, nil)
+}
+
+// ConfigureFromConfigWithLogger initializes WireTap from validated AppConfig and binds
+// an optional 11-level Logger for rate-limited background reporter diagnostics.
+func ConfigureFromConfigWithLogger(serviceName string, appConfig *config.AppConfig, l logger.Logger) {
+	if l != nil {
+		SetLogger(l)
+	} else if appConfig != nil && appConfig.Logger != nil {
+		SetLogger(appConfig.Logger)
+	}
 	SetLocalService(serviceName)
 
 	rawEnabled := appConfig.GetLocalString("wiretap_enabled")
@@ -246,10 +328,18 @@ func ConfigureFromConfig(serviceName string, appConfig *config.AppConfig) {
 	SetEnabled(initialEnabled)
 
 	if GetLocalService() != "web_interface" {
-		reporterOnce.Do(func() {
-			go reporterLoop()
-		})
+		startReporterIfNeeded()
 	}
+}
+
+func cachedSafeSocketFraming(transport, profile string) string {
+	k := safeSocketFramingKey{transport: transport, profile: profile}
+	if val, ok := safeSocketFramingCache.Load(k); ok {
+		return val.(string)
+	}
+	formatted := fmt.Sprintf("SafeSocket/%s (%s)", strings.ToUpper(transport), profile)
+	actual, _ := safeSocketFramingCache.LoadOrStore(k, formatted)
+	return actual.(string)
 }
 
 func handleSafeSocketEvent(ev safesocket.TelemetryEvent) {
@@ -294,7 +384,7 @@ func handleSafeSocketEvent(ev safesocket.TelemetryEvent) {
 		category = "lifecycle"
 	}
 
-	framing := fmt.Sprintf("SafeSocket/%s (%s)", strings.ToUpper(ev.Transport), ev.ProfileName)
+	framing := cachedSafeSocketFraming(ev.Transport, ev.ProfileName)
 	connDelta := int64(0)
 	if ev.EventType == safesocket.TelemetryEventConnect || ev.EventType == safesocket.TelemetryEventAccept {
 		connDelta = 1
@@ -381,10 +471,7 @@ func RecordEventWithConnDelta(
 	if srcNorm == "" || tgtNorm == "" {
 		return
 	}
-	protoUpper := strings.ToUpper(strings.TrimSpace(protocol))
-	if protoUpper == "" {
-		protoUpper = "TCP"
-	}
+	protoUpper := normalizeProtoUpper(protocol)
 	if channel == "" {
 		channel = strings.ToLower(protoUpper) + ":default"
 	}
@@ -395,7 +482,7 @@ func RecordEventWithConnDelta(
 		direction = "outbound"
 	}
 
-	edgeKey := srcNorm + "|" + tgtNorm + "|" + protoUpper
+	key := edgeKey{source: srcNorm, target: tgtNorm, protocol: protoUpper}
 	nowMs := time.Now().UnixMilli()
 
 	if framing == "" {
@@ -403,11 +490,13 @@ func RecordEventWithConnDelta(
 	}
 
 	var edge *atomicEdgeEntry
-	if val, ok := edges.Load(edgeKey); ok {
+	if val, ok := edges.Load(key); ok {
 		edge = val.(*atomicEdgeEntry)
 		if framing != "" && framing != "raw" {
-			fCopy := framing
-			edge.framing.Store(&fCopy)
+			if cur := edge.framing.Load(); cur == nil || *cur != framing {
+				fCopy := framing
+				edge.framing.Store(&fCopy)
+			}
 		}
 	} else {
 		if !tryReserveEdgeSlot() {
@@ -420,14 +509,16 @@ func RecordEventWithConnDelta(
 			protocol: protoUpper,
 		}
 		newEdge.framing.Store(&fCopy)
-		actual, loaded := edges.LoadOrStore(edgeKey, newEdge)
+		actual, loaded := edges.LoadOrStore(key, newEdge)
 		edge = actual.(*atomicEdgeEntry)
 		if loaded {
-			// Another goroutine inserted edgeKey concurrently; release our reserved slot.
+			// Another goroutine inserted key concurrently; release our reserved slot.
 			edgeCount.Add(-1)
 			if framing != "" && framing != "raw" {
-				fUpdate := framing
-				edge.framing.Store(&fUpdate)
+				if cur := edge.framing.Load(); cur == nil || *cur != framing {
+					fUpdate := framing
+					edge.framing.Store(&fUpdate)
+				}
 			}
 		}
 	}
@@ -491,7 +582,24 @@ func RecordEventWithConnDelta(
 	}
 	chEntry.lastSeenMs.Store(nowMs)
 	if payloadSummary != "" {
-		pCopy := SanitizePayloadSummary(payloadSummary)
-		chEntry.lastPayload.Store(&pCopy)
+		pSan := SanitizePayloadSummary(payloadSummary)
+		if cur := chEntry.lastPayload.Load(); cur == nil || *cur != pSan {
+			pCopy := pSan
+			chEntry.lastPayload.Store(&pCopy)
+		}
 	}
+}
+
+func normalizeProtoUpper(raw string) string {
+	switch raw {
+	case "SAFESOCKET", "GRPC", "NATS", "HTTP", "HTTPS", "TCP", "SSE", "SQL", "UDP", "RUDP", "SHM":
+		return raw
+	case "":
+		return "TCP"
+	}
+	upper := strings.ToUpper(strings.TrimSpace(raw))
+	if upper == "" {
+		return "TCP"
+	}
+	return upper
 }

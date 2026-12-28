@@ -36,9 +36,8 @@ Verifies memory-safe Cargo compilation and unit coverage across both default lea
 
 ### 4. C++17 & C11 Parity Testing
 Validates C++17 headers, pure C11 contract headers, and dynamic `libdistconf`/`libsafesocket`/`libnotif` FFI links via the authoritative CMake + CTest build:
-- **Command (Authoritative CI route)**: `cd cpp && cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel && ctest --test-dir build --output-on-failure`
-- **Alternative Makefile route**: `make -C cpp test && make -C cpp clean`
-- **Key Focus**: All 7 test suites (`test_version`, `test_contracts_c` under `-std=c11`, `test_config`, `test_spec`, `test_modules` covering Connectivity/Lifecycle/Business/Serializers/Logger/WireTap/ConnManager, `test_notification`, and `test_specs_conformance`).
+- **Command (Authoritative CI route)**: `cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release && cmake --build cpp/build --parallel && ctest --test-dir cpp/build --output-on-failure`
+- **Key Focus**: All 7 test suites (`test_version`, `test_contracts_c` under `-std=c11`, `test_config`, `test_spec`, `test_modules` covering Connectivity/Lifecycle/Business/Serializers/Logger+SourceLocation/WireTap/ConnManager, `test_notification`, and `test_specs_conformance`).
 
 ### 5. Multi-Language Serialization & Transport Integration Matrix
 This suite validates cross-language roundtrip capability across all 4 compiled/interpreted SDKs (Go ⇄ Python ⇄ Rust ⇄ C++) using JSON and MessagePack, plus live `SafeSocket` framed transport echo & WireTap `SAFESOCKET` recording (fail-fast when `CI=true` or `REQUIRE_SAFESOCKET=true`).

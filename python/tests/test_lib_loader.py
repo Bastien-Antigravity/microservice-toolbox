@@ -3,13 +3,13 @@
 
 """
 ESSENTIAL PROCESS:
-Unit tests validating the unified CGO dynamic library loader (utils.lib_loader)
-and its facades across microservice-toolbox.
+Unit tests validating the unified CGO dynamic library loader (utils.lib_loader),
+C ABI v1 verification for libdistconf, lazy library loading, and unilog SSoT delegation.
 
 DATA FLOW:
 1. Input: Dynamic libraries on host/workspace filesystem.
-2. Logic: Verifies path resolution, FFI function signature binding, singleton caching,
-          and backward compatibility facades in config.lib_loader and logger.lib_loader.
+2. Logic: Verifies path resolution, libdistconf C ABI v1 bindings, lazy loader access,
+          and that UniLog delegates directly to universal-logger SSoT.
 3. Output: Pytest assertions on ctypes.CDLL instances and exported symbols.
 
 KEY PARAMETERS:
@@ -20,9 +20,9 @@ import os
 import sys
 
 from microservice_toolbox.utils.lib_loader import (
+    DISTCONF_ABI_VERSION,
     get_platform_extension,
     load_libdistconf,
-    load_libunilog,
     resolve_library_path,
 )
 
@@ -38,48 +38,55 @@ def test_platform_extension():
 
 
 def test_resolve_library_path():
-    unilog_path = resolve_library_path("libunilog")
-    assert unilog_path is not None
-    assert os.path.exists(unilog_path)
-    assert "libunilog" in unilog_path
+    distconf_path = resolve_library_path("libdistconf")
+    assert distconf_path is not None
+    assert os.path.exists(distconf_path)
+    assert "libdistconf" in distconf_path
 
 
-def test_load_libunilog():
-    handle = load_libunilog()
-    assert handle is not None
-    assert hasattr(handle, "UniLog_Init")
-    assert hasattr(handle, "UniLog_LogWithMetadata")
-    assert hasattr(handle, "UniLog_Close")
-    assert hasattr(handle, "UniLog_SetLevel")
+def test_load_libdistconf_abi_v1():
+    import subprocess
 
-
-def test_load_libdistconf():
     handle = load_libdistconf()
     assert handle is not None
     assert hasattr(handle, "DistConf_New")
     assert hasattr(handle, "DistConf_Close")
     assert hasattr(handle, "DistConf_Get")
     assert hasattr(handle, "DistConf_GetRESTAddress")
+    if hasattr(handle, "DistConf_GetABIVersion"):
+        assert handle.DistConf_GetABIVersion() == DISTCONF_ABI_VERSION
+
+    # Verify standalone libdistconf.dylib C ABI v1 symbols in a clean process (without libunilog loaded)
+    check_code = (
+        "from microservice_toolbox.utils.lib_loader import DISTCONF_ABI_VERSION, load_libdistconf; "
+        "h = load_libdistconf(); "
+        "assert h is not None; "
+        "assert h.DistConf_GetABIVersion() == DISTCONF_ABI_VERSION; "
+        "assert hasattr(h, 'DistConf_GetLastErrorCode'); "
+        "assert hasattr(h, 'DistConf_IsValid')"
+    )
+    res = subprocess.run([sys.executable, "-c", check_code], capture_output=True, text=True, timeout=15)
+    assert res.returncode == 0, f"standalone libdistconf ABI v1 check failed: {res.stderr}"
 
 
 def test_direct_module_integrations():
     import microservice_toolbox.config.loader as cfg_loader
     import microservice_toolbox.logger.facade as log_facade
+    from unilog import UniLog as UpstreamUniLog
 
-    assert cfg_loader.lib is not None
-    assert hasattr(cfg_loader.lib, "DistConf_New")
-    assert log_facade.lib is not None
-    assert hasattr(log_facade.lib, "UniLog_Init")
+    lib = cfg_loader._get_distconf_lib()
+    assert lib is not None
+    assert hasattr(lib, "DistConf_New")
+    # Facade must delegate directly to upstream universal-logger SSoT (no wrapper frame)
+    assert log_facade.UniLog is UpstreamUniLog
 
 
 def test_utils_exports():
     from microservice_toolbox.utils import (
         load_libdistconf as lld,
-        load_libunilog as llu,
         resolve_library_path as rlp,
     )
     assert rlp is resolve_library_path
-    assert llu is load_libunilog
     assert lld is load_libdistconf
 
 

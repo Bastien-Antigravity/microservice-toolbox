@@ -18,10 +18,13 @@
 """
 
 from asyncio import get_running_loop as asyncioGetRunningLoop
+from atexit import register as atexitRegister
 from concurrent.futures import ThreadPoolExecutor as concurrentThreadPoolExecutor
-from ctypes import c_double as ctypesC_double, string_at as ctypesStringAt
-from grpc import RpcError as grpcRpcError, insecure_channel as grpcInsecureChannel
+from ctypes import c_double as ctypesCDouble, string_at as ctypesStringAt
+from threading import Lock as threadingLock
 from typing import Optional as typeOptional, Tuple as typeTuple
+
+from grpc import RpcError as grpcRpcError, insecure_channel as grpcInsecureChannel
 
 from .grpc_client import notif_service_pb2, notif_service_pb2_grpc
 from ..logger import Logger, ensure_safe_logger
@@ -29,8 +32,28 @@ from ..utils.lib_loader import load_libnotif
 
 DEFAULT_TIMEOUT = 5.0
 
-# Dedicated thread pool executor to safely execute CGO invocations across OS threads
-_notif_executor = concurrentThreadPoolExecutor(max_workers=4)
+# Lazily initialized dedicated thread pool executor for CGO/gRPC dispatches
+_notif_executor_lock = threadingLock()
+_notif_executor: typeOptional[concurrentThreadPoolExecutor] = None
+
+
+def _shutdown_notif_executor() -> None:
+    global _notif_executor
+    with _notif_executor_lock:
+        executor = _notif_executor
+        _notif_executor = None
+    if executor is not None:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
+def _get_notif_executor() -> concurrentThreadPoolExecutor:
+    global _notif_executor
+    if _notif_executor is None:
+        with _notif_executor_lock:
+            if _notif_executor is None:
+                _notif_executor = concurrentThreadPoolExecutor(max_workers=4, thread_name_prefix="notif-dispatch")
+                atexitRegister(_shutdown_notif_executor)
+    return _notif_executor
 
 # -----------------------------------------------------------------------------------------------
 # NotificationClient
@@ -118,7 +141,7 @@ class NotificationClient:
         loop = asyncioGetRunningLoop()
         dispatch_fn = self._dispatch_c_call if self._lib is not None else self._dispatch_grpc_call
         rc, err_str = await loop.run_in_executor(
-            _notif_executor,
+            _get_notif_executor(),
             dispatch_fn,
             level, message, attachment, *tags
         )
@@ -144,7 +167,7 @@ class NotificationClient:
             raise RuntimeError("notification client is closed")
 
         dispatch_fn = self._dispatch_c_call if self._lib is not None else self._dispatch_grpc_call
-        future = _notif_executor.submit(
+        future = _get_notif_executor().submit(
             dispatch_fn, level, message, attachment, *tags
         )
         rc, err_str = future.result()
@@ -198,7 +221,7 @@ class NotificationClient:
             msg_b,
             att_b,
             tags_b,
-            ctypesC_double(self.timeout),
+            ctypesCDouble(self.timeout),
         )
 
         err_str = ""

@@ -76,8 +76,20 @@ pub async fn connect(
             let log_reconnect = log_reconnect.clone();
             let client_id_reconnect = client_id_reconnect.clone();
             async move {
-                if let async_nats::Event::Connected = event {
-                    log_reconnect.info(&format!("[{}] NATS successfully reconnected", client_id_reconnect));
+                match event {
+                    async_nats::Event::Connected => {
+                        log_reconnect.logon(&format!("[{}] NATS session re-established", client_id_reconnect));
+                    }
+                    async_nats::Event::Disconnected => {
+                        log_reconnect.warning(&format!("[{}] NATS disconnected", client_id_reconnect));
+                    }
+                    async_nats::Event::Closed => {
+                        log_reconnect.logout(&format!("[{}] NATS connection closed", client_id_reconnect));
+                    }
+                    async_nats::Event::ClientError(err) => {
+                        log_reconnect.error(&format!("[{}] NATS client error: {}", client_id_reconnect, err));
+                    }
+                    _ => {}
                 }
             }
         });
@@ -106,6 +118,6 @@ pub async fn connect(
 
     let client = connect_opts.connect(&cfg.servers[..]).await?;
 
-    log.info(&format!("[{}] Successfully connected to NATS at {:?}", cfg.client_id, cfg.servers));
+    log.logon(&format!("[{}] NATS session established at {:?}", cfg.client_id, cfg.servers));
     Ok(client)
 }

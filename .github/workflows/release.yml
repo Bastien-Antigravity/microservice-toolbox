@@ -38,6 +38,10 @@ jobs:
             echo "ERROR: Release tag '${GITHUB_REF_NAME}' does not match VERSION.txt ('${VERSION}', expected '${EXPECTED_TAG}')" >&2
             exit 1
           fi
+          if [ -f rust/Cargo.toml ] && ! grep -Eq "^version[[:space:]]*=[[:space:]]*\"${VERSION}\"" rust/Cargo.toml; then
+            echo "ERROR: rust/Cargo.toml version does not match VERSION.txt (${VERSION})" >&2
+            exit 1
+          fi
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "Release version verified: $VERSION (tag: $GITHUB_REF_NAME)"
 
@@ -138,12 +142,14 @@ jobs:
             cargo test --manifest-path rust/Cargo.toml --locked
             cargo check --manifest-path rust/Cargo.toml --all-targets --features full --locked
             cargo test --manifest-path rust/Cargo.toml --features full --locked
+            RUSTFLAGS="-L $HOME/.bastien/lib" cargo check --manifest-path rust/Cargo.toml --all-targets --features full,unilog --locked
             cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release
             cmake --build cpp/build --parallel
             ctest --test-dir cpp/build --output-on-failure
           elif [ "${{ matrix.os }}" = "macos-latest" ]; then
             cargo test --manifest-path rust/Cargo.toml --locked
             cargo test --manifest-path rust/Cargo.toml --features full --locked
+            RUSTFLAGS="-L $HOME/.bastien/lib" cargo check --manifest-path rust/Cargo.toml --all-targets --features full,unilog --locked
             cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release
             cmake --build cpp/build --parallel
             ctest --test-dir cpp/build --output-on-failure

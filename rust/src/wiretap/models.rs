@@ -42,9 +42,52 @@ fn kv_secret_re() -> &'static Regex {
 
 //-----------------------------------------------------------------------------------------------
 
+fn contains_ascii_fold(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let nlen = needle_lower.len();
+    if nlen == 0 || haystack.len() < nlen {
+        return false;
+    }
+    haystack.windows(nlen).any(|w| {
+        w.iter()
+            .zip(needle_lower.iter())
+            .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+    })
+}
+
+#[inline]
+fn may_contain_secret(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.windows(4).any(|w| w == b"ENC(") {
+        return true;
+    }
+    if contains_ascii_fold(bytes, b"bearer") {
+        return true;
+    }
+    if !bytes.contains(&b':') && !bytes.contains(&b'=') {
+        return false;
+    }
+    contains_ascii_fold(bytes, b"password")
+        || contains_ascii_fold(bytes, b"passwd")
+        || contains_ascii_fold(bytes, b"secret")
+        || contains_ascii_fold(bytes, b"api_key")
+        || contains_ascii_fold(bytes, b"apikey")
+        || contains_ascii_fold(bytes, b"token")
+        || contains_ascii_fold(bytes, b"authorization")
+}
+
 pub fn sanitize_payload_summary(raw: &str) -> String {
     if raw.is_empty() {
         return String::new();
+    }
+    if !may_contain_secret(raw) {
+        if raw.len() <= MAX_PAYLOAD_SUMMARY_BYTES {
+            return raw.to_string();
+        }
+        let mut cut = MAX_PAYLOAD_SUMMARY_BYTES - 3;
+        while cut > 0 && !raw.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        return format!("{}...", &raw[..cut]);
     }
     let after_enc = if raw.contains("ENC(") {
         let mut out = String::with_capacity(raw.len());

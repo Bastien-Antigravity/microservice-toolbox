@@ -4,18 +4,19 @@
 """
 ESSENTIAL PROCESS:
 Cross-service and cross-brain mission trace correlation (X-Bastien-Mission-ID)
-for Python microservices. Sanitizes, extracts, injects, and binds mission_id
-across ASGI/FastAPI requests, NATS headers, ContextVar task state, and UniLog
-structured metadata.
+for Python microservices. Sanitizes, extracts, and injects mission_id across
+ASGI/FastAPI requests, NATS headers, and ContextVar task state without mutating
+global logger metadata.
+Failure Policy: Invalid or oversized mission IDs sanitize to empty strings.
 
 DATA FLOW:
 1. Input: Inbound HTTP/NATS headers or X_BASTIEN_MISSION_ID environment variable.
-2. Logic: Validates ASCII header safety, stores in ContextVar, and binds UniLog metadata.
+2. Logic: Validates ASCII header safety and stores mission ID strictly in ContextVar.
 3. Output: Propagated X-Bastien-Mission-ID header on responses and outbound requests.
 
 KEY PARAMETERS:
 - HEADER_MISSION_ID: Canonical wire header ('X-Bastien-Mission-ID').
-- METADATA_KEY: Canonical universal-logger metadata key ('mission_id').
+- METADATA_KEY: Canonical structured correlation key ('mission_id').
 - ENV_MISSION_ID: Process environment seed ('X_BASTIEN_MISSION_ID').
 """
 
@@ -64,21 +65,18 @@ def get_mission_id() -> str:
 
 
 def set_mission_id(mission_id: str, *, logger: typeOptional[typeAny] = None) -> str:
-    """Sets the active task-scoped mission ID and optionally binds UniLog metadata."""
+    """Sets the active task-scoped mission ID in ContextVar without mutating global logger metadata."""
+    _ = logger
     clean = sanitize_mission_id(mission_id)
     _ACTIVE_MISSION_ID.set(clean)
-    if clean and logger is not None:
-        add_meta = getattr(logger, "add_metadata", None)
-        if callable(add_meta):
-            add_meta(METADATA_KEY, clean)
     return clean
 
 
 # -----------------------------------------------------------------------------------------------
 
 
-def bind_from_env(logger: typeOptional[typeAny]) -> str:
-    """Binds X_BASTIEN_MISSION_ID to logger metadata during cold bootstrap if present."""
+def bind_from_env(logger: typeOptional[typeAny] = None) -> str:
+    """Reads X_BASTIEN_MISSION_ID into ContextVar during cold bootstrap if present."""
     clean = sanitize_mission_id(osGetenv(ENV_MISSION_ID))
     if clean:
         set_mission_id(clean, logger=logger)
@@ -148,10 +146,6 @@ class MissionIDMiddleware:
             mission_id = sanitize_mission_id(osGetenv(ENV_MISSION_ID))
 
         token = _ACTIVE_MISSION_ID.set(mission_id)
-        if mission_id and self.logger is not None:
-            add_meta = getattr(self.logger, "add_metadata", None)
-            if callable(add_meta):
-                add_meta(METADATA_KEY, mission_id)
 
         async def send_with_header(message: typeDict[str, typeAny]) -> None:
             if mission_id and message.get("type") == "http.response.start":

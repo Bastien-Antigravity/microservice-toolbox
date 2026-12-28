@@ -16,7 +16,7 @@ KEY PARAMETERS:
 """
 
 from threading import Lock as threadingLock, Thread as threadingThread
-from time import sleep as timeSleep
+from time import monotonic as timeMonotonic, sleep as timeSleep
 from typing import TYPE_CHECKING as typeChecking, Any as typeAny, Optional as typeOptional, Tuple as typeTuple
 
 from .. import wiretap
@@ -82,6 +82,8 @@ class ManagedConnection:
         self._closed = False
         self._lock = threadingLock()
         self._dial_lock = threadingLock()
+        self._last_reconnect_warn: float = 0.0
+        self._suppressed_reconnect_warns: int = 0
 
     # -----------------------------------------------------------------------------------------------
 
@@ -197,8 +199,10 @@ class ManagedConnection:
                         self.nm.logger.debug(f"{self.Name} : close after shutdown failed: {close_err}")
                     raise NoConnectionError(f"{self.Name} : connection closed during dial")
                 self.current_conn = conn
+                self._last_reconnect_warn = 0.0
+                self._suppressed_reconnect_warns = 0
             self._emit_wiretap_lifecycle(1, "connect")
-            self.nm.logger.info(f"{self.Name} : Reconnected to {ep.address}")
+            self.nm.logger.logon(f"{self.Name} : Connected to {ep.address}")
             return ep
 
     # -----------------------------------------------------------------------------------------------
@@ -357,6 +361,8 @@ class ManagedConnection:
                     self.current_conn = None
         if had_conn:
             self._emit_wiretap_lifecycle(-1, "disconnect")
+            if self.nm is not None and self.nm.logger is not None:
+                self.nm.logger.logout(f"{self.Name} : Disconnected from {self.endpoint.address}")
 
     # -----------------------------------------------------------------------------------------------
 
@@ -364,6 +370,29 @@ class ManagedConnection:
         """Attempts to reconnect according to the parent NetworkManager's max_retries policy."""
         limit = self.nm.max_retries if self.nm is not None else 0
         self._reconnect_with_limit(limit)
+
+    # -----------------------------------------------------------------------------------------------
+
+    def _log_reconnect_failure(self, *, attempt: int, address: str, err: Exception, delay: float) -> None:
+        """Logs reconnect failures at WARNING every 30s (first attempt immediately) and DEBUG in-between."""
+        if self.nm is None or self.nm.logger is None:
+            return
+        now = timeMonotonic()
+        if attempt == 1 or self._last_reconnect_warn == 0.0 or (now - self._last_reconnect_warn) >= 30.0:
+            suppressed = self._suppressed_reconnect_warns
+            self._suppressed_reconnect_warns = 0
+            self._last_reconnect_warn = now
+            suffix = f" (suppressed {suppressed} intermediate retries)" if suppressed > 0 else ""
+            self.nm.logger.warning(
+                f"{self.Name} : Reconnect attempt {attempt} to {address} failed: {err}. "
+                f"Retrying in {delay:.2f}s...{suffix}"
+            )
+        else:
+            self._suppressed_reconnect_warns += 1
+            self.nm.logger.debug(
+                f"{self.Name} : Reconnect attempt {attempt} to {address} failed: {err}. "
+                f"Retrying in {delay:.2f}s..."
+            )
 
     # -----------------------------------------------------------------------------------------------
 
@@ -414,12 +443,17 @@ class ManagedConnection:
                     self._sync_app_config()
 
                 delay = self.nm.get_next_delay(i)
+                self._log_reconnect_failure(attempt=attempt, address=ep.address, err=e, delay=delay)
                 timeSleep(delay)
                 i += 1
 
         with self._lock:
             self._reconnecting = False
         ep = self._current_endpoint()
+        if self.nm is not None and self.nm.logger is not None:
+            self.nm.logger.error(
+                f"{self.Name} : Reached max retries ({max_retries}) for {ep.address}: {last_err}"
+            )
         raise MaxRetriesReachedError(
             f"{self.Name} : reached max retries {max_retries} for {ep.address}"
         ) from last_err

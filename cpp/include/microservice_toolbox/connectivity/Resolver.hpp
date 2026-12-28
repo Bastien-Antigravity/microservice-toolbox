@@ -1,6 +1,7 @@
 // -----------------------------------------------------------------------------
 // ESSENTIAL PROCESS:
 // Resolves configured capability network addresses strictly from AppConfig inputs.
+// Failure Policy: Fail-fast std::invalid_argument on empty configured IP or port.
 //
 // DATA FLOW:
 // Config Address Input -> Validation + Host/Port Split -> Final Bind Address
@@ -17,18 +18,6 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
-
-#if defined(_WIN32)
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#else
-#include <arpa/inet.h>
-#include <ifaddrs.h>
-#include <net/if.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
-#endif
 
 namespace microservice_toolbox {
 namespace connectivity {
@@ -116,43 +105,6 @@ public:
 
     bool IsLoopback(const std::string& ip) const {
         return is_loopback(ip);
-    }
-
-    // -----------------------------------------------------------------------------
-
-    std::string get_primary_interface_ip() const {
-        std::string resolved;
-#if !defined(_WIN32)
-        struct ifaddrs* ifaddr = nullptr;
-        if (::getifaddrs(&ifaddr) == 0 && ifaddr != nullptr) {
-            for (struct ifaddrs* ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next) {
-                if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) {
-                    continue;
-                }
-                if ((ifa->ifa_flags & IFF_UP) == 0 || (ifa->ifa_flags & IFF_LOOPBACK) != 0) {
-                    continue;
-                }
-                char buf[INET_ADDRSTRLEN] = {0};
-                const auto* sin = reinterpret_cast<const sockaddr_in*>(ifa->ifa_addr);
-                if (inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf)) != nullptr) {
-                    std::string candidate(buf);
-                    if (!candidate.empty() && !is_loopback(candidate)) {
-                        resolved = candidate;
-                        break;
-                    }
-                }
-            }
-            ::freeifaddrs(ifaddr);
-        }
-#endif
-        if (resolved.empty()) {
-            throw std::runtime_error("Resolver: no primary network interface found");
-        }
-        return resolved;
-    }
-
-    std::string GetPrimaryInterfaceIP() const {
-        return get_primary_interface_ip();
     }
 
     // -----------------------------------------------------------------------------

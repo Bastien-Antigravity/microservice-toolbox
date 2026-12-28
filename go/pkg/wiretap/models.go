@@ -137,11 +137,66 @@ var (
 	kvSecretRE     = regexp.MustCompile(`(?i)\b(password|passwd|secret|api_key|apikey|token|authorization)(\s*[:=]\s*)([^\s,&;"']+)`)
 )
 
+func containsASCIIFold(haystack, needleLower string) bool {
+	n := len(needleLower)
+	if n == 0 || len(haystack) < n {
+		return false
+	}
+	limit := len(haystack) - n
+	for i := 0; i <= limit; i++ {
+		match := true
+		for j := 0; j < n; j++ {
+			c := haystack[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != needleLower[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+func needsPayloadRedactionScan(s string) bool {
+	if strings.Contains(s, "ENC(") {
+		return true
+	}
+	if containsASCIIFold(s, "bearer") {
+		return true
+	}
+	if strings.IndexByte(s, ':') < 0 && strings.IndexByte(s, '=') < 0 {
+		return false
+	}
+	return containsASCIIFold(s, "password") ||
+		containsASCIIFold(s, "passwd") ||
+		containsASCIIFold(s, "secret") ||
+		containsASCIIFold(s, "api_key") ||
+		containsASCIIFold(s, "apikey") ||
+		containsASCIIFold(s, "token") ||
+		containsASCIIFold(s, "authorization")
+}
+
 // SanitizePayloadSummary redacts ENC(...), Bearer tokens, and sensitive credential
 // key-value fragments, and truncates UTF-8 safely to at most MaxPayloadSummaryBytes (256) bytes.
+// Fast-path skips regex engines entirely when no redaction trigger bytes are present.
 func SanitizePayloadSummary(raw string) string {
 	if raw == "" {
 		return ""
+	}
+	if !needsPayloadRedactionScan(raw) {
+		if len(raw) <= MaxPayloadSummaryBytes {
+			return raw
+		}
+		cut := MaxPayloadSummaryBytes - 3
+		for cut > 0 && !utf8.RuneStart(raw[cut]) {
+			cut--
+		}
+		return raw[:cut] + "..."
 	}
 	s := raw
 	if strings.Contains(s, "ENC(") {

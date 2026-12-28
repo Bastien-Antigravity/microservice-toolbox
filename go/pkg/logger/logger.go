@@ -1,107 +1,65 @@
 // -----------------------------------------------------------------------------
 // ESSENTIAL PROCESS:
-// Standardized logging abstraction implementing the unified Logger interface.
+// Standardized 11-level non-owning logging abstraction for microservice-toolbox.
+// Structurally identical to safe-socket.Logger, distributed-config.Logger,
+// flexible-logger, and universal-logger with zero upper-tier imports or hidden
+// environment overrides.
+// Failure Policy: Pure no-op fallback singleton when nil logger is passed.
 //
 // DATA FLOW:
-// Log Calls (Debug, Info, Warning, Error, Critical) -> Sink Dispatcher
+// Log Calls (Debug..Critical) -> Injected Logger (or defaultNoOpLogger)
 //
 // KEY PARAMETERS:
-// - level: Minimum active log level threshold.
-// - metadata: Structured key-value log fields.
+// - Logger: 11-level canonical Printf-style non-owning interface.
+// - EnsureSafeLogger: Returns l or a package-level zero-alloc no-op singleton.
 // -----------------------------------------------------------------------------
 
 package logger
 
-import (
-	"fmt"
-	"os"
-)
+// -----------------------------------------------------------------------------
 
-// Logger is a structurally compatible interface with universal-logger.
-// This allows microservice-toolbox to use structured logging without
-// a hard dependency on the logging implementation.
+// Logger is the canonical 11-level non-owning logging interface shared across
+// safe-socket, distributed-config, flexible-logger, universal-logger, and
+// microservice-toolbox. Callers retain ownership of the logger lifecycle.
 type Logger interface {
 	Debug(format string, args ...any)
+	Stream(format string, args ...any)
 	Info(format string, args ...any)
-	Warning(format string, args ...any)
-	Error(format string, args ...any)
-	Critical(format string, args ...any)
 	Logon(format string, args ...any)
 	Logout(format string, args ...any)
 	Trade(format string, args ...any)
 	Schedule(format string, args ...any)
 	Report(format string, args ...any)
-	Stream(format string, args ...any)
-
-	// AddMetadata adds structured tags to the logger (if supported).
-	AddMetadata(key string, value string)
+	Warning(format string, args ...any)
+	Error(format string, args ...any)
+	Critical(format string, args ...any)
 }
 
-// EnsureSafeLogger returns a no-op logger if the provided one is nil,
-// preventing nil-pointer panics in reusable library components and unit tests.
-// In strict mode (STRICT_LOGGER=true), it panics immediately to prevent
-// production microservices from silently running dark without operational logs.
-func EnsureSafeLogger(l Logger) Logger {
-	if l == nil {
-		if os.Getenv("STRICT_LOGGER") == "true" {
-			panic("CRITICAL ARCHITECTURAL VIOLATION: Nil logger passed to EnsureSafeLogger in strict mode. Microservices must inject a valid logger via BootstrapService.")
-		}
-		return &noOpLogger{}
-	}
-	return l
-}
+// -----------------------------------------------------------------------------
 
 type noOpLogger struct{}
 
-func (n *noOpLogger) Debug(string, ...any)       {}
-func (n *noOpLogger) Info(string, ...any)        {}
-func (n *noOpLogger) Warning(string, ...any)     {}
-func (n *noOpLogger) Error(string, ...any)       {}
-func (n *noOpLogger) Critical(string, ...any)    {}
-func (n *noOpLogger) Logon(string, ...any)       {}
-func (n *noOpLogger) Logout(string, ...any)      {}
-func (n *noOpLogger) Trade(string, ...any)       {}
-func (n *noOpLogger) Schedule(string, ...any)    {}
-func (n *noOpLogger) Report(string, ...any)      {}
-func (n *noOpLogger) Stream(string, ...any)      {}
-func (n *noOpLogger) AddMetadata(string, string) {}
+func (n *noOpLogger) Debug(string, ...any)    {}
+func (n *noOpLogger) Stream(string, ...any)   {}
+func (n *noOpLogger) Info(string, ...any)     {}
+func (n *noOpLogger) Logon(string, ...any)    {}
+func (n *noOpLogger) Logout(string, ...any)   {}
+func (n *noOpLogger) Trade(string, ...any)    {}
+func (n *noOpLogger) Schedule(string, ...any) {}
+func (n *noOpLogger) Report(string, ...any)   {}
+func (n *noOpLogger) Warning(string, ...any)  {}
+func (n *noOpLogger) Error(string, ...any)    {}
+func (n *noOpLogger) Critical(string, ...any) {}
 
-// FmtLogger is a simple logger that prints to stdout, useful for debugging.
-type FmtLogger struct{}
+var defaultNoOpLogger Logger = &noOpLogger{}
 
-func (f *FmtLogger) Debug(fmt_str string, args ...any) {
-	_, _ = fmt.Fprintf(os.Stdout, "DEBUG: "+fmt_str+"\n", args...)
-}
-func (f *FmtLogger) Info(fmt_str string, args ...any) {
-	_, _ = fmt.Fprintf(os.Stdout, "INFO: "+fmt_str+"\n", args...)
-}
-func (f *FmtLogger) Warning(fmt_str string, args ...any) {
-	_, _ = fmt.Fprintf(os.Stdout, "WARNING: "+fmt_str+"\n", args...)
-}
-func (f *FmtLogger) Error(fmt_str string, args ...any) {
-	_, _ = fmt.Fprintf(os.Stdout, "ERROR: "+fmt_str+"\n", args...)
-}
-func (f *FmtLogger) Critical(fmt_str string, args ...any) {
-	_, _ = fmt.Fprintf(os.Stdout, "CRITICAL: "+fmt_str+"\n", args...)
-}
-func (f *FmtLogger) Logon(fmt_str string, args ...any) {
-	_, _ = fmt.Fprintf(os.Stdout, "LOGON: "+fmt_str+"\n", args...)
-}
-func (f *FmtLogger) Logout(fmt_str string, args ...any) {
-	_, _ = fmt.Fprintf(os.Stdout, "LOGOUT: "+fmt_str+"\n", args...)
-}
-func (f *FmtLogger) Trade(fmt_str string, args ...any) {
-	_, _ = fmt.Fprintf(os.Stdout, "TRADE: "+fmt_str+"\n", args...)
-}
-func (f *FmtLogger) Schedule(fmt_str string, args ...any) {
-	_, _ = fmt.Fprintf(os.Stdout, "SCHEDULE: "+fmt_str+"\n", args...)
-}
-func (f *FmtLogger) Report(fmt_str string, args ...any) {
-	_, _ = fmt.Fprintf(os.Stdout, "REPORT: "+fmt_str+"\n", args...)
-}
-func (f *FmtLogger) Stream(fmt_str string, args ...any) {
-	_, _ = fmt.Fprintf(os.Stdout, "STREAM: "+fmt_str+"\n", args...)
-}
-func (f *FmtLogger) AddMetadata(k string, v string) {
-	_, _ = fmt.Fprintf(os.Stdout, "META: %s=%s\n", k, v)
+// -----------------------------------------------------------------------------
+
+// EnsureSafeLogger returns a package-level zero-alloc no-op logger when l is nil,
+// preventing nil-pointer dereferences in reusable library components and tests.
+func EnsureSafeLogger(l Logger) Logger {
+	if l == nil {
+		return defaultNoOpLogger
+	}
+	return l
 }

@@ -79,6 +79,7 @@ struct SafeSocketDialConfig {
 
 class SafeSocketBridgeLoader {
 public:
+    using FnGetABIVersion = int32_t (*)(void);
     using FnCreateExtended = int32_t (*)(char *, char *, char *, char *, int, int, int, int);
     using FnCreateWithTLS = int32_t (*)(char *, char *, char *, char *, char *, char *, char *,
                                         int, int, int, int, char *, int);
@@ -86,6 +87,8 @@ public:
     using FnSend = int32_t (*)(int32_t, unsigned char *, int);
     using FnSendEx = int32_t (*)(int32_t, unsigned char *, int, int *, int *);
     using FnReceive = int32_t (*)(int32_t, unsigned char *, int);
+    using FnReceiveAlloc = int32_t (*)(int32_t, unsigned char **);
+    using FnFreeBuffer = void (*)(unsigned char *);
     using FnGetError = char *(*)(void);
     using FnSetTelemetry = void (*)(int);
 
@@ -126,15 +129,22 @@ public:
 #if defined(_WIN32)
             HMODULE handle = LoadLibraryA(path.c_str());
             if (handle) {
+                fnGetABIVersion_ = reinterpret_cast<FnGetABIVersion>(GetProcAddress(handle, "SafeSocket_GetABIVersion"));
                 fnCreateExtended_ = reinterpret_cast<FnCreateExtended>(GetProcAddress(handle, "SafeSocket_CreateExtended"));
                 fnCreateWithTLS_ = reinterpret_cast<FnCreateWithTLS>(GetProcAddress(handle, "SafeSocket_CreateWithTLS"));
                 fnClose_ = reinterpret_cast<FnClose>(GetProcAddress(handle, "SafeSocket_Close"));
                 fnSend_ = reinterpret_cast<FnSend>(GetProcAddress(handle, "SafeSocket_Send"));
                 fnSendEx_ = reinterpret_cast<FnSendEx>(GetProcAddress(handle, "SafeSocket_SendEx"));
                 fnReceive_ = reinterpret_cast<FnReceive>(GetProcAddress(handle, "SafeSocket_Receive"));
+                fnReceiveAlloc_ = reinterpret_cast<FnReceiveAlloc>(GetProcAddress(handle, "SafeSocket_ReceiveAlloc"));
+                fnFreeBuffer_ = reinterpret_cast<FnFreeBuffer>(GetProcAddress(handle, "SafeSocket_FreeBuffer"));
                 fnGetError_ = reinterpret_cast<FnGetError>(GetProcAddress(handle, "SafeSocket_GetSocketError"));
                 fnSetTelemetry_ = reinterpret_cast<FnSetTelemetry>(GetProcAddress(handle, "SafeSocket_SetTelemetryEnabled"));
-                if (fnCreateExtended_ && fnClose_ && fnSend_ && fnReceive_ && fnGetError_) {
+                if (fnGetABIVersion_ && fnGetABIVersion_() != 1) {
+                    errorOut = "libsafesocket ABI mismatch: expected v1";
+                    return false;
+                }
+                if (fnCreateExtended_ && fnClose_ && fnSend_ && (fnReceiveAlloc_ || fnReceive_) && fnGetError_) {
                     libHandle_ = handle;
                     loaded_ = true;
                     return true;
@@ -143,20 +153,27 @@ public:
 #else
             void *handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
             if (handle) {
+                fnGetABIVersion_ = reinterpret_cast<FnGetABIVersion>(dlsym(handle, "SafeSocket_GetABIVersion"));
                 fnCreateExtended_ = reinterpret_cast<FnCreateExtended>(dlsym(handle, "SafeSocket_CreateExtended"));
                 fnCreateWithTLS_ = reinterpret_cast<FnCreateWithTLS>(dlsym(handle, "SafeSocket_CreateWithTLS"));
                 fnClose_ = reinterpret_cast<FnClose>(dlsym(handle, "SafeSocket_Close"));
                 fnSend_ = reinterpret_cast<FnSend>(dlsym(handle, "SafeSocket_Send"));
                 fnSendEx_ = reinterpret_cast<FnSendEx>(dlsym(handle, "SafeSocket_SendEx"));
                 fnReceive_ = reinterpret_cast<FnReceive>(dlsym(handle, "SafeSocket_Receive"));
+                fnReceiveAlloc_ = reinterpret_cast<FnReceiveAlloc>(dlsym(handle, "SafeSocket_ReceiveAlloc"));
+                fnFreeBuffer_ = reinterpret_cast<FnFreeBuffer>(dlsym(handle, "SafeSocket_FreeBuffer"));
                 fnGetError_ = reinterpret_cast<FnGetError>(dlsym(handle, "SafeSocket_GetSocketError"));
                 fnSetTelemetry_ = reinterpret_cast<FnSetTelemetry>(dlsym(handle, "SafeSocket_SetTelemetryEnabled"));
-                if (fnCreateExtended_ && fnClose_ && fnSend_ && fnReceive_ && fnGetError_) {
+                if (fnGetABIVersion_ && fnGetABIVersion_() != 1) {
+                    errorOut = "libsafesocket ABI mismatch: expected v1";
+                    return false;
+                }
+                if (fnCreateExtended_ && fnClose_ && fnSend_ && (fnReceiveAlloc_ || fnReceive_) && fnGetError_) {
                     libHandle_ = handle;
                     loaded_ = true;
                     return true;
                 }
-                dlclose(handle);
+                // ADR-002: Never dlclose Go c-shared libraries (Go runtime threads stay resident).
             }
 #endif
         }
@@ -256,6 +273,29 @@ public:
         if (max_length < 0) {
             throw std::runtime_error("invalid negative max_length");
         }
+        if (fnReceiveAlloc_ && fnFreeBuffer_) {
+            unsigned char *rawBuf = nullptr;
+            int32_t n = fnReceiveAlloc_(handle, &rawBuf);
+            if (n < 0) {
+                if (rawBuf) {
+                    fnFreeBuffer_(rawBuf);
+                }
+                throw std::runtime_error(GetLastError());
+            }
+            struct BufferGuard {
+                FnFreeBuffer freeFn;
+                unsigned char *ptr;
+                ~BufferGuard() {
+                    if (ptr && freeFn) {
+                        freeFn(ptr);
+                    }
+                }
+            } guard{fnFreeBuffer_, rawBuf};
+            if (n == 0 || !rawBuf) {
+                return {};
+            }
+            return std::vector<uint8_t>(rawBuf, rawBuf + static_cast<size_t>(n));
+        }
         std::vector<uint8_t> buf(static_cast<size_t>(max_length));
         unsigned char *ptr = buf.empty() ? nullptr : buf.data();
         int32_t n = fnReceive_(handle, ptr, max_length);
@@ -305,12 +345,15 @@ private:
 #else
     void *libHandle_ = nullptr;
 #endif
+    FnGetABIVersion fnGetABIVersion_ = nullptr;
     FnCreateExtended fnCreateExtended_ = nullptr;
     FnCreateWithTLS fnCreateWithTLS_ = nullptr;
     FnClose fnClose_ = nullptr;
     FnSend fnSend_ = nullptr;
     FnSendEx fnSendEx_ = nullptr;
     FnReceive fnReceive_ = nullptr;
+    FnReceiveAlloc fnReceiveAlloc_ = nullptr;
+    FnFreeBuffer fnFreeBuffer_ = nullptr;
     FnGetError fnGetError_ = nullptr;
     FnSetTelemetry fnSetTelemetry_ = nullptr;
 };

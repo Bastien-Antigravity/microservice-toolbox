@@ -1,52 +1,113 @@
 // -----------------------------------------------------------------------------
 // ESSENTIAL PROCESS:
-// Standardized logging abstraction implementing the unified Logger interface.
+// Standardized 11-level non-owning logging abstraction for Rust microservices
+// with automatic #[track_caller] source-location propagation across Arc<dyn Logger>.
+// Failure Policy: Returns shared zero-alloc NoOpLogger singleton when None is supplied.
 //
 // DATA FLOW:
-// Log Calls (Debug, Info, Warning, Error, Critical) -> Sink Dispatcher
+// Log Calls (debug..critical) with #[track_caller] -> UniLogger / Injected Logger -> Sink
 //
 // KEY PARAMETERS:
-// - level: Minimum active log level threshold.
-// - metadata: Structured key-value log fields.
+// - Logger: Canonical 11-level thread-safe non-owning trait.
+// - NoOpLogger: Zero-allocation silent fallback returned by ensure_safe_logger(None).
 // -----------------------------------------------------------------------------
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-/// Logger trait defines the standard interface for structured logging across the toolbox.
+//-----------------------------------------------------------------------------------------------
+
+/// Canonical 11-level non-owning logger trait shared across the Bastien-Antigravity fleet.
+/// Every method carries `#[track_caller]` so `std::panic::Location::caller()` propagates
+/// the real Rust caller file and line even through `Arc<dyn Logger>` dynamic dispatch.
 pub trait Logger: Send + Sync {
+    #[track_caller]
     fn debug(&self, msg: &str);
-    fn info(&self, msg: &str);
-    fn warning(&self, msg: &str);
-    fn error(&self, msg: &str);
-    fn critical(&self, msg: &str);
-    fn logon(&self, msg: &str);
-    fn logout(&self, msg: &str);
-    fn trade(&self, msg: &str);
-    fn schedule(&self, msg: &str);
-    fn report(&self, msg: &str);
+    #[track_caller]
     fn stream(&self, msg: &str);
-    fn add_metadata(&self, key: &str, value: &str);
+    #[track_caller]
+    fn info(&self, msg: &str);
+    #[track_caller]
+    fn logon(&self, msg: &str);
+    #[track_caller]
+    fn logout(&self, msg: &str);
+    #[track_caller]
+    fn trade(&self, msg: &str);
+    #[track_caller]
+    fn schedule(&self, msg: &str);
+    #[track_caller]
+    fn report(&self, msg: &str);
+    #[track_caller]
+    fn warning(&self, msg: &str);
+    #[track_caller]
+    fn error(&self, msg: &str);
+    #[track_caller]
+    fn critical(&self, msg: &str);
 }
 
-/// Fallback logger that uses the existing terminal_ui logic.
-pub struct DefaultLogger;
+//-----------------------------------------------------------------------------------------------
 
-impl Logger for DefaultLogger {
-    fn debug(&self, msg: &str) { crate::utils::terminal_ui::print_internal_log("DEBUG", "Default", "Default", "0", msg); }
-    fn info(&self, msg: &str) { crate::utils::terminal_ui::print_internal_log("INFO", "Default", "Default", "0", msg); }
-    fn warning(&self, msg: &str) { crate::utils::terminal_ui::print_internal_log("WARNING", "Default", "Default", "0", msg); }
-    fn error(&self, msg: &str) { crate::utils::terminal_ui::print_internal_log("ERROR", "Default", "Default", "0", msg); }
-    fn critical(&self, msg: &str) { crate::utils::terminal_ui::print_internal_log("CRITICAL", "Default", "Default", "0", msg); }
-    fn logon(&self, msg: &str) { crate::utils::terminal_ui::print_internal_log("LOGON", "Default", "Default", "0", msg); }
-    fn logout(&self, msg: &str) { crate::utils::terminal_ui::print_internal_log("LOGOUT", "Default", "Default", "0", msg); }
-    fn trade(&self, msg: &str) { crate::utils::terminal_ui::print_internal_log("TRADE", "Default", "Default", "0", msg); }
-    fn schedule(&self, msg: &str) { crate::utils::terminal_ui::print_internal_log("SCHEDULE", "Default", "Default", "0", msg); }
-    fn report(&self, msg: &str) { crate::utils::terminal_ui::print_internal_log("REPORT", "Default", "Default", "0", msg); }
-    fn stream(&self, msg: &str) { crate::utils::terminal_ui::print_internal_log("STREAM", "Default", "Default", "0", msg); }
-    fn add_metadata(&self, key: &str, value: &str) { println!("[META] {}={}", key, value); }
+/// Zero-allocation silent fallback logger used when no concrete logger is injected.
+pub struct NoOpLogger;
+
+impl Logger for NoOpLogger {
+    #[track_caller]
+    fn debug(&self, _msg: &str) {}
+    #[track_caller]
+    fn stream(&self, _msg: &str) {}
+    #[track_caller]
+    fn info(&self, _msg: &str) {}
+    #[track_caller]
+    fn logon(&self, _msg: &str) {}
+    #[track_caller]
+    fn logout(&self, _msg: &str) {}
+    #[track_caller]
+    fn trade(&self, _msg: &str) {}
+    #[track_caller]
+    fn schedule(&self, _msg: &str) {}
+    #[track_caller]
+    fn report(&self, _msg: &str) {}
+    #[track_caller]
+    fn warning(&self, _msg: &str) {}
+    #[track_caller]
+    fn error(&self, _msg: &str) {}
+    #[track_caller]
+    fn critical(&self, _msg: &str) {}
 }
 
-/// Wrapper for the compiled universal-logger.
+//-----------------------------------------------------------------------------------------------
+
+/// Derives a clean Rust module path from a source file path reported by `Location::caller().file()`.
+pub fn derive_rust_module_from_file(file: &str) -> String {
+    let normalized = file.replace('\\', "/");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return "rust".to_string();
+    }
+    let rel = if let Some(idx) = trimmed.rfind("/src/") {
+        &trimmed[idx + 5..]
+    } else if let Some(rest) = trimmed.strip_prefix("src/") {
+        rest
+    } else if let Some(idx) = trimmed.rfind('/') {
+        &trimmed[idx + 1..]
+    } else {
+        trimmed
+    };
+    let without_ext = rel.strip_suffix(".rs").unwrap_or(rel);
+    let without_mod = without_ext
+        .strip_suffix("/mod")
+        .unwrap_or(without_ext);
+    let module = without_mod.trim_matches('/').replace('/', "::");
+    if module.is_empty() {
+        "rust".to_string()
+    } else {
+        module
+    }
+}
+
+//-----------------------------------------------------------------------------------------------
+
+/// Wrapper for the compiled universal-logger (`unilog_rs::UniLog`) preserving exact caller
+/// file, line, and derived module metadata across `Arc<dyn Logger>` dynamic dispatch.
 #[cfg(feature = "unilog")]
 pub struct UniLogger {
     inner: unilog_rs::UniLog,
@@ -57,90 +118,181 @@ impl UniLogger {
     pub fn new(inner: unilog_rs::UniLog) -> Self {
         Self { inner }
     }
+
+    pub fn inner(&self) -> &unilog_rs::UniLog {
+        &self.inner
+    }
+
+    #[inline]
+    fn log_at(&self, level: unilog_rs::LogLevel, func_name: &str, msg: &str, loc: &std::panic::Location<'_>) {
+        let module = derive_rust_module_from_file(loc.file());
+        let line_str = loc.line().to_string();
+        self.inner
+            .log_with_metadata(level, msg, loc.file(), &line_str, func_name, &module);
+    }
 }
 
 #[cfg(feature = "unilog")]
 impl Logger for UniLogger {
-    fn debug(&self, msg: &str) { self.inner.debug(msg); }
-    fn info(&self, msg: &str) { self.inner.info(msg); }
-    fn warning(&self, msg: &str) { self.inner.warning(msg); }
-    fn error(&self, msg: &str) { self.inner.error(msg); }
-    fn critical(&self, msg: &str) { self.inner.critical(msg); }
-    fn logon(&self, msg: &str) { self.inner.logon(msg); }
-    fn logout(&self, msg: &str) { self.inner.logout(msg); }
-    fn trade(&self, msg: &str) { self.inner.trade(msg); }
-    fn schedule(&self, msg: &str) { self.inner.schedule(msg); }
-    fn report(&self, msg: &str) { self.inner.report(msg); }
-    fn stream(&self, msg: &str) { self.inner.stream(msg); }
-    fn add_metadata(&self, key: &str, value: &str) { self.inner.add_metadata(key, value); }
-}
-
-
-#[cfg(test)]
-thread_local! {
-    static STRICT_LOGGER_TEST_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-fn is_strict_logger_enabled() -> bool {
-    #[cfg(test)]
-    if let Some(enabled) = STRICT_LOGGER_TEST_OVERRIDE.with(|c| c.get()) {
-        return enabled;
+    #[track_caller]
+    fn debug(&self, msg: &str) {
+        self.log_at(unilog_rs::LogLevel::Debug, "debug", msg, std::panic::Location::caller());
     }
-    std::env::var("STRICT_LOGGER").as_deref() == Ok("true")
+    #[track_caller]
+    fn stream(&self, msg: &str) {
+        self.log_at(unilog_rs::LogLevel::Stream, "stream", msg, std::panic::Location::caller());
+    }
+    #[track_caller]
+    fn info(&self, msg: &str) {
+        self.log_at(unilog_rs::LogLevel::Info, "info", msg, std::panic::Location::caller());
+    }
+    #[track_caller]
+    fn logon(&self, msg: &str) {
+        self.log_at(unilog_rs::LogLevel::Logon, "logon", msg, std::panic::Location::caller());
+    }
+    #[track_caller]
+    fn logout(&self, msg: &str) {
+        self.log_at(unilog_rs::LogLevel::Logout, "logout", msg, std::panic::Location::caller());
+    }
+    #[track_caller]
+    fn trade(&self, msg: &str) {
+        self.log_at(unilog_rs::LogLevel::Trade, "trade", msg, std::panic::Location::caller());
+    }
+    #[track_caller]
+    fn schedule(&self, msg: &str) {
+        self.log_at(unilog_rs::LogLevel::Schedule, "schedule", msg, std::panic::Location::caller());
+    }
+    #[track_caller]
+    fn report(&self, msg: &str) {
+        self.log_at(unilog_rs::LogLevel::Report, "report", msg, std::panic::Location::caller());
+    }
+    #[track_caller]
+    fn warning(&self, msg: &str) {
+        self.log_at(unilog_rs::LogLevel::Warning, "warning", msg, std::panic::Location::caller());
+    }
+    #[track_caller]
+    fn error(&self, msg: &str) {
+        self.log_at(unilog_rs::LogLevel::Error, "error", msg, std::panic::Location::caller());
+    }
+    #[track_caller]
+    fn critical(&self, msg: &str) {
+        self.log_at(unilog_rs::LogLevel::Critical, "critical", msg, std::panic::Location::caller());
+    }
 }
 
-/// Ensures a valid logger is returned, falling back to `Arc<DefaultLogger>` if None.
-/// In strict mode (STRICT_LOGGER=true), panics to prevent microservices from running dark.
+//-----------------------------------------------------------------------------------------------
+
+static DEFAULT_NOOP_LOGGER: OnceLock<Arc<dyn Logger>> = OnceLock::new();
+
+/// Ensures a valid logger is returned, falling back to a shared zero-alloc `NoOpLogger` singleton.
 pub fn ensure_safe_logger(logger: Option<Arc<dyn Logger>>) -> Arc<dyn Logger> {
     match logger {
         Some(l) => l,
-        None => {
-            if is_strict_logger_enabled() {
-                panic!("CRITICAL ARCHITECTURAL VIOLATION: Nil logger passed to ensure_safe_logger in strict mode. Microservices must inject a valid logger via bootstrap.");
-            }
-            Arc::new(DefaultLogger)
-        }
+        None => DEFAULT_NOOP_LOGGER
+            .get_or_init(|| Arc::new(NoOpLogger))
+            .clone(),
     }
 }
 
-// -----------------------------------------------------------------------------
+//-----------------------------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
-    #[test]
-    fn test_ensure_safe_logger_fallback() {
-        STRICT_LOGGER_TEST_OVERRIDE.with(|c| c.set(Some(false)));
-        let log = ensure_safe_logger(None);
-        STRICT_LOGGER_TEST_OVERRIDE.with(|c| c.set(None));
-        log.info("test info");
-        log.debug("test debug");
-        log.warning("test warning");
-        log.error("test error");
-        log.critical("test critical");
+    struct CallerCaptureLogger {
+        records: Mutex<Vec<(String, u32, String, String)>>,
+    }
+
+    impl CallerCaptureLogger {
+        fn new() -> Self {
+            Self {
+                records: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn push(&self, level: &str, msg: &str, loc: &std::panic::Location<'_>) {
+            let mut guard = self.records.lock().unwrap();
+            guard.push((
+                loc.file().to_string(),
+                loc.line(),
+                derive_rust_module_from_file(loc.file()),
+                format!("{}:{}", level, msg),
+            ));
+        }
+    }
+
+    impl Logger for CallerCaptureLogger {
+        #[track_caller]
+        fn debug(&self, msg: &str) { self.push("DEBUG", msg, std::panic::Location::caller()); }
+        #[track_caller]
+        fn stream(&self, msg: &str) { self.push("STREAM", msg, std::panic::Location::caller()); }
+        #[track_caller]
+        fn info(&self, msg: &str) { self.push("INFO", msg, std::panic::Location::caller()); }
+        #[track_caller]
+        fn logon(&self, msg: &str) { self.push("LOGON", msg, std::panic::Location::caller()); }
+        #[track_caller]
+        fn logout(&self, msg: &str) { self.push("LOGOUT", msg, std::panic::Location::caller()); }
+        #[track_caller]
+        fn trade(&self, msg: &str) { self.push("TRADE", msg, std::panic::Location::caller()); }
+        #[track_caller]
+        fn schedule(&self, msg: &str) { self.push("SCHEDULE", msg, std::panic::Location::caller()); }
+        #[track_caller]
+        fn report(&self, msg: &str) { self.push("REPORT", msg, std::panic::Location::caller()); }
+        #[track_caller]
+        fn warning(&self, msg: &str) { self.push("WARNING", msg, std::panic::Location::caller()); }
+        #[track_caller]
+        fn error(&self, msg: &str) { self.push("ERROR", msg, std::panic::Location::caller()); }
+        #[track_caller]
+        fn critical(&self, msg: &str) { self.push("CRITICAL", msg, std::panic::Location::caller()); }
     }
 
     #[test]
-    #[should_panic(expected = "CRITICAL ARCHITECTURAL VIOLATION")]
-    fn test_ensure_safe_logger_strict_mode() {
-        STRICT_LOGGER_TEST_OVERRIDE.with(|c| c.set(Some(true)));
-        let _res = std::panic::catch_unwind(|| {
-            let _ = ensure_safe_logger(None);
-        });
-        STRICT_LOGGER_TEST_OVERRIDE.with(|c| c.set(None));
-        if let Err(err) = _res {
-            std::panic::resume_unwind(err);
-        }
+    fn test_ensure_safe_logger_noop_singleton() {
+        let log_a = ensure_safe_logger(None);
+        let log_b = ensure_safe_logger(None);
+        assert!(Arc::ptr_eq(&log_a, &log_b));
+        log_a.debug("d");
+        log_a.stream("s");
+        log_a.info("i");
+        log_a.logon("lo");
+        log_a.logout("lu");
+        log_a.trade("t");
+        log_a.schedule("sc");
+        log_a.report("r");
+        log_a.warning("w");
+        log_a.error("e");
+        log_a.critical("c");
     }
 
     #[test]
     fn test_ensure_safe_logger_passthrough() {
-        STRICT_LOGGER_TEST_OVERRIDE.with(|c| c.set(Some(false)));
-        let custom: Arc<dyn Logger> = Arc::new(DefaultLogger);
+        let custom: Arc<dyn Logger> = Arc::new(CallerCaptureLogger::new());
         let log = ensure_safe_logger(Some(custom.clone()));
-        STRICT_LOGGER_TEST_OVERRIDE.with(|c| c.set(None));
         assert!(Arc::ptr_eq(&custom, &log));
     }
-}
 
+    #[test]
+    fn test_track_caller_propagates_through_dyn_logger() {
+        let capture = Arc::new(CallerCaptureLogger::new());
+        let dyn_logger: Arc<dyn Logger> = capture.clone();
+        let expected_line = line!() + 1;
+        dyn_logger.info("hello-caller-site");
+
+        let recs = capture.records.lock().unwrap();
+        assert_eq!(recs.len(), 1);
+        assert!(recs[0].0.ends_with("utils/logger.rs"));
+        assert_eq!(recs[0].1, expected_line);
+        assert_eq!(recs[0].2, "utils::logger");
+        assert_eq!(recs[0].3, "INFO:hello-caller-site");
+    }
+
+    #[test]
+    fn test_derive_rust_module_from_file() {
+        assert_eq!(derive_rust_module_from_file("rust/src/conn_manager/manager.rs"), "conn_manager::manager");
+        assert_eq!(derive_rust_module_from_file("src/wiretap/mod.rs"), "wiretap");
+        assert_eq!(derive_rust_module_from_file("main.rs"), "main");
+        assert_eq!(derive_rust_module_from_file(""), "rust");
+    }
+}

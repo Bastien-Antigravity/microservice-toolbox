@@ -505,7 +505,6 @@ func TestAppConfigServerCredentialsOption(t *testing.T) {
 	})
 
 	t.Run("auto mode degrades to local plaintext when pre-populated certs missing", func(t *testing.T) {
-		t.Setenv("BASTIEN_TLS_MODE", "")
 		ac := &config.AppConfig{
 			Local: map[string]interface{}{
 				"tls": map[string]interface{}{
@@ -530,9 +529,11 @@ func TestAppConfigServerCredentialsOption(t *testing.T) {
 	})
 
 	t.Run("strict mode fails fast when certs missing", func(t *testing.T) {
-		t.Setenv("BASTIEN_TLS_MODE", "strict")
 		ac := &config.AppConfig{
 			Local: map[string]interface{}{
+				"tls": map[string]interface{}{
+					"mode": "strict",
+				},
 				"config_server": map[string]interface{}{
 					"tls": map[string]interface{}{
 						"cert_file": "/nonexistent/config.crt",
@@ -547,8 +548,14 @@ func TestAppConfigServerCredentialsOption(t *testing.T) {
 		assert.Nil(t, opt)
 	})
 
+	t.Run("BuildClientTLSConfig fails fast when serverName is empty", func(t *testing.T) {
+		_, err := BuildClientTLSConfig(config.LocalTLSConfig{
+			CAFile: pki.CAFile,
+		}, "")
+		assert.Error(t, err)
+	})
+
 	t.Run("provisioned keypair enables dynamic TLS server option", func(t *testing.T) {
-		t.Setenv("BASTIEN_TLS_MODE", "")
 		ac := &config.AppConfig{
 			Local: map[string]interface{}{
 				"config_server": map[string]interface{}{
@@ -569,4 +576,39 @@ func TestAppConfigServerCredentialsOption(t *testing.T) {
 		require.NoError(t, err)
 		assert.NotNil(t, opt)
 	})
+}
+
+// -----------------------------------------------------------------------------
+
+func TestResolveAppConfigTLSPolicy_IgnoresOutOfScopeEnvVars(t *testing.T) {
+	t.Setenv("BASTIEN_TLS_MODE", "strict")
+	t.Setenv("BASTIEN_TLS_CERT", "/tmp/rogue.crt")
+	t.Setenv("BASTIEN_TLS_KEY", "/tmp/rogue.key")
+	t.Setenv("BASTIEN_TLS_CA", "/tmp/rogue-ca.crt")
+
+	ac := &config.AppConfig{
+		Local: map[string]interface{}{
+			"tls": map[string]interface{}{
+				"mode": "disabled",
+			},
+		},
+	}
+
+	policy := ResolveAppConfigTLSPolicy(ac, "notif_server")
+	assert.False(t, policy.Enabled)
+	assert.Equal(t, "disabled", policy.Mode)
+	assert.Empty(t, policy.LocalTLS.CertFile)
+	assert.Empty(t, policy.LocalTLS.KeyFile)
+	assert.Empty(t, policy.LocalTLS.CAFile)
+}
+
+// -----------------------------------------------------------------------------
+
+func TestBuildClientTLSConfig_RejectsEmptyServerName(t *testing.T) {
+	pki := generateTestPKI(t)
+	cfg, err := BuildClientTLSConfig(config.LocalTLSConfig{
+		CAFile: pki.CAFile,
+	}, "")
+	assert.Error(t, err)
+	assert.Nil(t, cfg)
 }

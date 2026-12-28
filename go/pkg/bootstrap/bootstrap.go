@@ -41,7 +41,7 @@ func BootstrapServiceSafe(serviceName string, specificFlags ...string) (*toolbox
 	profile := "standalone"
 	loggerProfile := "standard"
 
-	if os.Getenv("DOCKER_ENV") == "true" || os.Getenv("CONTAINER") == "true" {
+	if os.Getenv("DOCKER_ENV") == "true" {
 		profile = "production"
 		loggerProfile = "cloud"
 	}
@@ -57,15 +57,26 @@ func BootstrapServiceSafe(serviceName string, specificFlags ...string) (*toolbox
 		return nil, nil, fmt.Errorf("loading config for service %s: %w", serviceName, err)
 	}
 
+	resolvedName := strings.TrimSpace(serviceName)
+	if resolvedName == "" {
+		resolvedName = strings.TrimSpace(appConfig.GetServiceName())
+	}
+	if resolvedName == "" {
+		return nil, nil, fmt.Errorf("bootstrap requires a non-empty serviceName or common.name in AppConfig")
+	}
+	if strings.TrimSpace(appConfig.Common.Name) == "" {
+		appConfig.Common.Name = resolvedName
+	}
+
 	logLevel := os.Getenv("LOG_LEVEL")
 	if logLevel == "" {
 		logLevel = "INFO"
 	}
 
-	useLocalNotif := serviceName == "notif-server" || serviceName == "notif_server"
+	useLocalNotif := resolvedName == "notif-server" || resolvedName == "notif_server"
 
 	_, appLogger := unilog.InitWithOptions(unilog.BootstrapOptions{
-		Name:             serviceName,
+		Name:             resolvedName,
 		ConfigProfile:    appConfig.Profile,
 		LoggerProfile:    loggerProfile,
 		InitialLogLevel:  unilog_utils.GetLogLevel(logLevel),
@@ -73,13 +84,13 @@ func BootstrapServiceSafe(serviceName string, specificFlags ...string) (*toolbox
 		ExistingConfig:   &unilog_config.DistConfig{Config: appConfig.Config},
 	})
 	if appLogger == nil {
-		return nil, nil, fmt.Errorf("logger initialization failed for service %s: cannot bootstrap without a valid logger", serviceName)
+		return nil, nil, fmt.Errorf("logger initialization failed for service %s: cannot bootstrap without a valid logger", resolvedName)
 	}
 
-	appConfig.Logger = appLogger
+	appConfig.SetLogger(appLogger)
 	trace.BindFromEnv(appLogger)
-	wiretap.ConfigureFromConfig(serviceName, appConfig)
-	appLogger.Info("%s : Initialized via microservice-toolbox (version: %s)", serviceName, appConfig.GetVersion())
+	wiretap.ConfigureFromConfigWithLogger(resolvedName, appConfig, appLogger)
+	appLogger.Info("%s : Initialized via microservice-toolbox (version: %s)", resolvedName, appConfig.GetVersion())
 	return appConfig, appLogger, nil
 }
 

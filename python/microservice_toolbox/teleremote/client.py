@@ -48,6 +48,7 @@ from ..config.local_tls import LocalTLSConfig
 from ..conn_manager.manager import new_critical_strategy
 from ..logger import Logger, ensure_safe_logger
 from ..network.tls import create_aio_channel, normalize_tls_mode
+from ..utils.helpers import get_hostname
 from ..wiretap import is_enabled, record_event
 from .grpc_client import teleremote_pb2, teleremote_pb2_grpc
 
@@ -100,6 +101,8 @@ class TeleClient:
         self.target_ip = target_ip
         self.target_port = target_port
         self.logger = ensure_safe_logger(logger)
+        self._local_host: str = get_hostname()
+        self._local_port: int = 0
 
         self._actions: typeList[Action] = []
         self._handlers: typeDict[str, typeCallable[[str], typeAny]] = {}
@@ -124,6 +127,45 @@ class TeleClient:
         # Rate-limited transient reconnect warning state (Invariant 11.5)
         self._suppressed_reconnect_warnings: int = 0
         self._last_reconnect_warn_mono: float = 0.0
+
+    # -------------------------------------------------------------------------------------------
+
+    def set_local_endpoint(self, host: str, port: int) -> "TeleClient":
+        """Configures the local service host/port reported in Tele-Remote registration payloads."""
+        clean_host = host.strip() if isinstance(host, str) else ""
+        if clean_host:
+            self._local_host = clean_host
+        if port >= 0:
+            self._local_port = int(port)
+        return self
+
+    # -------------------------------------------------------------------------------------------
+
+    @classmethod
+    def from_config(
+        cls,
+        app_config: typeAny,
+        service_key: str,
+        *,
+        component_name: str = "",
+        logger: typeOptional[Logger] = None,
+    ) -> "TeleClient":
+        """Creates a TeleClient bound to AppConfig's tele_remote gRPC endpoint, TLS/auth policy, and local identity."""
+        if app_config is None:
+            raise ValueError("TeleClient.from_config requires non-nil AppConfig")
+
+        addr = app_config.get_grpc_listen_addr("tele_remote")
+        if ":" not in addr:
+            raise ValueError(f"invalid tele_remote gRPC address: {addr!r}")
+        raw_host, raw_port = addr.rsplit(":", 1)
+        clean_host = raw_host[1:-1] if raw_host.startswith("[") and raw_host.endswith("]") else raw_host
+        target_port = int(raw_port)
+
+        comp = component_name.strip() or service_key.strip() or app_config.get_service_name()
+        resolved_logger = logger if logger is not None else getattr(app_config, "logger", None)
+        client = cls(comp, clean_host, target_port, resolved_logger)
+        client.configure_from_app_config(app_config, service_key)
+        return client
 
     # -------------------------------------------------------------------------------------------
 
@@ -220,6 +262,32 @@ class TeleClient:
         self.set_local_tls(app_config.get_local_tls_config(service_key))
         self.set_tls_policy(tls_enabled, tls_mode)
         self.set_auth_token(auth_token)
+        self._hydrate_local_endpoint_from_config(app_config, service_key)
+
+    # -------------------------------------------------------------------------------------------
+
+    def _hydrate_local_endpoint_from_config(self, app_config: typeAny, service_key: str) -> None:
+        key = service_key.strip() if isinstance(service_key, str) else ""
+        if not key:
+            return
+        for resolver_name in ("get_listen_addr", "get_grpc_listen_addr", "get_rest_addr"):
+            resolver = getattr(app_config, resolver_name, None)
+            if not callable(resolver):
+                continue
+            try:
+                addr = resolver(key)
+            except Exception:
+                continue
+            if isinstance(addr, str) and ":" in addr:
+                raw_host, raw_port = addr.rsplit(":", 1)
+                clean_host = raw_host[1:-1] if raw_host.startswith("[") and raw_host.endswith("]") else raw_host
+                if clean_host and clean_host not in ("0.0.0.0", "::"):
+                    self._local_host = clean_host
+                if raw_port.isdigit():
+                    parsed_port = int(raw_port)
+                    if 0 < parsed_port <= 65535:
+                        self._local_port = parsed_port
+                return
 
     # -------------------------------------------------------------------------------------------
 
@@ -458,7 +526,10 @@ class TeleClient:
 
             connected_at = timeMonotonic()
             if attempt == 0:
-                self.logger.info("TeleClient successfully registered with tele-remote")
+                self.logger.logon(
+                    f"TeleClient session established with tele-remote at {addr} "
+                    f"(identity={self.component_name}@{self._local_host}:{self._local_port})"
+                )
             else:
                 self.logger.debug(f"TeleClient registration sent on reconnect attempt {attempt + 1}")
 
@@ -466,7 +537,7 @@ class TeleClient:
             try:
                 async for cmd in stream:
                     if attempt > 0 or self._suppressed_reconnect_warnings > 0:
-                        self.logger.info("TeleClient reconnected and registered with tele-remote")
+                        self.logger.logon(f"TeleClient session re-established with tele-remote at {addr}")
                         attempt = 0
                         self._suppressed_reconnect_warnings = 0
                         self._last_reconnect_warn_mono = 0.0
@@ -524,8 +595,8 @@ class TeleClient:
         menu = self.generate_menu_json()
         reg_msg = teleremote_pb2.ComponentMessage(
             component_name=self.component_name,
-            host="127.0.0.1",
-            port=self.target_port,
+            host=self._local_host,
+            port=self._local_port,
             registration=teleremote_pb2.Registration(menu_json=menu),
         )
         try:
@@ -627,6 +698,7 @@ class TeleClient:
         if self._closed:
             return
         self._closed = True
+        self.logger.logout(f"TeleClient closing session with {self.target_ip}:{self.target_port}")
 
         await self._disconnect()
 

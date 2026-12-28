@@ -48,7 +48,8 @@ func TestDockerGuard(t *testing.T) {
 	// Simulate CLI flags --host 1.2.3.4 --port 9999
 	os.Args = []string{"test_app", "--host", "1.2.3.4", "--port", "9999"}
 
-	args := ac.ParseCLIArgs(nil)
+	args, err := ac.ParseCLIArgsE(nil)
+	assert.NoError(t, err)
 
 	// Verify they are ignored in Docker mode
 	assert.Equal(t, "", args.Host, "Host should be ignored in Docker mode")
@@ -63,7 +64,8 @@ func TestNativeMode(t *testing.T) {
 	// Simulate CLI flags --host 1.2.3.4 --port 9999
 	os.Args = []string{"test_app", "--host", "1.2.3.4", "--port", "9999"}
 
-	args := ac.ParseCLIArgs(nil)
+	args, err := ac.ParseCLIArgsE(nil)
+	assert.NoError(t, err)
 
 	// Verify they are accepted in Native mode
 	assert.Equal(t, "1.2.3.4", args.Host)

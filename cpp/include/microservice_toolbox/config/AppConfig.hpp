@@ -146,7 +146,7 @@ public:
                      std::shared_ptr<Logger> logger = nullptr,
                      const CLIArgs &args = {})
       : profile_(args.profile.empty() ? profile : args.profile),
-        logger_(logger ? logger : std::make_shared<NoOpLogger>()),
+        logger_(microservice_toolbox::utils::EnsureSafeLogger(logger)),
         args_(args) {
 
     try {
@@ -159,6 +159,12 @@ public:
       }
       if (!mode_hint.empty()) {
         explicit_mode = ParseConfigMode(mode_hint);
+      }
+
+      if (args_.docker_guard_suppressed) {
+        logger_->Warning(
+            "Toolbox (C++): Running in Docker. Ignoring CLI network overrides "
+            "to preserve network-aware resolution.");
       }
 
       LoadPublicKey();
@@ -242,8 +248,7 @@ public:
   }
 
   void SetLogger(std::shared_ptr<Logger> logger) {
-    logger_ = logger ? logger : std::make_shared<NoOpLogger>();
-    logger_->Info("Logger updated successfully");
+    logger_ = microservice_toolbox::utils::EnsureSafeLogger(logger);
   }
 
   std::shared_ptr<Logger> GetLogger() const {
@@ -266,10 +271,22 @@ public:
   }
 
   std::string GetServiceName() const {
-    if (data_.contains("common") && data_["common"].contains("name")) {
-        return data_["common"]["name"].get<std::string>();
+    if (data_.contains("common") && data_["common"].contains("name") &&
+        data_["common"]["name"].is_string()) {
+      return data_["common"]["name"].get<std::string>();
     }
-    return "unknown-service";
+    return "";
+  }
+
+  /**
+   * Explicit C ABI v1 lookup distinguishing missing key (std::nullopt) from FFI errors (throws).
+   */
+  std::optional<std::string> Lookup(const std::string &section,
+                                    const std::string &key) const {
+    if (!config_) {
+      throw std::runtime_error("AppConfig: DistConfig bridge is not initialized");
+    }
+    return config_->Lookup(section, key);
   }
 
   std::string GetVersion() const {
@@ -558,7 +575,27 @@ private:
     if (existing && std::string(existing).size() > 0) {
       return;
     }
-    std::vector<std::string> candidates = {"/etc/bastien/public.pem", "./public.pem"};
+    bool is_production = false;
+    {
+      std::string low_prof = profile_;
+      std::transform(low_prof.begin(), low_prof.end(), low_prof.begin(),
+                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      if (low_prof == "production") {
+        is_production = true;
+      }
+      if (const char *app_env = std::getenv("APP_ENV"); app_env && *app_env) {
+        std::string low_env(app_env);
+        std::transform(low_env.begin(), low_env.end(), low_env.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (low_env == "production") {
+          is_production = true;
+        }
+      }
+    }
+    std::vector<std::string> candidates = {"/etc/bastien/public.pem"};
+    if (!is_production) {
+      candidates.push_back("./public.pem");
+    }
     const char *home = std::getenv("HOME");
     if (home && std::string(home).size() > 0) {
       candidates.push_back(std::string(home) + "/.bastien/keys/public.pem");
@@ -620,11 +657,19 @@ private:
 
     std::string target = args_.name;
     if (target.empty() && data_.contains("common") &&
-        data_["common"].contains("name")) {
+        data_["common"].contains("name") &&
+        data_["common"]["name"].is_string()) {
       target = data_["common"]["name"].get<std::string>();
     }
-    if (target.empty())
-      target = "config_server";
+
+    const bool has_net_override =
+        !args_.host.empty() || args_.port != 0 ||
+        !args_.grpc_host.empty() || args_.grpc_port != 0;
+    if (has_net_override && target.empty()) {
+      throw std::invalid_argument(
+          "CLI network overrides (--host/--port/--grpc_host/--grpc_port) require "
+          "an explicit service name (--name or common.name)");
+    }
 
     std::string sec_cap = "capabilities." + target;
     if (!args_.host.empty() || args_.port != 0) {

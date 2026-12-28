@@ -30,12 +30,23 @@ import (
 
 // -----------------------------------------------------------------------------
 
-// GetServiceName returns the standardized program name.
+// GetServiceName returns the configured service name, or empty string when unset.
 func (ac *AppConfig) GetServiceName() string {
-	if ac.Common.Name != "" {
-		return ac.Common.Name
+	if ac == nil || ac.Config == nil {
+		return ""
 	}
-	return "unknown-service"
+	return strings.TrimSpace(ac.Common.Name)
+}
+
+// -----------------------------------------------------------------------------
+
+// Lookup retrieves an exact key from distributed-config, distinguishing missing keys (false)
+// from present empty-string values (true).
+func (ac *AppConfig) Lookup(section, key string) (string, bool) {
+	if ac == nil || ac.Config == nil {
+		return "", false
+	}
+	return ac.Config.Lookup(section, key)
 }
 
 // -----------------------------------------------------------------------------
@@ -66,7 +77,6 @@ func (ac *AppConfig) SetLogger(l logger.Logger) {
 	if ac.Config != nil {
 		ac.Config.SetLogger(ac.Logger)
 	}
-	ac.Logger.Info("Logger updated successfully")
 }
 
 // -----------------------------------------------------------------------------

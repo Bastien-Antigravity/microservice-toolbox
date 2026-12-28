@@ -21,11 +21,15 @@ extern const char *_GoStringPtr(_GoString_ s);
 /* Start of preamble from import "C" comments.  */
 
 
-#line 18 "main.go"
+#line 20 "main.go"
 
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+
+#ifndef DISTCONF_ABI_VERSION
+#define DISTCONF_ABI_VERSION 1
+#endif
 
 #ifndef HELPERS_H
 #define HELPERS_H
@@ -124,6 +128,7 @@ typedef struct { void *data; GoInt len; GoInt cap; } GoSlice;
 extern "C" {
 #endif
 
+extern int DistConf_GetABIVersion(void);
 extern void DistConf_FreeString(char* ptr);
 extern GoUintptr DistConf_New(char* profile);
 extern void DistConf_Close(GoUintptr handle);

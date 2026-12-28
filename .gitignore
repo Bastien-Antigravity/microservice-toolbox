@@ -27,7 +27,6 @@ desktop.ini
 # --- Build & Dependency Artifacts ---
 # Rust
 target/
-Cargo.lock
 
 # Go
 vendor/

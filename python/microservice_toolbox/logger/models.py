@@ -3,24 +3,29 @@
 
 """
 ESSENTIAL PROCESS:
-LogLevel constants matching the canonical Go universal-logger levels.
+LogLevel constants matching the canonical 12-level Go flexible-logger/universal-logger enum.
+Failure Policy: Unknown strings resolve to LogLevel.INFO in from_str.
 
 DATA FLOW:
 1. Input: Log severity strings or integer levels from callers.
-2. Logic: Enforces exact numeric parity with universal-logger Go CGO constants.
-3. Output: Typed integer log level for FFI dispatch.
+2. Logic: Enforces exact numeric parity with canonical Go LogLevel constants (0..11).
+3. Output: Typed integer log level for FFI dispatch and filtering.
 
 KEY PARAMETERS:
-- None (Enumeration Definitions).
+- NOTSET (0) through CRITICAL (11).
 """
 
 from enum import IntEnum as enumIntEnum
 
+# -----------------------------------------------------------------------------------------------
+
 
 class LogLevel(enumIntEnum):
     """
-    LogLevel constants matching the Go logger_models.Level.
+    Canonical 12-level LogLevel constants matching Go flexible-logger/src/models/level.go.
     """
+
+    NOTSET = 0
     DEBUG = 1
     STREAM = 2
     INFO = 3
@@ -34,5 +39,5 @@ class LogLevel(enumIntEnum):
     CRITICAL = 11
 
     @classmethod
-    def from_str(cls, s: str) -> 'LogLevel':
-        return getattr(cls, s.upper(), cls.INFO)
+    def from_str(cls, s: str) -> "LogLevel":
+        return getattr(cls, (s or "").strip().upper(), cls.INFO)

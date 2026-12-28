@@ -14,11 +14,11 @@ The `notification` package provides a standardized, resilient gRPC client facade
 
 ## Features
 - **1-Line API**: Clean methods for direct notifications, typed alerts, and attachments.
-- **Dynamic Port Resolution**: Fully integrates with `microservice-toolbox/go/pkg/config` and Docker Guard.
+- **Dynamic Port & mTLS Resolution**: `NewClient(appConfig, logger)` (and alias `NewNotificationClientFromConfig`) resolves `notif_server` gRPC address and `AppConfig` mTLS `DialTransportCredentials` (`local.tls` + `local.tls.mode`) automatically; `SetTransportCredentials` overrides credentials explicitly when needed.
 - **Fail-Fast Configuration**: Fails immediately on startup if `notif_server` capability is missing or unresolvable.
-- **Resilient gRPC**: Lazy connection with background reconnection and timeout guards.
+- **Resilient gRPC**: Lazy `grpc.NewClient` connection with timeout guards and automatic `WireTap` telemetry.
 - **Multi-Channel Tagging**: Directs alerts to specific targets (e.g. `telegram`, `discord`, `trade_channel`).
-- **Two-Tier Logger Compliance**: Constructor wraps injected loggers with `EnsureSafeLogger`.
+- **Non-Owning 11-Level Logger Compliance**: Constructor wraps injected loggers with `EnsureSafeLogger` (zero-alloc `NoOpLogger` singleton when `nil`).
 
 ---
 

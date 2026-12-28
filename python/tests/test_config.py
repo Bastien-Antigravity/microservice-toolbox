@@ -244,7 +244,9 @@ def test_unmarshal_local(tmp_path):
 # ---- Set Logger ----
 
 def test_set_logger(tmp_path):
-    """Verify set_logger replaces the logger safely."""
+    """Verify set_logger replaces the logger safely and restores the NoOpLogger singleton on None."""
+    from microservice_toolbox.logger.logger import NoOpLogger, PythonLogger
+
     config_file = tmp_path / "logger.yaml"
     yaml.dump({"common": {"name": "logger-test"}}, open(config_file, "w"))
 
@@ -252,12 +254,14 @@ def test_set_logger(tmp_path):
     os.chdir(tmp_path)
     try:
         ac = load_config("logger", input_args=[])
-        old_logger = ac.logger
+        custom = PythonLogger("custom-config-logger")
+        ac.set_logger(custom)
+        assert ac.logger is custom
 
-        # Setting None should not crash (ensure_safe_logger wraps it)
+        # Setting None restores the shared NoOpLogger singleton without crashing
         ac.set_logger(None)
-        assert ac.logger is not None
-        assert ac.logger is not old_logger
+        assert isinstance(ac.logger, NoOpLogger)
+        assert ac.logger is not custom
     finally:
         os.chdir(old_cwd)
 

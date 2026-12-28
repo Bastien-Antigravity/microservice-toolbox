@@ -71,7 +71,7 @@ mod tests {
         );
         let snap2 = snapshot();
         assert_eq!(snap2[0].total_frames, 1);
-        set_enabled(true);
+        set_enabled(false);
         reset();
     }
 
@@ -94,6 +94,7 @@ mod tests {
     fn test_wiretap_merge_and_framing_parity() {
         let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         reset();
+        set_enabled(true);
         assert!(is_enabled());
         set_local_service("test-svc");
         assert_eq!(get_local_service(), "test_svc");
@@ -125,6 +126,7 @@ mod tests {
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[1].source, "svc_x");
         assert_eq!(merged[1].target, "nats");
+        set_enabled(false);
         reset();
     }
 
@@ -246,6 +248,7 @@ mod tests {
         assert!(truncated.len() <= MAX_PAYLOAD_SUMMARY_BYTES);
         assert!(truncated.ends_with("..."));
 
+        set_enabled(false);
         reset();
     }
 }

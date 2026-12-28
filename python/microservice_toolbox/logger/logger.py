@@ -3,81 +3,103 @@
 
 """
 ESSENTIAL PROCESS:
-Logger Protocol definition, native Python logger wrapper, and safe logger fallback helper.
+Canonical 11-level non-owning Logger Protocol definition, zero-alloc NoOpLogger
+singleton, and safe logger fallback helper for Python microservices.
+Failure Policy: Returns a shared NoOpLogger singleton when None is supplied.
 
 DATA FLOW:
-1. Input: Log severity strings, messages, and optional metadata from application callers.
-2. Logic: Enforces ecosystem Logger protocol compliance across concrete implementations.
-3. Output: Dispatched log messages or safe fallback logger instance.
+1. Input: Log messages across the 11 active canonical levels (debug..critical).
+2. Logic: Enforces structural Logger protocol compliance without AddMetadata or Close ownership.
+3. Output: Dispatched log calls or shared NoOpLogger singleton.
 
 KEY PARAMETERS:
 - logger: Optional Logger instance passed to ensure_safe_logger.
 """
 
 from logging import getLogger as loggingGetLogger
-from os import environ as osEnviron
 from typing import Optional as typeOptional, Protocol as typeProtocol, runtime_checkable as typeRuntimeCheckable
 
 # -----------------------------------------------------------------------------------------------
 
+
 @typeRuntimeCheckable
 class Logger(typeProtocol):
     """
-    Logger defines the standard interface for all logging operations in the ecosystem.
+    Canonical 11-level non-owning logging protocol shared across the Bastien-Antigravity fleet.
     """
+
     def debug(self, msg: str) -> None: ...
+    def stream(self, msg: str) -> None: ...
     def info(self, msg: str) -> None: ...
-    def warning(self, msg: str) -> None: ...
-    def error(self, msg: str) -> None: ...
-    def critical(self, msg: str) -> None: ...
     def logon(self, msg: str) -> None: ...
     def logout(self, msg: str) -> None: ...
     def trade(self, msg: str) -> None: ...
     def schedule(self, msg: str) -> None: ...
     def report(self, msg: str) -> None: ...
-    def stream(self, msg: str) -> None: ...
-    def add_metadata(self, key: str, value: str) -> None: ...
+    def warning(self, msg: str) -> None: ...
+    def error(self, msg: str) -> None: ...
+    def critical(self, msg: str) -> None: ...
+
+
+# -----------------------------------------------------------------------------------------------
+
+
+class NoOpLogger:
+    """Zero-overhead silent fallback logger satisfying the canonical 11-level Logger protocol."""
+
+    Name = "NoOpLogger"
+
+    def debug(self, msg: str) -> None: pass
+    def stream(self, msg: str) -> None: pass
+    def info(self, msg: str) -> None: pass
+    def logon(self, msg: str) -> None: pass
+    def logout(self, msg: str) -> None: pass
+    def trade(self, msg: str) -> None: pass
+    def schedule(self, msg: str) -> None: pass
+    def report(self, msg: str) -> None: pass
+    def warning(self, msg: str) -> None: pass
+    def error(self, msg: str) -> None: pass
+    def critical(self, msg: str) -> None: pass
+
+
+# -----------------------------------------------------------------------------------------------
 
 
 class FallbackTestLogger:
     """
-    An offline fallback logger wrapping Python standard logging for isolated unit tests.
-    Used ONLY when the universal-logger Go CGO engine (libunilog) is unavailable in offline test environments.
-    Strictly prohibited for production microservice execution.
+    Offline fallback logger wrapping Python stdlib logging strictly for isolated unit tests.
     """
-    def __init__(self, name: str = "python-app"):
+
+    Name = "FallbackTestLogger"
+
+    def __init__(self, name: str = "python-app") -> None:
         self._log = loggingGetLogger(name)
-        self._metadata: dict[str, str] = {}
 
     def debug(self, msg: str) -> None: self._log.debug(msg)
+    def stream(self, msg: str) -> None: self._log.info(f"[STREAM] {msg}")
     def info(self, msg: str) -> None: self._log.info(msg)
-    def warning(self, msg: str) -> None: self._log.warning(msg)
-    def error(self, msg: str) -> None: self._log.error(msg)
-    def critical(self, msg: str) -> None: self._log.critical(msg)
     def logon(self, msg: str) -> None: self._log.info(f"[LOGON] {msg}")
     def logout(self, msg: str) -> None: self._log.info(f"[LOGOUT] {msg}")
     def trade(self, msg: str) -> None: self._log.info(f"[TRADE] {msg}")
     def schedule(self, msg: str) -> None: self._log.info(f"[SCHEDULE] {msg}")
     def report(self, msg: str) -> None: self._log.info(f"[REPORT] {msg}")
-    def stream(self, msg: str) -> None: self._log.info(f"[STREAM] {msg}")
-    def add_metadata(self, key: str, value: str) -> None: self._metadata[key] = value
+    def warning(self, msg: str) -> None: self._log.warning(msg)
+    def error(self, msg: str) -> None: self._log.error(msg)
+    def critical(self, msg: str) -> None: self._log.critical(msg)
 
 
 # Retained as backwards-compatible alias for unit tests
 PythonLogger = FallbackTestLogger
 
+_DEFAULT_NOOP_LOGGER: Logger = NoOpLogger()
+
+# -----------------------------------------------------------------------------------------------
+
 
 def ensure_safe_logger(logger: typeOptional[Logger]) -> Logger:
     """
-    Strictly validates the logger. If None, returns a FallbackTestLogger for offline test environments.
-    In strict mode (STRICT_LOGGER=true), raises RuntimeError to prevent microservices from running dark.
+    Returns logger when provided, or the shared zero-alloc NoOpLogger singleton when None.
     """
     if logger is None:
-        if osEnviron.get("STRICT_LOGGER") == "true":
-            raise RuntimeError(
-                "CRITICAL ARCHITECTURAL VIOLATION: Nil logger passed to ensure_safe_logger in strict mode. "
-                "Microservices must inject a valid logger via bootstrap."
-            )
-        return FallbackTestLogger()
+        return _DEFAULT_NOOP_LOGGER
     return logger
-

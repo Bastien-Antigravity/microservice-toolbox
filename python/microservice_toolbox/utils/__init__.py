@@ -2,7 +2,15 @@
 # coding:utf-8
 
 """
-Utility functions and system helpers for the microservice toolbox.
+ESSENTIAL PROCESS:
+Utility functions and system helpers exported by microservice_toolbox.utils.
+Failure Policy: Delegates directly to fail-fast bootstrap, locking, and FFI loaders.
+
+DATA FLOW:
+Callers -> microservice_toolbox.utils -> helpers / bootstrap / process_lock / lib_loader
+
+KEY PARAMETERS:
+- __all__: Curated public utility exports.
 """
 
 from .bootstrap import (
@@ -16,7 +24,6 @@ from .bootstrap import (
 from .helpers import get_hostname
 from .lib_loader import (
     load_libdistconf,
-    load_libunilog,
     resolve_library_path,
 )
 from .process_lock import (
@@ -25,11 +32,11 @@ from .process_lock import (
     is_process_running,
     prevent_double_start,
 )
-from .terminal_ui import print_internal_log
+
+# -----------------------------------------------------------------------------------------------
 
 __all__ = [
     "get_hostname",
-    "print_internal_log",
     "find_vault_root",
     "get_venv_python",
     "ensure_virtualenv",
@@ -41,6 +48,5 @@ __all__ = [
     "is_pid_alive",
     "ProcessLock",
     "resolve_library_path",
-    "load_libunilog",
     "load_libdistconf",
 ]

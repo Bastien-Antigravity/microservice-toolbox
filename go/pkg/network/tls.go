@@ -139,7 +139,7 @@ func BuildClientTLSConfig(localTLS config.LocalTLSConfig, serverName string) (*t
 
 	resolvedServerName := strings.TrimSpace(serverName)
 	if resolvedServerName == "" {
-		resolvedServerName = "localhost"
+		return nil, fmt.Errorf("TLS client config requires non-empty serverName (FAIL-FAST)")
 	}
 
 	tlsCfg := &tls.Config{
@@ -410,18 +410,15 @@ func HasProvisionedTLSKeypair(localTLS config.LocalTLSConfig) bool {
 
 // -----------------------------------------------------------------------------
 
-// ResolveAppConfigTLSPolicy resolves a service's TLSPolicy from AppConfig and
-// BASTIEN_TLS_MODE, degrading cleanly to local-only plaintext in "auto" mode when
-// pre-populated certificate files are not present on disk.
+// ResolveAppConfigTLSPolicy resolves a service's TLSPolicy strictly from AppConfig,
+// degrading cleanly to local-only plaintext in "auto" mode when pre-populated
+// certificate files are not present on disk.
 func ResolveAppConfigTLSPolicy(appConfig *config.AppConfig, serviceKey string) TLSPolicy {
 	var localTLS config.LocalTLSConfig
 	var tlsMode string
 	if appConfig != nil {
 		localTLS = appConfig.GetLocalTLSConfig(serviceKey)
 		tlsMode = strings.TrimSpace(appConfig.GetLocalString("tls.mode"))
-	}
-	if tlsMode == "" {
-		tlsMode = strings.TrimSpace(os.Getenv("BASTIEN_TLS_MODE"))
 	}
 	return TLSPolicy{
 		Enabled:  HasProvisionedTLSKeypair(localTLS),

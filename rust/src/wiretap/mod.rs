@@ -9,12 +9,13 @@
 // Hot path packet -> relaxed atomic check -> bitmask sampling -> relaxed fetch_add -> background HTTP flush
 //
 // KEY PARAMETERS:
-// - ENABLED: AtomicBool global switch (default true, configurable via AppConfig).
+// - ENABLED: AtomicBool global switch (default false; enabled via configure_from_config or set_enabled).
 // - MAX_EDGES / MAX_CHANNELS_PER_EDGE: Hard cardinality bounds with _overflow bucket.
 // - REPORTER_TTL_MS: Stale remote reporter expiration window (default 15s).
 // -----------------------------------------------------------------------------
 
 use crate::config::loader::AppConfig;
+use crate::utils::logger::{Logger, ensure_safe_logger};
 use chrono::SecondsFormat;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
@@ -23,7 +24,7 @@ use std::collections::HashMap;
 use std::io::{BufReader, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Once, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub mod models;
@@ -37,13 +38,78 @@ pub use models::{
 // Global Telemetry State & Thread-Local Bitmask Sampling
 // -----------------------------------------------------------------------------
 
-static ENABLED: AtomicBool = AtomicBool::new(true);
-static REPORTER_ONCE: Once = Once::new();
+static ENABLED: AtomicBool = AtomicBool::new(false);
 static REPORTER_TTL_MS: AtomicI64 = AtomicI64::new(DEFAULT_REPORTER_TTL_MS);
 static REPORTER_LAST_SUCCESS_MS: AtomicI64 = AtomicI64::new(0);
 static REPORTER_LAST_ERROR_MS: AtomicI64 = AtomicI64::new(0);
 static REPORTER_DROPPED_REPORTS: AtomicU64 = AtomicU64::new(0);
 static REPORTER_LAST_LATENCY_MS: AtomicI64 = AtomicI64::new(0);
+
+struct ReporterState {
+    running: bool,
+    stop: bool,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+fn reporter_ctl() -> &'static (Mutex<ReporterState>, Condvar) {
+    static CTL: OnceLock<(Mutex<ReporterState>, Condvar)> = OnceLock::new();
+    CTL.get_or_init(|| {
+        (
+            Mutex::new(ReporterState {
+                running: false,
+                stop: false,
+                handle: None,
+            }),
+            Condvar::new(),
+        )
+    })
+}
+
+fn wiretap_logger_lock() -> &'static RwLock<Arc<dyn Logger>> {
+    static LOG: OnceLock<RwLock<Arc<dyn Logger>>> = OnceLock::new();
+    LOG.get_or_init(|| RwLock::new(ensure_safe_logger(None)))
+}
+
+pub fn set_logger(logger: Arc<dyn Logger>) {
+    if let Ok(mut guard) = wiretap_logger_lock().write() {
+        *guard = ensure_safe_logger(Some(logger));
+    }
+}
+
+fn get_logger() -> Arc<dyn Logger> {
+    wiretap_logger_lock()
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| ensure_safe_logger(None))
+}
+
+fn wiretap_ca_file_lock() -> &'static RwLock<String> {
+    static CA_FILE: OnceLock<RwLock<String>> = OnceLock::new();
+    CA_FILE.get_or_init(|| RwLock::new(String::new()))
+}
+
+pub fn set_ca_file(path: &str) {
+    if let Ok(mut guard) = wiretap_ca_file_lock().write() {
+        *guard = path.trim().to_string();
+    }
+}
+
+pub fn shutdown_reporter() {
+    let (mu, cv) = reporter_ctl();
+    let handle_opt = {
+        let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.running {
+            return;
+        }
+        st.stop = true;
+        st.running = false;
+        cv.notify_all();
+        st.handle.take()
+    };
+    if let Some(handle) = handle_opt {
+        let _ = handle.join();
+    }
+}
 
 pub fn reporter_health() -> ReporterHealth {
     ReporterHealth {
@@ -236,6 +302,12 @@ fn yaml_scalar_to_string(v: &serde_yml::Value) -> String {
 /// Zero silent fallback: reads web_interface address and wiretap_enabled strictly from AppConfig.
 pub fn configure_from_config(service_name: &str, app_config: &AppConfig) {
     set_local_service(service_name);
+    set_logger(app_config.logger.clone());
+
+    let local_tls = app_config.get_local_tls_config("web_interface");
+    if !local_tls.ca_file.is_empty() {
+        set_ca_file(&local_tls.ca_file);
+    }
 
     let raw_enabled = app_config
         .get_local("wiretap_enabled")
@@ -293,46 +365,59 @@ pub fn configure_from_config(service_name: &str, app_config: &AppConfig) {
     }
 
     if get_local_service() != "web_interface" {
-        REPORTER_ONCE.call_once(|| {
-            let _ = std::thread::Builder::new()
+        let (mu, _cv) = reporter_ctl();
+        let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.running {
+            st.stop = false;
+            st.running = true;
+            if let Ok(handle) = std::thread::Builder::new()
                 .name("wiretap-reporter".to_string())
-                .spawn(reporter_loop);
-        });
+                .spawn(reporter_loop)
+            {
+                st.handle = Some(handle);
+            } else {
+                st.running = false;
+            }
+        }
     }
 }
 
 fn build_https_client_config() -> Option<Arc<ClientConfig>> {
-    static TLS_CFG: OnceLock<Option<Arc<ClientConfig>>> = OnceLock::new();
-    TLS_CFG
-        .get_or_init(|| {
-            let mut roots = RootCertStore::empty();
-            let native = rustls_native_certs::load_native_certs();
-            for cert in native.certs {
-                let _ = roots.add(cert);
-            }
-            let ca_candidates = [
-                std::env::var("BASTIEN_TLS_CA_FILE").ok(),
-                std::env::var("BASTIEN_TLS_DIR")
-                    .ok()
-                    .map(|d| format!("{}/ca.crt", d.trim_end_matches('/'))),
-            ];
-            for cand in ca_candidates.into_iter().flatten() {
-                if let Ok(file) = std::fs::File::open(cand.trim()) {
-                    let mut reader = BufReader::new(file);
-                    for cert in rustls_pemfile::certs(&mut reader).flatten() {
-                        let _ = roots.add(cert);
-                    }
-                }
-            }
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let cfg = ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .ok()?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            Some(Arc::new(cfg))
-        })
-        .clone()
+    static TLS_CACHE: OnceLock<Mutex<Option<(String, Arc<ClientConfig>)>>> = OnceLock::new();
+    let ca_file = wiretap_ca_file_lock()
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let cache = TLS_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((ref cached_ca, ref cfg)) = *guard
+        && *cached_ca == ca_file
+    {
+        return Some(cfg.clone());
+    }
+
+    let mut roots = RootCertStore::empty();
+    let native = rustls_native_certs::load_native_certs();
+    for cert in native.certs {
+        let _ = roots.add(cert);
+    }
+    if !ca_file.is_empty()
+        && let Ok(file) = std::fs::File::open(ca_file.trim())
+    {
+        let mut reader = BufReader::new(file);
+        for cert in rustls_pemfile::certs(&mut reader).flatten() {
+            let _ = roots.add(cert);
+        }
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .ok()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let arc_cfg = Arc::new(cfg);
+    *guard = Some((ca_file, arc_cfg.clone()));
+    Some(arc_cfg)
 }
 
 fn post_ingest_once(hub_url: &str, body_json: &str) -> Option<IngestResponse> {
@@ -416,8 +501,23 @@ fn post_ingest_once(hub_url: &str, body_json: &str) -> Option<IngestResponse> {
 }
 
 fn reporter_loop() {
+    let (mu, cv) = reporter_ctl();
+    let mut last_warn: Option<Instant> = None;
+    let mut suppressed_failures: u64 = 0;
+
     loop {
-        std::thread::sleep(Duration::from_secs(2));
+        {
+            let st = mu.lock().unwrap_or_else(|e| e.into_inner());
+            if st.stop {
+                break;
+            }
+            let (st_after, _) = cv
+                .wait_timeout_while(st, Duration::from_secs(2), |s| !s.stop)
+                .unwrap_or_else(|e| e.into_inner());
+            if st_after.stop {
+                break;
+            }
+        }
         let hub = get_web_hub_url();
         if hub.is_empty() {
             continue;
@@ -443,20 +543,45 @@ fn reporter_loop() {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        if let Ok(body_json) = serde_json::to_string(&payload) {
+        let push_ok = if let Ok(body_json) = serde_json::to_string(&payload) {
             if let Some(resp) = post_ingest_once(&hub, &body_json) {
                 REPORTER_LAST_LATENCY_MS.store(start.elapsed().as_millis() as i64, Ordering::Relaxed);
                 REPORTER_LAST_SUCCESS_MS.store(now_ms, Ordering::Relaxed);
+                last_warn = None;
+                suppressed_failures = 0;
                 if !resp.status.is_empty() && resp.enabled != is_enabled() {
                     set_enabled(resp.enabled);
                 }
+                true
             } else {
-                REPORTER_DROPPED_REPORTS.fetch_add(1, Ordering::Relaxed);
-                REPORTER_LAST_ERROR_MS.store(now_ms, Ordering::Relaxed);
+                false
             }
         } else {
+            false
+        };
+
+        if !push_ok {
             REPORTER_DROPPED_REPORTS.fetch_add(1, Ordering::Relaxed);
             REPORTER_LAST_ERROR_MS.store(now_ms, Ordering::Relaxed);
+            let now = Instant::now();
+            let should_warn = last_warn
+                .map(|prev| now.duration_since(prev) >= Duration::from_secs(60))
+                .unwrap_or(true);
+            if should_warn {
+                let log = get_logger();
+                if suppressed_failures > 0 {
+                    log.warning(&format!(
+                        "WireTap background ingest push to {} failed (suppressed {} intermediate failures)",
+                        hub, suppressed_failures
+                    ));
+                } else {
+                    log.warning(&format!("WireTap background ingest push to {} failed", hub));
+                }
+                suppressed_failures = 0;
+                last_warn = Some(now);
+            } else {
+                suppressed_failures += 1;
+            }
         }
     }
 }

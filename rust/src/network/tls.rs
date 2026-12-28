@@ -100,15 +100,13 @@ pub fn build_client_tls_config(local_tls: &LocalTLSConfig, server_name: &str) ->
         .map_err(|e| format!("failed to read TLS CA file {}: {}", ca_file, e))?;
 
     let trimmed_server_name = server_name.trim();
-    let resolved_server_name = if trimmed_server_name.is_empty() {
-        "localhost"
-    } else {
-        trimmed_server_name
-    };
+    if trimmed_server_name.is_empty() {
+        return Err("TLS client config requires non-empty server_name".to_string());
+    }
 
     let mut tls_cfg = ClientTlsConfig::new()
         .ca_certificate(Certificate::from_pem(ca_pem))
-        .domain_name(resolved_server_name.to_string());
+        .domain_name(trimmed_server_name.to_string());
 
     if !cert_file.is_empty() || !key_file.is_empty() {
         if cert_file.is_empty() || key_file.is_empty() {
@@ -376,12 +374,13 @@ mod tests {
         };
         assert!(build_client_tls_config(&key_only, "127.0.0.1").is_err());
 
-        // CA-only TLS succeeds
+        // Empty server_name must fail fast (no silent localhost fallback)
         let ca_only = LocalTLSConfig {
             ca_file: ca_file.clone(),
             ..Default::default()
         };
-        assert!(build_client_tls_config(&ca_only, "").is_ok());
+        assert!(build_client_tls_config(&ca_only, "").is_err());
+        assert!(build_client_tls_config(&ca_only, "localhost").is_ok());
 
         // Full mTLS succeeds
         let mtls = LocalTLSConfig {

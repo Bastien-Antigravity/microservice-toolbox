@@ -22,12 +22,63 @@ from ssl import (
     SSLContext as sslSSLContext,
     create_default_context as sslCreateDefaultContext,
 )
-from typing import Optional as typeOptional
+from threading import Lock as threadingLock
+from typing import Optional as typeOptional, Set as typeSet
 
 from nats import NATS as natsNATS, connect as natsConnect
 
 from ..logger import Logger, ensure_safe_logger
 from .config import NatsConfig
+
+# -----------------------------------------------------------------------------------------------
+# ### GRACEFUL CLOSE TRACKING ###
+# -----------------------------------------------------------------------------------------------
+
+_CLOSING_LOCK = threadingLock()
+_CLOSING_CLIENT_IDS: typeSet[int] = set()
+
+
+def mark_closing(nc: typeOptional[natsNATS]) -> None:
+    """Marks a NATS client as intentionally closing so closed_cb logs LOGOUT instead of ERROR."""
+    if nc is None:
+        return
+    with _CLOSING_LOCK:
+        _CLOSING_CLIENT_IDS.add(id(nc))
+
+
+def _consume_closing(nc: typeOptional[natsNATS]) -> bool:
+    if nc is None:
+        return False
+    key = id(nc)
+    with _CLOSING_LOCK:
+        if key in _CLOSING_CLIENT_IDS:
+            _CLOSING_CLIENT_IDS.discard(key)
+            return True
+    return False
+
+
+async def close_gracefully(nc: typeOptional[natsNATS]) -> None:
+    """Marks the NATS client as intentionally closing and awaits nc.close()."""
+    if nc is None:
+        return
+    mark_closing(nc)
+    try:
+        await nc.close()
+    finally:
+        with _CLOSING_LOCK:
+            _CLOSING_CLIENT_IDS.discard(id(nc))
+
+
+async def drain_gracefully(nc: typeOptional[natsNATS]) -> None:
+    """Marks the NATS client as intentionally closing and awaits nc.drain()."""
+    if nc is None:
+        return
+    mark_closing(nc)
+    try:
+        await nc.drain()
+    finally:
+        with _CLOSING_LOCK:
+            _CLOSING_CLIENT_IDS.discard(id(nc))
 
 # -----------------------------------------------------------------------------------------------
 # ### NATS CONNECTOR ###
@@ -53,14 +104,22 @@ async def connect(cfg: NatsConfig, logger: typeOptional[Logger] = None) -> natsN
     if not cfg.servers:
         raise ValueError("no nats servers configured")
 
+    nc_box: list = [None]
+
     async def disconnected_cb():
         log.warning(f"[{cfg.client_id}] NATS disconnected, attempting reconnect...")
 
     async def reconnected_cb():
-        log.info(f"[{cfg.client_id}] NATS successfully reconnected")
+        log.logon(f"[{cfg.client_id}] NATS session re-established")
 
     async def closed_cb():
-        log.error(f"[{cfg.client_id}] NATS connection closed unexpectedly")
+        client = nc_box[0]
+        was_intentional = _consume_closing(client)
+        last_err = getattr(client, "last_error", None) if client is not None else None
+        if was_intentional or last_err is None:
+            log.logout(f"[{cfg.client_id}] NATS connection closed gracefully")
+        else:
+            log.error(f"[{cfg.client_id}] NATS connection closed unexpectedly: {last_err}")
 
     tls_ctx: typeOptional[sslSSLContext] = None
     has_tls_scheme = any(s.lower().startswith("tls://") for s in cfg.servers)
@@ -108,6 +167,7 @@ async def connect(cfg: NatsConfig, logger: typeOptional[Logger] = None) -> natsN
         connect_kwargs["password"] = cfg.password
 
     nc = await natsConnect(**connect_kwargs)
+    nc_box[0] = nc
 
-    log.info(f"[{cfg.client_id}] Successfully connected to NATS at {nc.connected_url}")
+    log.logon(f"[{cfg.client_id}] NATS session established at {nc.connected_url}")
     return nc

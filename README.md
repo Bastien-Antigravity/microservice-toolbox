@@ -17,9 +17,11 @@ tags:
 A unified infrastructure library for the Bastien-Antigravity microservices ecosystem. Supporting **Go, Python, Rust, C++, and VBA**.
 
 ## 📚 Documentation Index
-- **[Architecture Overview](quick-overview/Architecture-Overview.md)**: System design, FFI bridging, and repository anatomy.
-- **[Features & Behavior](quick-overview/Features-Behavior.md)**: Configuration hierarchy, secret management, and data standards.
-- **[Testing Playbook](quick-overview/Testing-Playbook.md)**: Unit tests, integration matrix, and CI/CD validation.
+- **[Architecture](ARCHITECTURE.md)**: Tier-2 layering, 11-level non-owning logger & automatic caller metadata, C ABI v1 alignment, and measured Go `-benchmem` benchmarks.
+- **[Testing Guide](TESTING.md)**: Zone-1 unit/conformance suites, polyglot integration matrices, and Zone-2 logger drop-in scenarios.
+- **[Quick Overview — Architecture](quick-overview/Architecture-Overview.md)**: System design, FFI bridging, and repository anatomy.
+- **[Quick Overview — Features & Behavior](quick-overview/Features-Behavior.md)**: Configuration hierarchy, secret management, and data standards.
+- **[Quick Overview — Testing Playbook](quick-overview/Testing-Playbook.md)**: Unit tests, integration matrix, and CI/CD validation.
 
 ---
 
@@ -71,9 +73,9 @@ Unified OpenMFE service registration and microservice-owned Exchange Contract de
 
 ### 7. Real-Time Transport WireTap (`wiretap`)
 Switchable, low-overhead real-time inter-service connection and segregated channel telemetry across **SafeSocket TCP**, **gRPC**, **NATS**, **HTTP REST**, and **External Gateways/MCP Clients** in **Go, Python, Rust, and C++17**:
-- **Atomic Fast-Off & Per-Language Synchronization**: Controlled via `common.wiretap_enabled` (or `local.wiretap_enabled`) in `AppConfig` (`SetEnabled(bool)` / `set_enabled(bool)`) with zero-lock fast-off across all languages: `sync.Map` + atomic CAS edge-slot reservation in Go, read-mostly `RwLock`/`shared_mutex` + cache-padded atomic counters in Rust and C++, and a thread-safe `threading.Lock` store in Python.
-- **Instance Identity, Bounded Cardinality & `ReporterHealth`**: Separates logical `service_id` from per-process `instance_id` (`<service>@<host>:<pid>:<boot_nonce>`), tracks per-edge logical sub-channels (`safesocket:lifecycle`, `safesocket:frame`, `RegisterService`, `mcp:tool:*`, NATS subjects) with hard caps (`MaxEdges = 512`, `MaxChannelsPerEdge = 128` + `_overflow`, `MaxReporters = 256` oldest-eviction), accurate `ActiveConns == 0` / restart handling, and `ReporterHealth` diagnostics (`last_success_ms`, `last_error_ms`, `dropped_reports`, `last_latency_ms`).
-- **UTF-8 256-Byte Payload Cap & Secret Redaction**: `SanitizePayloadSummary` automatically redacts `ENC(...)` blocks (`ENC([REDACTED])`), `Bearer` tokens, and credential key-value pairs (`password=`, `secret=`, `api_key=`, `token=`), truncating strictly at UTF-8 codepoint boundaries to at most 256 bytes (`...`).
+- **Default Disabled (`false`) & Zero-Alloc Fast-Off**: WireTap starts disabled (`false`) across all 4 SDKs until enabled via `ConfigureFromConfig` (`common.wiretap_enabled` / `local.wiretap_enabled`) or `SetEnabled(bool)` / `set_enabled(bool)`. Uses zero-alloc relaxed atomics on disabled paths (`1.34 ns/op, 0 B/op` disabled gRPC interceptor; `17.3 ns/op, 0 B/op` disabled `RecordEvent`), `sync.Map` + struct `edgeKey` + atomic CAS in Go, read-mostly `RwLock`/`shared_mutex` + cache-padded atomic counters in Rust and C++, and a thread-safe `threading.Lock` store in Python.
+- **Instance Identity, Bounded Cardinality & `ReporterHealth`**: Separates logical `service_id` from per-process `instance_id` (`<service>@<host>:<pid>:<boot_nonce>`), tracks per-edge logical sub-channels (`safesocket:lifecycle`, `safesocket:frame`, `RegisterService`, NATS subjects) with hard caps (`MaxEdges = 512`, `MaxChannelsPerEdge = 128` + `_overflow`, `MaxReporters = 256` oldest-eviction), accurate `ActiveConns == 0` / restart handling, 60s-throttled push failure `WARNING`s, deterministic `Shutdown()` / `shutdown_reporter()` / `ShutdownReporter()`, and `ReporterHealth` diagnostics (`last_success_ms`, `last_error_ms`, `dropped_reports`, `last_latency_ms`).
+- **UTF-8 256-Byte Payload Cap & Zero-Regex Fast-Path Secret Redaction**: `SanitizePayloadSummary` runs an ASCII case-folding pre-scan (`0 allocs/op` on clean payloads) before invoking regexes to redact `ENC(...)` blocks (`ENC([REDACTED])`), `Bearer` tokens, and credential key-value pairs (`password=`, `secret=`, `api_key=`, `token=`), truncating strictly at UTF-8 codepoint boundaries to at most 256 bytes (`...`).
 - **Zero-Touch Mesh Integration & HTTPS Reporting**: Automatically initialized by `BootstrapService` (Go) and `init_microservice` (Python), or configured via `ConfigureFromConfig` / `configure_from_config` in C++ and Rust, streaming `EdgeReport` snapshots to `web-interface` (`/api/v1/system/wiretap/ingest`) with optional M2M Bearer authentication and HTTPS support across Go (`net/http`), Python (`urllib`), Rust (`rustls`), and C++ (optional `libcurl`).
 
 ### 8. Authoritative `SafeSocket` Connection Manager & Cooperative Lifecycle (`conn_manager`, `lifecycle`)
@@ -177,7 +179,7 @@ This repository uses a comprehensive, cross-language test suite to ensure archit
 - **Go**: `go test -count=1 -v -race ./go/...`
 - **Python**: `pip install -e "./python[all]" && cd python && pytest -v tests`
 - **Rust**: `cd rust && cargo test --locked && cargo test --features full --locked`
-- **C++ (Authoritative CMake + CTest — 7/7 suites)**: `cd cpp && cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel && ctest --test-dir build --output-on-failure` (or `make -C cpp test && make -C cpp clean`)
+- **C++ (Authoritative CMake + CTest — 7/7 suites)**: `cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release && cmake --build cpp/build --parallel && ctest --test-dir cpp/build --output-on-failure`
 
 ### Integration Tests
 Cross-language serialization compatibility (`32/32` Go/Python/Rust/C++ × JSON/MsgPack) and live 4-language `SafeSocket` + WireTap transport echo (`4/4` Go/Python/Rust/C++17) are validated via:

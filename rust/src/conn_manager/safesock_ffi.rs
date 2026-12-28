@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 //-----------------------------------------------------------------------------------------------
 
+type FnGetABIVersion = unsafe extern "C" fn() -> i32;
 type FnCreateExtended = unsafe extern "C" fn(
     *const c_char,
     *const c_char,
@@ -55,8 +56,12 @@ type FnClose = unsafe extern "C" fn(i32) -> i32;
 type FnSend = unsafe extern "C" fn(i32, *const c_uchar, c_int) -> i32;
 type FnSendEx = unsafe extern "C" fn(i32, *const c_uchar, c_int, *mut c_int, *mut c_int) -> i32;
 type FnReceive = unsafe extern "C" fn(i32, *mut c_uchar, c_int) -> i32;
+type FnReceiveAlloc = unsafe extern "C" fn(i32, *mut *mut c_uchar) -> i32;
+type FnFreeBuffer = unsafe extern "C" fn(*mut c_uchar);
 type FnGetError = unsafe extern "C" fn() -> *const c_char;
 type FnSetTelemetry = unsafe extern "C" fn(c_int);
+
+pub const SAFE_SOCKET_ABI_VERSION: i32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteStatus {
@@ -80,6 +85,8 @@ pub struct SafeSocketLib {
     send: Symbol<'static, FnSend>,
     send_ex: Option<Symbol<'static, FnSendEx>>,
     receive: Symbol<'static, FnReceive>,
+    receive_alloc: Option<Symbol<'static, FnReceiveAlloc>>,
+    free_buffer: Option<Symbol<'static, FnFreeBuffer>>,
     get_error: Symbol<'static, FnGetError>,
     set_telemetry: Option<Symbol<'static, FnSetTelemetry>>,
 }
@@ -162,6 +169,11 @@ pub fn get_lib() -> Option<&'static SafeSocketLib> {
             let lib_path = resolve_libsafesocket_path()?;
             unsafe {
                 let lib = Library::new(lib_path).ok()?;
+                if let Ok(abi_sym) = lib.get::<FnGetABIVersion>(b"SafeSocket_GetABIVersion")
+                    && abi_sym() != SAFE_SOCKET_ABI_VERSION
+                {
+                    return None;
+                }
                 let create_extended = std::mem::transmute::<
                     Symbol<'_, FnCreateExtended>,
                     Symbol<'static, FnCreateExtended>,
@@ -182,6 +194,12 @@ pub fn get_lib() -> Option<&'static SafeSocketLib> {
                     std::mem::transmute::<Symbol<'_, FnReceive>, Symbol<'static, FnReceive>>(
                         lib.get::<FnReceive>(b"SafeSocket_Receive").ok()?,
                     );
+                let receive_alloc = lib.get::<FnReceiveAlloc>(b"SafeSocket_ReceiveAlloc").ok().map(|s| {
+                    std::mem::transmute::<Symbol<'_, FnReceiveAlloc>, Symbol<'static, FnReceiveAlloc>>(s)
+                });
+                let free_buffer = lib.get::<FnFreeBuffer>(b"SafeSocket_FreeBuffer").ok().map(|s| {
+                    std::mem::transmute::<Symbol<'_, FnFreeBuffer>, Symbol<'static, FnFreeBuffer>>(s)
+                });
                 let get_error =
                     std::mem::transmute::<Symbol<'_, FnGetError>, Symbol<'static, FnGetError>>(
                         lib.get::<FnGetError>(b"SafeSocket_GetSocketError").ok()?,
@@ -197,6 +215,8 @@ pub fn get_lib() -> Option<&'static SafeSocketLib> {
                     send,
                     send_ex,
                     receive,
+                    receive_alloc,
+                    free_buffer,
                     get_error,
                     set_telemetry,
                 })
@@ -372,6 +392,34 @@ impl SafeSocketClientHandle {
         let h = self.handle.load(Ordering::Acquire);
         if h == -1 {
             return Err("SafeSocket handle is closed".to_string());
+        }
+        if let (Some(recv_alloc), Some(free_buf)) = (&self.lib.receive_alloc, &self.lib.free_buffer) {
+            struct FreeGuard<'a> {
+                free_fn: &'a Symbol<'static, FnFreeBuffer>,
+                ptr: *mut c_uchar,
+            }
+            impl Drop for FreeGuard<'_> {
+                fn drop(&mut self) {
+                    if !self.ptr.is_null() {
+                        unsafe { (self.free_fn)(self.ptr) };
+                    }
+                }
+            }
+
+            let mut out_ptr: *mut c_uchar = std::ptr::null_mut();
+            let n = unsafe { recv_alloc(h, &mut out_ptr) };
+            let _guard = FreeGuard {
+                free_fn: free_buf,
+                ptr: out_ptr,
+            };
+            if n < 0 {
+                return Err(Self::read_last_error(self.lib));
+            }
+            if n == 0 || out_ptr.is_null() {
+                return Ok(Vec::new());
+            }
+            let slice = unsafe { std::slice::from_raw_parts(out_ptr as *const u8, n as usize) };
+            return Ok(slice.to_vec());
         }
         let cap = max_length.min(i32::MAX as usize);
         let mut buf = vec![0u8; cap];

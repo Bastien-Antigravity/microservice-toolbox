@@ -1,16 +1,16 @@
 // -----------------------------------------------------------------------------
 // ESSENTIAL PROCESS:
 // Cross-service and cross-brain mission trace correlation (X-Bastien-Mission-ID).
-// Extracts, propagates, and binds mission_id across HTTP requests, NATS headers,
-// Go context.Context, and universal-logger structured metadata with zero per-service
-// boilerplate.
+// Extracts, sanitizes, and propagates mission_id across HTTP requests, NATS
+// headers, and Go context.Context without mutating global logger metadata.
+// Failure Policy: Invalid or oversized headers sanitize to empty strings.
 //
 // DATA FLOW:
-// Inbound HTTP / NATS Header / Env -> Context & Logger.AddMetadata("mission_id") -> Outbound Headers
+// Inbound HTTP / NATS Header / Env -> Context -> Outbound HTTP / NATS Headers
 //
 // KEY PARAMETERS:
 // - HeaderMissionID: Canonical wire header ("X-Bastien-Mission-ID").
-// - MetadataKey: Canonical universal-logger metadata slot ("mission_id").
+// - MetadataKey: Canonical structured correlation key ("mission_id").
 // - EnvMissionID: Process environment seed ("X_BASTIEN_MISSION_ID").
 // -----------------------------------------------------------------------------
 
@@ -84,31 +84,23 @@ func FromContext(ctx context.Context) string {
 
 // -----------------------------------------------------------------------------
 
-// BindLogger attaches mission_id metadata to a toolbox/universal logger when non-empty.
-func BindLogger(l logger.Logger, missionID string) {
-	clean := Sanitize(missionID)
-	if clean == "" || l == nil {
-		return
-	}
-	l.AddMetadata(MetadataKey, clean)
+// BindLogger validates missionID without mutating global logger metadata.
+func BindLogger(_ logger.Logger, missionID string) {
+	_ = Sanitize(missionID)
 }
 
 // -----------------------------------------------------------------------------
 
-// BindFromEnv binds X_BASTIEN_MISSION_ID to logger at cold bootstrap when present.
-func BindFromEnv(l logger.Logger) string {
-	clean := Sanitize(os.Getenv(EnvMissionID))
-	if clean != "" && l != nil {
-		l.AddMetadata(MetadataKey, clean)
-	}
-	return clean
+// BindFromEnv reads and validates X_BASTIEN_MISSION_ID at cold bootstrap without mutating global logger state.
+func BindFromEnv(_ logger.Logger) string {
+	return Sanitize(os.Getenv(EnvMissionID))
 }
 
 // -----------------------------------------------------------------------------
 
-// HTTPMiddleware extracts X-Bastien-Mission-ID from inbound HTTP requests, binds context & logger,
-// and echoes X-Bastien-Mission-ID on the HTTP response.
-func HTTPMiddleware(l logger.Logger, next http.Handler) http.Handler {
+// HTTPMiddleware extracts X-Bastien-Mission-ID from inbound HTTP requests, attaches it to
+// request context.Context, and echoes X-Bastien-Mission-ID on the HTTP response.
+func HTTPMiddleware(_ logger.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		missionID := Sanitize(r.Header.Get(HeaderMissionID))
 		if missionID == "" {
@@ -116,7 +108,6 @@ func HTTPMiddleware(l logger.Logger, next http.Handler) http.Handler {
 		}
 		if missionID != "" {
 			w.Header().Set(HeaderMissionID, missionID)
-			BindLogger(l, missionID)
 			r = r.WithContext(WithMissionID(r.Context(), missionID))
 		}
 		next.ServeHTTP(w, r)
