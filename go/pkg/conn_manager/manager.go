@@ -18,10 +18,12 @@ import (
 	"math"
 	"math/rand"
 	"net"
+	"os"
 	"time"
 
 	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/config"
 	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/logger"
+
 	safesocket "github.com/Bastien-Antigravity/safe-socket"
 )
 
@@ -186,9 +188,15 @@ func (nm *NetworkManager) EstablishConnection(ep *Endpoint) (io.WriteCloser, err
 	if nm.Dialer != nil {
 		return nm.Dialer(ep)
 	}
+	isDocker := os.Getenv("DOCKER_ENV") == "true"
+	if nm.AppConfig != nil && nm.AppConfig.Resolver != nil {
+		isDocker = nm.AppConfig.Resolver.IsDocker
+	}
 	sockCfg := safesocket.SocketConfig{
 		PublicIP:         ep.PublicIP,
 		HandshakeTimeout: nm.ConnectTimeout,
+		Logger:           nm.Logger,
+		IsDocker:         &isDocker,
 	}
 	if nm.AppConfig != nil {
 		localTLS := nm.AppConfig.GetLocalTLSConfig(nm.AppConfig.GetServiceName())
@@ -205,21 +213,6 @@ func (nm *NetworkManager) EstablishConnection(ep *Endpoint) (io.WriteCloser, err
 		"client",
 		true,
 	)
-}
-
-// EstablishConnectionRaw attempts a single connection from string pointers (backwards compatibility).
-func (nm *NetworkManager) EstablishConnectionRaw(ip, port, publicIP *string, profile string) (io.WriteCloser, error) {
-	var sIP, sPort, sPub string
-	if ip != nil {
-		sIP = *ip
-	}
-	if port != nil {
-		sPort = *port
-	}
-	if publicIP != nil {
-		sPub = *publicIP
-	}
-	return nm.EstablishConnection(NewEndpoint(sIP, sPort, sPub, profile))
 }
 
 // -----------------------------------------------------------------------------
@@ -239,7 +232,11 @@ func (nm *NetworkManager) ConnectWithRetryEndpoint(ep *Endpoint) (*ManagedConnec
 		}
 		conn, err := nm.EstablishConnection(currentEP)
 		if err == nil {
+			mc.resetReconnectWarnWindow()
 			mc.currentConn.Store(&conn)
+			if nm.Logger != nil {
+				nm.Logger.Logon("ManagedConnection: Connected to %s (profile=%s)", currentEP.Address, currentEP.Profile)
+			}
 			return mc, nil
 		}
 		lastErr = err
@@ -249,7 +246,7 @@ func (nm *NetworkManager) ConnectWithRetryEndpoint(ep *Endpoint) (*ManagedConnec
 		}
 
 		delay := nm.GetNextDelay(i)
-		nm.Logger.Warning("ManagedConnection: Initial connection to %s failed: %v. Retrying in %v...", currentEP.Address, err, delay)
+		mc.logTransientConnectFailure(currentEP.Address, attempt, err, delay)
 		if nm.OnError != nil {
 			nm.OnError(attempt, err, "NetworkManager", fmt.Sprintf("Initial connection failure to %s", currentEP.Address))
 		}
@@ -262,6 +259,9 @@ func (nm *NetworkManager) ConnectWithRetryEndpoint(ep *Endpoint) (*ManagedConnec
 	}
 
 	currentEP := mc.currentEndpoint()
+	if nm.Logger != nil {
+		nm.Logger.Error("NetworkManager: Failed to connect to %s after %d attempts (last error: %v)", currentEP.Address, nm.MaxRetries, lastErr)
+	}
 	return nil, fmt.Errorf("NetworkManager: failed to connect to %s after %d attempts (last error: %w)", currentEP.Address, nm.MaxRetries, lastErr)
 }
 

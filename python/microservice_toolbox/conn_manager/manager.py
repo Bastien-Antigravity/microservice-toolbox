@@ -21,7 +21,7 @@ from enum import IntEnum as enumIntEnum
 from math import pow as mathPow
 from random import uniform as randomUniform
 from threading import Thread as threadingThread
-from time import sleep as timeSleep
+from time import monotonic as timeMonotonic, sleep as timeSleep
 from typing import (
     Any as typeAny,
     Callable as typeCallable,
@@ -30,8 +30,8 @@ from typing import (
 
 try:
     from safesocket import safesocket
-except ImportError:
-    # Handle the case where safesocket is not installed/linked yet
+except (ImportError, OSError):
+    # Handle the case where safesocket or its shared library is not installed/linked yet
     safesocket = None
 
 from ..logger import Logger, ensure_safe_logger
@@ -171,6 +171,8 @@ class NetworkManager:
         mc = ManagedConnection(ip, port, public_ip, profile, self)
 
         last_err = None
+        last_warn_mono = 0.0
+        suppressed_warns = 0
         i = 0
         while self.max_retries == -1 or i < self.max_retries:
             attempt = i + 1
@@ -180,6 +182,7 @@ class NetworkManager:
                 conn = self.establish_connection(ep.ip, ep.port, ep.public_ip, ep.profile)
                 mc.current_conn = conn
                 mc._emit_wiretap_lifecycle(1, "connect")
+                self.logger.logon(f"{self.Name} : Connected to {ep.address}")
                 return mc
             except Exception as e:
                 last_err = e
@@ -188,16 +191,28 @@ class NetworkManager:
                     self.on_error(attempt, e, self.Name, f"Initial connection failure to {ep.address}")
 
                 delay = self.get_next_delay(i)
-
-                self.logger.info(
-                    "{0} : Initial connection to {1} failed: {2}. Retrying in {3:.2f}s...".format(
-                        self.Name, ep.address, e, delay
+                now = timeMonotonic()
+                if attempt == 1 or last_warn_mono == 0.0 or (now - last_warn_mono) >= 30.0:
+                    suffix = f" (suppressed {suppressed_warns} intermediate retries)" if suppressed_warns > 0 else ""
+                    suppressed_warns = 0
+                    last_warn_mono = now
+                    self.logger.warning(
+                        f"{self.Name} : Initial connection to {ep.address} failed: {e}. "
+                        f"Retrying in {delay:.2f}s...{suffix}"
                     )
-                )
+                else:
+                    suppressed_warns += 1
+                    self.logger.debug(
+                        f"{self.Name} : Initial connection to {ep.address} failed: {e}. "
+                        f"Retrying in {delay:.2f}s..."
+                    )
                 timeSleep(delay)
                 i += 1
 
         ep = mc._current_endpoint()
+        self.logger.error(
+            f"{self.Name} : Failed to connect to {ep.address} after {self.max_retries} attempts: {last_err}"
+        )
         raise MaxRetriesReachedError(f"{self.Name} : {ep.address} after {self.max_retries} attempts (last error: {last_err})")
 
     # -----------------------------------------------------------------------------------------------

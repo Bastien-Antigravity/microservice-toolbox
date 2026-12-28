@@ -542,12 +542,32 @@ func Reset() {
 
 // -----------------------------------------------------------------------------
 
-func reporterLoop() {
+const reporterWarnInterval = 60 * time.Second
+
+func logReporterPushWarning(lastWarn *time.Time, reason string) {
+	now := time.Now()
+	if !lastWarn.IsZero() && now.Sub(*lastWarn) < reporterWarnInterval {
+		return
+	}
+	*lastWarn = now
+	if lp := reporterLogger.Load(); lp != nil && *lp != nil {
+		(*lp).Warning("WireTap: background telemetry push failed (%s); dropped_reports=%d", reason, reporterDroppedReports.Load())
+	}
+}
+
+func reporterLoop(stopCh <-chan struct{}) {
 	client := &http.Client{Timeout: 1500 * time.Millisecond}
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 
-	for range ticker.C {
+	var lastWarn time.Time
+
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-ticker.C:
+		}
 		hubPtr := webHubURL.Load()
 		if hubPtr == nil || *hubPtr == "" {
 			continue
@@ -572,6 +592,7 @@ func reporterLoop() {
 		if err != nil {
 			reporterDroppedReports.Add(1)
 			reporterLastErrorMs.Store(time.Now().UnixMilli())
+			logReporterPushWarning(&lastWarn, err.Error())
 			continue
 		}
 
@@ -579,6 +600,7 @@ func reporterLoop() {
 		if err != nil {
 			reporterDroppedReports.Add(1)
 			reporterLastErrorMs.Store(time.Now().UnixMilli())
+			logReporterPushWarning(&lastWarn, err.Error())
 			continue
 		}
 		req.Header.Set("Content-Type", "application/json")
@@ -592,6 +614,7 @@ func reporterLoop() {
 		if err != nil {
 			reporterDroppedReports.Add(1)
 			reporterLastErrorMs.Store(time.Now().UnixMilli())
+			logReporterPushWarning(&lastWarn, err.Error())
 			continue
 		}
 		reporterLastLatencyMs.Store(time.Since(start).Milliseconds())
@@ -600,6 +623,7 @@ func reporterLoop() {
 		} else {
 			reporterDroppedReports.Add(1)
 			reporterLastErrorMs.Store(time.Now().UnixMilli())
+			logReporterPushWarning(&lastWarn, "HTTP "+strconv.Itoa(resp.StatusCode))
 		}
 
 		var ingestResp IngestResponse
@@ -615,9 +639,24 @@ func reporterLoop() {
 // -----------------------------------------------------------------------------
 
 // NormalizeServiceID converts arbitrary service/component names into canonical mesh IDs.
+// Fast-path avoids heap allocations when input is already trimmed lowercase ASCII without '-'.
 func NormalizeServiceID(raw string) string {
-	s := strings.TrimSpace(strings.ToLower(raw))
-	s = strings.ReplaceAll(s, "-", "_")
+	if raw == "" {
+		return ""
+	}
+	needsTransform := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c == '-' || (c >= 'A' && c <= 'Z') || c <= ' ' || c > 0x7E {
+			needsTransform = true
+			break
+		}
+	}
+	s := raw
+	if needsTransform {
+		s = strings.TrimSpace(strings.ToLower(raw))
+		s = strings.ReplaceAll(s, "-", "_")
+	}
 	switch s {
 	case "09_rag_engine", "rag_service", "obsidian_rag":
 		return "rag_engine"

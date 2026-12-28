@@ -17,8 +17,11 @@ The `teleremote` package in the microservice-toolbox provides a robust, interfac
 ```go
 import "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/teleremote"
 
-// Tele-remote canonical gRPC port is 1863
-tc := teleremote.NewTeleClient("My Service", "127.0.0.1", 1863, logger)
+// Preferred: auto-resolves tele_remote gRPC endpoint, mTLS/auth policy, and local service identity from AppConfig
+tc, err := teleremote.NewTeleClientFromConfig(appConfig, "my_service", "My Service", logger)
+
+// Or construct explicitly and optionally advertise your service's local host/port:
+// tc := teleremote.NewTeleClient("My Service", teleHost, telePort, logger).SetLocalEndpoint(myHost, myPort)
 ```
 
 ### 2. Add Simple Commands

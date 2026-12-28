@@ -113,18 +113,12 @@ def test_teleclient_integration():
                 task.cancel()
 
     async def run_test():
-        # Find an open port
-        import socket
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.bind(('127.0.0.1', 0))
-        port = s.getsockname()[1]
-        s.close()
-
-        # Start mock gRPC server
+        # Start mock gRPC server on OS-assigned ephemeral port (zero bind/close port race)
         server = grpc.aio.server()
         service = MockTeleRemoteService()
         teleremote_pb2_grpc.add_TeleRemoteServiceServicer_to_server(service, server)
-        server.add_insecure_port(f"127.0.0.1:{port}")
+        port = server.add_insecure_port("127.0.0.1:0")
+        assert port > 0
         await server.start()
 
         # Set up client callbacks
@@ -140,60 +134,61 @@ def test_teleclient_integration():
         def handle_cmd2(input_str):
             cmd2_called.set()
 
-        client = TeleClient("IntegrationTestApp", "127.0.0.1", port)
+        client = TeleClient("IntegrationTestApp", "127.0.0.1", port).set_local_endpoint("127.0.0.1", 19099)
         client.add_action(Action("Cmd1", callback=handle_cmd1))
         client.add_action(Action("Cmd2", callback=handle_cmd2))
 
-        # Start client
-        await client.start()
+        try:
+            # Start client
+            await client.start()
 
-        # Wait for registration to reach the server
-        for _ in range(30):
-            if len(service.registrations) > 0:
-                break
-            await asyncio.sleep(0.1)
+            # Wait for registration to reach the server
+            for _ in range(30):
+                if len(service.registrations) > 0:
+                    break
+                await asyncio.sleep(0.1)
 
-        assert len(service.registrations) == 1
-        reg = service.registrations[0]
-        assert reg.component_name == "IntegrationTestApp"
-        assert reg.host == "127.0.0.1"
-        assert reg.port == port
-        menu_data = json.loads(reg.registration.menu_json)
-        assert menu_data[0]["buttons"][0]["label"] == "Cmd1"
+            assert len(service.registrations) == 1
+            reg = service.registrations[0]
+            assert reg.component_name == "IntegrationTestApp"
+            assert reg.host == "127.0.0.1"
+            assert reg.port == 19099
+            menu_data = json.loads(reg.registration.menu_json)
+            assert menu_data[0]["buttons"][0]["label"] == "Cmd1"
 
-        # Send a telemetry message from client to server
-        await client.send_telemetry("Hello Telegram")
-        for _ in range(30):
-            if len(service.telemetries) > 0:
-                break
-            await asyncio.sleep(0.1)
+            # Send a telemetry message from client to server
+            await client.send_telemetry("Hello Telegram")
+            for _ in range(30):
+                if len(service.telemetries) > 0:
+                    break
+                await asyncio.sleep(0.1)
 
-        assert service.telemetries == ["Hello Telegram"]
+            assert service.telemetries == ["Hello Telegram"]
 
-        # Send a command from server to client
-        cmd_msg = teleremote_pb2.BotCommand(
-            command_type=teleremote_pb2.BotCommand.CUSTOM_COMMAND,
-            custom_payload="Cmd1",
-            input="some input text"
-        )
-        await service.commands_to_send.put(cmd_msg)
+            # Send a command from server to client
+            cmd_msg = teleremote_pb2.BotCommand(
+                command_type=teleremote_pb2.BotCommand.CUSTOM_COMMAND,
+                custom_payload="Cmd1",
+                input="some input text"
+            )
+            await service.commands_to_send.put(cmd_msg)
 
-        # Wait for handler execution
-        await asyncio.wait_for(cmd1_called.wait(), timeout=3.0)
-        assert received_input == "some input text"
+            # Wait for handler execution
+            await asyncio.wait_for(cmd1_called.wait(), timeout=3.0)
+            assert received_input == "some input text"
 
-        # Send another command
-        cmd_msg_2 = teleremote_pb2.BotCommand(
-            command_type=teleremote_pb2.BotCommand.CUSTOM_COMMAND,
-            custom_payload="Cmd2",
-            input=""
-        )
-        await service.commands_to_send.put(cmd_msg_2)
-        await asyncio.wait_for(cmd2_called.wait(), timeout=3.0)
-
-        # Stop client and server
-        await client.close()
-        await server.stop(grace=0.1)
+            # Send another command
+            cmd_msg_2 = teleremote_pb2.BotCommand(
+                command_type=teleremote_pb2.BotCommand.CUSTOM_COMMAND,
+                custom_payload="Cmd2",
+                input=""
+            )
+            await service.commands_to_send.put(cmd_msg_2)
+            await asyncio.wait_for(cmd2_called.wait(), timeout=3.0)
+        finally:
+            service.done.set()
+            await client.close()
+            await server.stop(grace=0.1)
 
     asyncio.run(run_test())
 
@@ -625,13 +620,6 @@ def test_teleclient_e2e_mtls_and_auth_metadata(tmp_path):
                 yield teleremote_pb2.BotCommand()
 
     async def run_test():
-        import socket
-
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-        sock.close()
-
         server = grpc.aio.server()
         service = SecureMockTeleRemoteService()
         teleremote_pb2_grpc.add_TeleRemoteServiceServicer_to_server(service, server)
@@ -640,7 +628,8 @@ def test_teleclient_e2e_mtls_and_auth_metadata(tmp_path):
             root_certificates=ca_pem,
             require_client_auth=True,
         )
-        server.add_secure_port(f"127.0.0.1:{port}", server_creds)
+        port = server.add_secure_port("127.0.0.1:0", server_creds)
+        assert port > 0
         await server.start()
 
         client = (
@@ -659,14 +648,15 @@ def test_teleclient_e2e_mtls_and_auth_metadata(tmp_path):
         )
         client.add_action(Action(label="PingSecure", order=4, callback=Mock()))
 
-        await client.start()
-        for _ in range(30):
-            if service.registrations:
-                break
-            await asyncio.sleep(0.1)
-
-        await client.close()
-        await server.stop(grace=0.1)
+        try:
+            await client.start()
+            for _ in range(30):
+                if service.registrations:
+                    break
+                await asyncio.sleep(0.1)
+        finally:
+            await client.close()
+            await server.stop(grace=0.1)
 
         assert service.received_auth == "py-mtls-secret"
         assert len(service.registrations) == 1

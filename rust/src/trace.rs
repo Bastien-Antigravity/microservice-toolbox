@@ -1,11 +1,12 @@
 // -----------------------------------------------------------------------------
 // ESSENTIAL PROCESS:
 // Cross-service and cross-brain mission trace correlation (X-Bastien-Mission-ID)
-// for Rust microservices. Sanitizes, extracts, injects, and binds mission_id
-// into structured Logger metadata.
+// for Rust microservices. Sanitizes, extracts, and injects mission_id across
+// HTTP/NATS headers without mutating global logger metadata.
+// Failure Policy: Invalid or oversized mission IDs return None.
 //
 // DATA FLOW:
-// Inbound HTTP / NATS Header / Env -> sanitize_mission_id -> Logger::add_metadata("mission_id")
+// Inbound HTTP / NATS Header / Env -> sanitize_mission_id -> Outbound Headers
 //
 // KEY PARAMETERS:
 // - HEADER_MISSION_ID: Canonical wire header ("X-Bastien-Mission-ID").
@@ -51,11 +52,9 @@ pub fn resolve_env_mission_id() -> Option<String> {
 
 //-----------------------------------------------------------------------------------------------
 
-/// Binds mission_id onto a toolbox Logger when valid.
-pub fn bind_logger_mission(logger: &Arc<dyn Logger>, mission_id: &str) -> Option<String> {
-    let clean = sanitize_mission_id(mission_id)?;
-    logger.add_metadata(METADATA_KEY, &clean);
-    Some(clean)
+/// Validates mission_id and is retained as a non-mutating compatibility hook.
+pub fn bind_logger_mission(_logger: &Arc<dyn Logger>, mission_id: &str) -> Option<String> {
+    sanitize_mission_id(mission_id)
 }
 
 //-----------------------------------------------------------------------------------------------

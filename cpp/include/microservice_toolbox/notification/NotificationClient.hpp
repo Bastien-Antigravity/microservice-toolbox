@@ -16,14 +16,17 @@
 #define MICROSERVICE_TOOLBOX_NOTIFICATION_CLIENT_HPP
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdlib>
-#include <future>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <queue>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(_WIN32)
@@ -143,7 +146,77 @@ public:
   FnNotif_FreeString FnFreeString() const { return fnFreeString_; }
   FnNotif_Close FnClose() const { return fnClose_; }
 
+  // Dispatches a libnotif CGO call on a single persistent worker thread so:
+  // (1) zero OS threads are spawned per notification call, and
+  // (2) libnotif's embedded Go runtime never collides with libdistconf's Go runtime TLS
+  //     on the caller thread (macOS Darwin dual c-shared TLS isolation).
+  int CallOnDedicatedThread(const std::function<int()> &fn) {
+    struct PendingCall {
+      const std::function<int()> *fn;
+      int rc{0};
+      bool done{false};
+      std::mutex mu;
+      std::condition_variable cv;
+    };
+
+    PendingCall call{&fn};
+    {
+      std::lock_guard<std::mutex> lock(worker_mu_);
+      if (!worker_started_) {
+        worker_started_ = true;
+        worker_stop_ = false;
+        worker_ = std::thread([this]() { WorkerLoop(); });
+      }
+      worker_queue_.push([&call]() {
+        int res = (*call.fn)();
+        {
+          std::lock_guard<std::mutex> lk(call.mu);
+          call.rc = res;
+          call.done = true;
+        }
+        call.cv.notify_one();
+      });
+    }
+    worker_cv_.notify_one();
+
+    std::unique_lock<std::mutex> lk(call.mu);
+    call.cv.wait(lk, [&call]() { return call.done; });
+    return call.rc;
+  }
+
+  ~NotifBridgeLoader() {
+    std::thread to_join;
+    {
+      std::lock_guard<std::mutex> lock(worker_mu_);
+      if (worker_started_) {
+        worker_stop_ = true;
+        worker_started_ = false;
+        to_join = std::move(worker_);
+      }
+    }
+    worker_cv_.notify_all();
+    if (to_join.joinable()) {
+      to_join.join();
+    }
+  }
+
 private:
+  void WorkerLoop() {
+    while (true) {
+      std::function<void()> task;
+      {
+        std::unique_lock<std::mutex> lock(worker_mu_);
+        worker_cv_.wait(lock, [this]() { return worker_stop_ || !worker_queue_.empty(); });
+        if (worker_stop_ && worker_queue_.empty()) {
+          return;
+        }
+        task = std::move(worker_queue_.front());
+        worker_queue_.pop();
+      }
+      task();
+    }
+  }
+
   NotifBridgeLoader()
       : loaded_(false), handle_(nullptr), fnSend_(nullptr),
         fnGetLastError_(nullptr), fnFreeString_(nullptr), fnClose_(nullptr) {}
@@ -155,6 +228,12 @@ private:
   FnNotif_FreeString fnFreeString_;
   FnNotif_Close fnClose_;
   std::mutex mu_;
+  std::mutex worker_mu_;
+  std::condition_variable worker_cv_;
+  std::queue<std::function<void()>> worker_queue_;
+  bool worker_started_{false};
+  bool worker_stop_{false};
+  std::thread worker_;
 };
 
 // -----------------------------------------------------------------------------
@@ -249,24 +328,25 @@ public:
     }
 
     auto fnSend = NotifBridgeLoader::Instance().FnSend();
-    std::string targetAddr = target_addr_;
     double timeoutSec = timeout_sec_->load(std::memory_order_acquire);
-    auto fut = std::async(std::launch::async, [fnSend, targetAddr, level, message, attachment, tagsCSV, timeoutSec]() {
-      return fnSend(targetAddr.c_str(), level.c_str(), message.c_str(),
+    int rc = NotifBridgeLoader::Instance().CallOnDedicatedThread([&]() {
+      return fnSend(target_addr_.c_str(), level.c_str(), message.c_str(),
                     attachment.c_str(), tagsCSV.c_str(), timeoutSec);
     });
-    int rc = fut.get();
 
     if (rc != 0) {
       std::string lastErr;
       auto fnGetErr = NotifBridgeLoader::Instance().FnGetLastError();
       auto fnFree = NotifBridgeLoader::Instance().FnFreeString();
       if (fnGetErr && fnFree) {
-        char *errPtr = fnGetErr();
-        if (errPtr) {
-          lastErr = errPtr;
-          fnFree(errPtr);
-        }
+        NotifBridgeLoader::Instance().CallOnDedicatedThread([&]() {
+          char *errPtr = fnGetErr();
+          if (errPtr) {
+            lastErr = errPtr;
+            fnFree(errPtr);
+          }
+          return 0;
+        });
       }
       logger_->Warning("Notification dispatch to " + target_addr_ +
                        " failed (rc=" + std::to_string(rc) + "): " + lastErr);

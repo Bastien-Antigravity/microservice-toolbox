@@ -4,37 +4,25 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"sync"
 	"testing"
 )
 
-type captureMetaLogger struct {
-	mu   sync.Mutex
-	meta map[string]string
-}
+type noopTraceLogger struct{}
 
-func (c *captureMetaLogger) Debug(string, ...any)    {}
-func (c *captureMetaLogger) Info(string, ...any)     {}
-func (c *captureMetaLogger) Warning(string, ...any)  {}
-func (c *captureMetaLogger) Error(string, ...any)    {}
-func (c *captureMetaLogger) Critical(string, ...any) {}
-func (c *captureMetaLogger) Logon(string, ...any)    {}
-func (c *captureMetaLogger) Logout(string, ...any)   {}
-func (c *captureMetaLogger) Trade(string, ...any)    {}
-func (c *captureMetaLogger) Schedule(string, ...any) {}
-func (c *captureMetaLogger) Report(string, ...any)   {}
-func (c *captureMetaLogger) Stream(string, ...any)   {}
-func (c *captureMetaLogger) AddMetadata(k, v string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.meta == nil {
-		c.meta = make(map[string]string)
-	}
-	c.meta[k] = v
-}
+func (*noopTraceLogger) Debug(string, ...any)    {}
+func (*noopTraceLogger) Info(string, ...any)     {}
+func (*noopTraceLogger) Warning(string, ...any)  {}
+func (*noopTraceLogger) Error(string, ...any)    {}
+func (*noopTraceLogger) Critical(string, ...any) {}
+func (*noopTraceLogger) Logon(string, ...any)    {}
+func (*noopTraceLogger) Logout(string, ...any)   {}
+func (*noopTraceLogger) Trade(string, ...any)    {}
+func (*noopTraceLogger) Schedule(string, ...any) {}
+func (*noopTraceLogger) Report(string, ...any)   {}
+func (*noopTraceLogger) Stream(string, ...any)   {}
 
 func TestMissionIDMiddlewareAndPropagation(t *testing.T) {
-	log := &captureMetaLogger{}
+	log := &noopTraceLogger{}
 	var observedCtxID string
 
 	handler := HTTPMiddleware(log, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -52,9 +40,6 @@ func TestMissionIDMiddlewareAndPropagation(t *testing.T) {
 	}
 	if got := rec.Header().Get(HeaderMissionID); got != "mission-alpha-001" {
 		t.Fatalf("expected response header 'mission-alpha-001', got %q", got)
-	}
-	if got := log.meta[MetadataKey]; got != "mission-alpha-001" {
-		t.Fatalf("expected logger metadata mission_id 'mission-alpha-001', got %q", got)
 	}
 
 	ctx := WithMissionID(context.Background(), "mission-beta-002")

@@ -16,17 +16,19 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/logger"
-	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/teleremote/grpc_client"
-	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/wiretap"
-
 	toolbox_config "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/config"
 	toolbox_conn "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/conn_manager"
+	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/logger"
 	toolbox_network "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/network"
+	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/teleremote/grpc_client"
+	toolbox_utils "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/utils"
+	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/wiretap"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -43,10 +45,14 @@ type TeleClient struct {
 	componentName string
 	targetIP      string
 	targetPort    int
+	localHost     string
+	localPort     int
 	logger        logger.Logger
 
 	mu         sync.RWMutex
 	sendMu     sync.Mutex
+	wg         sync.WaitGroup
+	startOnce  sync.Once
 	conn       *grpc.ClientConn
 	stream     grpc_client.TeleRemoteService_ConnectClient
 	cancelFunc context.CancelFunc
@@ -74,17 +80,61 @@ type teleRemoteCapability struct {
 	AuthToken  string      `json:"auth_token"`
 }
 
-// NewTeleClient initializes a new Tele-Remote client
+// NewTeleClient initializes a new Tele-Remote client.
+// Local endpoint identity defaults to OS hostname and port 0 (overrideable via SetLocalEndpoint or NewTeleClientFromConfig).
 func NewTeleClient(componentName, targetIP string, targetPort int, l logger.Logger) *TeleClient {
 	return &TeleClient{
 		componentName: componentName,
 		targetIP:      targetIP,
 		targetPort:    targetPort,
+		localHost:     toolbox_utils.GetHostname(),
+		localPort:     0,
 		logger:        logger.EnsureSafeLogger(l),
 		cmdChan:       make(chan *grpc_client.BotCommand, 100),
 		closeCh:       make(chan struct{}),
 		handlers:      make(map[string]func(string) error),
 	}
+}
+
+// NewTeleClientFromConfig constructs and configures a TeleClient directly from AppConfig,
+// resolving tele_remote target address, TLS/auth policy, and the component's own local identity.
+func NewTeleClientFromConfig(componentName string, ac *toolbox_config.AppConfig, l logger.Logger) (*TeleClient, error) {
+	if ac == nil || ac.Config == nil {
+		return nil, fmt.Errorf("TeleClient.NewTeleClientFromConfig requires non-nil AppConfig")
+	}
+	targetAddr, err := ac.GetListenAddr("tele_remote")
+	if err != nil {
+		targetAddr, err = ac.GetGRPCListenAddr("tele_remote")
+		if err != nil {
+			return nil, fmt.Errorf("failed to resolve tele_remote address: %w", err)
+		}
+	}
+	host, portStr, err := net.SplitHostPort(targetAddr)
+	if err != nil {
+		return nil, fmt.Errorf("invalid tele_remote address %q: %w", targetAddr, err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		return nil, fmt.Errorf("invalid tele_remote port %q: %w", portStr, err)
+	}
+
+	tc := NewTeleClient(componentName, host, port, l)
+	svcKey := ac.GetServiceName()
+	if err := tc.ConfigureFromAppConfig(ac, svcKey); err != nil {
+		return nil, err
+	}
+	return tc, nil
+}
+
+// SetLocalEndpoint sets the advertised component host and port sent in Registration frames.
+func (tc *TeleClient) SetLocalEndpoint(host string, port int) *TeleClient {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	tc.localHost = strings.TrimSpace(host)
+	if port >= 0 && port <= 65535 {
+		tc.localPort = port
+	}
+	return tc
 }
 
 // SetPriority configures the OpenMFE menu priority for this component
@@ -184,6 +234,26 @@ func (tc *TeleClient) applyAppConfigPolicy(ac *toolbox_config.AppConfig, service
 	tc.SetLocalTLS(ac.GetLocalTLSConfig(serviceKey))
 	tc.SetTLSPolicy(tlsEnabled, trCap.TLSMode)
 	tc.SetAuthToken(authToken)
+
+	// Hydrate advertised component identity from AppConfig (zero hardcoded 127.0.0.1 / targetPort).
+	localHost := strings.TrimSpace(ac.GetPublicIP())
+	localPort := 0
+	if svcKey := strings.TrimSpace(serviceKey); svcKey != "" {
+		if ownAddr, err := ac.GetListenAddr(svcKey); err == nil {
+			if h, pStr, splitErr := net.SplitHostPort(ownAddr); splitErr == nil {
+				if localHost == "" {
+					localHost = strings.TrimSpace(h)
+				}
+				if p, convErr := strconv.Atoi(pStr); convErr == nil && p > 0 {
+					localPort = p
+				}
+			}
+		}
+	}
+	if localHost == "" {
+		localHost = toolbox_utils.GetHostname()
+	}
+	tc.SetLocalEndpoint(localHost, localPort)
 	return nil
 }
 
@@ -211,10 +281,19 @@ func parseCapabilityBool(raw interface{}) (bool, error) {
 
 // -----------------------------------------------------------------------------
 
-// Start initiates the connection and registration process
+// Start initiates the connection and registration process deterministically once.
 func (tc *TeleClient) Start() {
-	go tc.connectionManager()
-	go tc.commandDispatcher()
+	tc.startOnce.Do(func() {
+		tc.wg.Add(2)
+		go func() {
+			defer tc.wg.Done()
+			tc.connectionManager()
+		}()
+		go func() {
+			defer tc.wg.Done()
+			tc.commandDispatcher()
+		}()
+	})
 }
 
 // -----------------------------------------------------------------------------
@@ -343,7 +422,7 @@ func (tc *TeleClient) connectionManager() {
 			},
 			wiretap.ClientDialOptions("tele_remote")...,
 		)
-		conn, err := grpc.Dial(addr, dialOpts...)
+		conn, err := grpc.NewClient(addr, dialOpts...)
 		if err != nil {
 			delay := backoff.GetNextDelay(attempt)
 			attempt++
@@ -374,6 +453,12 @@ func (tc *TeleClient) connectionManager() {
 		}
 
 		tc.mu.Lock()
+		if tc.closed {
+			tc.mu.Unlock()
+			cancel()
+			_ = conn.Close()
+			return
+		}
 		tc.conn = conn
 		tc.stream = stream
 		tc.cancelFunc = cancel
@@ -384,13 +469,20 @@ func (tc *TeleClient) connectionManager() {
 		// 1. Initial Registration
 		tc.sendRegistration(stream)
 
-		tc.logger.Info("TeleClient successfully registered with tele-remote")
+		tc.logger.Logon("TeleClient successfully registered with tele-remote (%s)", addr)
 
 		// 2. Receive loop
 		for {
 			cmd, err := stream.Recv()
 			if err != nil {
-				tc.logger.Warning("TeleClient disconnected from tele-remote: %v", err)
+				tc.mu.RLock()
+				closing := tc.closed
+				tc.mu.RUnlock()
+				if closing {
+					tc.logger.Logout("TeleClient disconnected cleanly from tele-remote")
+				} else {
+					tc.logger.Warning("TeleClient disconnected from tele-remote: %v", err)
+				}
 				break
 			}
 
@@ -414,6 +506,8 @@ func (tc *TeleClient) connectionManager() {
 			if cmd.CommandType == grpc_client.BotCommand_REFRESH_MENU {
 				tc.logger.Info("TeleClient received REFRESH_MENU request")
 				select {
+				case <-tc.closeCh:
+					break
 				case tc.cmdChan <- cmd:
 				default:
 					tc.sendRegistration(stream)
@@ -430,6 +524,7 @@ func (tc *TeleClient) connectionManager() {
 			}
 
 			select {
+			case <-tc.closeCh:
 			case tc.cmdChan <- cmd:
 			default:
 				tc.logger.Warning("TeleClient command channel full, dropping command")
@@ -450,10 +545,15 @@ func (tc *TeleClient) connectionManager() {
 
 func (tc *TeleClient) sendRegistration(stream grpc_client.TeleRemoteService_ConnectClient) {
 	menu := tc.GenerateMenuJSON()
+	tc.mu.RLock()
+	localHost := tc.localHost
+	localPort := tc.localPort
+	tc.mu.RUnlock()
+
 	regMsg := &grpc_client.ComponentMessage{
 		ComponentName: tc.componentName,
-		Host:          "127.0.0.1",
-		Port:          int32(tc.targetPort),
+		Host:          localHost,
+		Port:          int32(localPort),
 		Payload: &grpc_client.ComponentMessage_Registration{
 			Registration: &grpc_client.Registration{
 				MenuJson: menu,
@@ -486,7 +586,14 @@ func (tc *TeleClient) sendRegistration(stream grpc_client.TeleRemoteService_Conn
 }
 
 func (tc *TeleClient) commandDispatcher() {
-	for cmd := range tc.cmdChan {
+	for {
+		var cmd *grpc_client.BotCommand
+		select {
+		case <-tc.closeCh:
+			return
+		case c := <-tc.cmdChan:
+			cmd = c
+		}
 		if cmd == nil {
 			continue
 		}
@@ -552,7 +659,7 @@ func (tc *TeleClient) disconnect() {
 	tc.stream = nil
 }
 
-// Close gracefully stops the client
+// Close gracefully stops the client and awaits background goroutine completion without channel-close races.
 func (tc *TeleClient) Close() {
 	tc.mu.Lock()
 	if tc.closed {
@@ -566,5 +673,5 @@ func (tc *TeleClient) Close() {
 	tc.mu.Unlock()
 
 	tc.disconnect()
-	close(tc.cmdChan)
+	tc.wg.Wait()
 }

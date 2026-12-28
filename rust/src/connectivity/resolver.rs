@@ -10,7 +10,6 @@
 // -----------------------------------------------------------------------------
 
 use std::env;
-use std::net::ToSocketAddrs;
 
 /// Resolver handles config-driven network address resolution with zero hardcoded defaults.
 pub struct Resolver {
@@ -83,35 +82,6 @@ impl Resolver {
     /// Checks if the IP is in the 127.0.0.0/8 range or localhost.
     pub fn is_loopback(&self, ip: &str) -> bool {
         ip.starts_with("127.") || ip == "::1" || ip.to_lowercase() == "localhost"
-    }
-
-    /// Finds the first non-loopback IPv4 address for the local hostname without hardcoded probe IPs.
-    pub fn get_primary_interface_ip(&self) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        #[cfg(unix)]
-        {
-            unsafe extern "C" {
-                fn gethostname(name: *mut std::os::raw::c_char, len: usize) -> std::os::raw::c_int;
-            }
-            let mut buf = [0u8; 256];
-            if unsafe { gethostname(buf.as_mut_ptr() as *mut std::os::raw::c_char, buf.len()) } == 0 {
-                let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-                if let Ok(hostname) = std::str::from_utf8(&buf[..end]) {
-                    let target = format!("{}:0", hostname.trim());
-                    if let Ok(addrs) = target.to_socket_addrs() {
-                        for addr in addrs {
-                            if let std::net::IpAddr::V4(v4) = addr.ip() {
-                                let ip = v4.to_string();
-                                if !self.is_loopback(&ip) {
-                                    return Ok(ip);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        Err("no primary network interface found".into())
     }
 }
 

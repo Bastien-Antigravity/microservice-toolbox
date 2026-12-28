@@ -1,11 +1,12 @@
 // -----------------------------------------------------------------------------
 // ESSENTIAL PROCESS:
 // Cross-service and cross-brain mission trace correlation (X-Bastien-Mission-ID)
-// for C++17 microservices. Sanitizes, extracts, injects, and binds mission_id
-// into structured Logger metadata.
+// for C++17 microservices. Sanitizes, extracts, and injects mission_id across
+// wire headers without mutating global logger metadata.
+// Failure Policy: Invalid or oversized mission IDs sanitize to empty strings.
 //
 // DATA FLOW:
-// Inbound HTTP / NATS Header / Env -> SanitizeMissionId -> Logger::AddMetadata("mission_id")
+// Inbound HTTP / NATS Header / Env -> SanitizeMissionId -> Outbound Headers
 //
 // KEY PARAMETERS:
 // - kHeaderMissionId: Canonical wire header ("X-Bastien-Mission-ID").
@@ -67,14 +68,8 @@ inline std::string ResolveEnvMissionId() {
 
 // -----------------------------------------------------------------------------
 
-inline void BindLoggerMission(const std::shared_ptr<logger::Logger>& log, const std::string& mission_id) {
-    if (!log) {
-        return;
-    }
-    const std::string clean = SanitizeMissionId(mission_id);
-    if (!clean.empty()) {
-        log->AddMetadata(kMetadataKey, clean);
-    }
+inline void BindLoggerMission(const std::shared_ptr<logger::Logger>&, const std::string& mission_id) {
+    (void)SanitizeMissionId(mission_id);
 }
 
 // -----------------------------------------------------------------------------

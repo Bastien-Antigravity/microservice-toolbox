@@ -25,13 +25,22 @@ from typing import Any as typeAny, Callable as typeCallable, Dict as typeDict, L
 
 from ..logger import Logger, ensure_safe_logger
 from ..utils.helpers import get_base_dir
-from ..utils.lib_loader import CALLBACK_TYPE, ffi_ptr_to_str, load_libdistconf
+from ..utils.lib_loader import CALLBACK_TYPE, DISTCONF_ERR_KEY_NOT_FOUND, ffi_ptr_to_str, load_libdistconf
 from .args import parse_cli_args
 from .local_tls import LocalTLSConfig, extract_local_tls_config
 from .merger import deep_merge
 from .yaml_helpers import read_and_expand_yaml_file, validate_unique_ports_for_config
 
-lib = load_libdistconf()
+_LIB_UNLOADED = object()
+lib: typeAny = _LIB_UNLOADED
+
+
+def _get_distconf_lib() -> typeAny:
+    """Lazily loads libdistconf on first use while respecting test monkeypatching of loader.lib."""
+    global lib
+    if lib is _LIB_UNLOADED:
+        lib = load_libdistconf()
+    return lib
 
 CONFIG_MODE_LOCAL_ONLY = "LOCAL_ONLY"
 CONFIG_MODE_REMOTE_OPTIONAL = "REMOTE_OPTIONAL"
@@ -107,13 +116,13 @@ class AppConfig:
         logger: typeOptional[Logger] = None,
         input_args: typeOptional[typeList[str]] = None,
     ):
-        self.cli_args = parse_cli_args(specific_flags, input_args=input_args)
+        self.logger = ensure_safe_logger(logger)
+        self.cli_args = parse_cli_args(specific_flags, input_args=input_args, logger=self.logger)
         if self.cli_args.profile:
             profile = self.cli_args.profile
 
         self.profile = profile
         self.data: typeDict[str, typeAny] = {}
-        self.logger = ensure_safe_logger(logger)
         self.args = self.cli_args  # Expose as self.args for consistency with Go
         base_dir = get_base_dir()
         filename = f"{profile}.yaml"
@@ -151,10 +160,11 @@ class AppConfig:
 
         self._handle = None
         self._callback_refs = {}  # Keep references to avoid GC
+        distconf_lib = _get_distconf_lib()
 
-        if lib and explicit_mode != CONFIG_MODE_LOCAL_ONLY:
+        if distconf_lib and explicit_mode != CONFIG_MODE_LOCAL_ONLY:
             try:
-                self._handle = lib.DistConf_New(profile.encode('utf-8'))
+                self._handle = distconf_lib.DistConf_New(profile.encode('utf-8'))
                 if self._handle:
                     self.logger.info("{0} : Unified Shared Engine initialized (handle: {1})".format(self.Name, self._handle))
                     # Sync local data with bridge state
@@ -269,9 +279,10 @@ class AppConfig:
             )
         elif resolved_mode == CONFIG_MODE_REMOTE_OPTIONAL:
             remote_ok = False
-            if self._handle and lib and not _is_local_only_profile(self.profile):
+            distconf_lib = _get_distconf_lib()
+            if self._handle and distconf_lib and not _is_local_only_profile(self.profile):
                 try:
-                    remote_ok = bool(lib.DistConf_Sync(self._handle) != 0)
+                    remote_ok = bool(distconf_lib.DistConf_Sync(self._handle) != 0)
                 except Exception:
                     remote_ok = False
             if remote_ok:
@@ -292,11 +303,12 @@ class AppConfig:
                     source="local_yaml_degraded",
                 )
         else:
-            if not self._handle or not lib or _is_local_only_profile(self.profile):
+            distconf_lib = _get_distconf_lib()
+            if not self._handle or not distconf_lib or _is_local_only_profile(self.profile):
                 raise RuntimeError(
                     f"{self.Name} : CONFIG_MODE=REMOTE_REQUIRED cannot operate without remote config-server sync (profile='{self.profile}')"
                 )
-            if lib.DistConf_Sync(self._handle) == 0:
+            if distconf_lib.DistConf_Sync(self._handle) == 0:
                 raise RuntimeError(
                     f"{self.Name} : CONFIG_MODE=REMOTE_REQUIRED failed remote config-server synchronization for profile '{self.profile}'"
                 )
@@ -339,12 +351,14 @@ class AppConfig:
             candidates.append(env_path)
         else:
             svc_name = self.get_service_name()
-            if svc_name and svc_name != "unknown-service":
+            if svc_name:
                 pub_dir = (osGetenv("BASTIEN_PUBLIC_KEYS_DIR") or "/etc/bastien/pubkeys").strip() or "/etc/bastien/pubkeys"
                 slug = svc_name.strip().lower().replace("_", "-")
                 candidates.append(osPathJoin(pub_dir, f"{slug}.pub"))
                 candidates.append(osPathJoin(pub_dir, f"{slug}.pem"))
-            candidates.extend(["/etc/bastien/public.pem", "./public.pem"])
+            candidates.append("/etc/bastien/public.pem")
+            if (osGetenv("APP_ENV") or "").strip().lower() != "production":
+                candidates.append("./public.pem")
 
         for path in candidates:
             try:
@@ -371,8 +385,9 @@ class AppConfig:
     # -----------------------------------------------------------------------------------------------
 
     def get_service_name(self) -> str:
-        """Returns the standardized program name."""
-        return self.common.get("name", "unknown-service")
+        """Returns the configured service name, or empty string when unset."""
+        val = self.common.get("name", "")
+        return str(val).strip() if val is not None else ""
 
     # -----------------------------------------------------------------------------------------------
 
@@ -404,15 +419,16 @@ class AppConfig:
         if not isinstance(ciphertext, str) or not ciphertext.startswith("ENC(") or not ciphertext.endswith(")"):
             return ciphertext
 
-        if self._handle:
+        distconf_lib = _get_distconf_lib()
+        if self._handle and distconf_lib:
             try:
-                res_ptr = lib.DistConf_Decrypt(self._handle, ciphertext.encode('utf-8'))
-                val = ffi_ptr_to_str(lib, res_ptr)
+                res_ptr = distconf_lib.DistConf_Decrypt(self._handle, ciphertext.encode('utf-8'))
+                val = ffi_ptr_to_str(distconf_lib, res_ptr)
                 if val is not None:
                     return val
                 else:
                     # Fetch raw error from bridge (static buffer, do not free)
-                    err = lib.DistConf_GetLastError()
+                    err = distconf_lib.DistConf_GetLastError()
                     msg = err.decode('utf-8') if err else "Unknown decryption error"
                     raise ValueError(msg)
             except Exception as e:
@@ -439,7 +455,8 @@ class AppConfig:
         This ensures 100% logic identity for environment variable expansion
         and YAML AST processing across all languages.
         """
-        if not self._handle or not lib:
+        distconf_lib = _get_distconf_lib()
+        if not self._handle or not distconf_lib:
             # Native fallback if bridge is unavailable
             file_data = self._read_and_expand_yaml(filename, must_exist=must_exist)
             if file_data:
@@ -457,8 +474,8 @@ class AppConfig:
 
         # Attempt override via bridge
         try:
-            res_ptr = lib.DistConf_ApplyFileOverride(self._handle, filename.encode('utf-8'))
-            local_json = ffi_ptr_to_str(lib, res_ptr)
+            res_ptr = distconf_lib.DistConf_ApplyFileOverride(self._handle, filename.encode('utf-8'))
+            local_json = ffi_ptr_to_str(distconf_lib, res_ptr)
             if local_json is not None:
                 if local_json and local_json != "{}":
                     local_data = jsonLoads(local_json)
@@ -490,30 +507,35 @@ class AppConfig:
 
         # If network flags provided and not blocked by Docker Guard
         if any([self.cli_args.host, self.cli_args.port, self.cli_args.grpc_host, self.cli_args.grpc_port]):
-            target = self.cli_args.name or self.data.get("common", {}).get("name") or "config_server"
+            target = (self.cli_args.name or self.data.get("common", {}).get("name") or "").strip()
+            if not target:
+                raise ValueError(
+                    f"{self.Name} : cannot apply CLI --host/--port/--grpc_host/--grpc_port override without service name (common.name or --name)"
+                )
             self.data["capabilities"] = self.data.get("capabilities", {})
             cap = self.data["capabilities"].get(target, {})
+            distconf_lib = _get_distconf_lib()
 
             if self.cli_args.host:
                 cap["ip"] = self.cli_args.host
-                if self._handle:
-                    lib.DistConf_Set(self._handle, b"capabilities", f"{target}.ip".encode('utf-8'), self.cli_args.host.encode('utf-8'))
+                if self._handle and distconf_lib:
+                    distconf_lib.DistConf_Set(self._handle, b"capabilities", f"{target}.ip".encode('utf-8'), self.cli_args.host.encode('utf-8'))
             if self.cli_args.port:
                 cap["port"] = str(self.cli_args.port)
-                if self._handle:
-                    lib.DistConf_Set(self._handle, b"capabilities", f"{target}.port".encode('utf-8'), str(self.cli_args.port).encode('utf-8'))
+                if self._handle and distconf_lib:
+                    distconf_lib.DistConf_Set(self._handle, b"capabilities", f"{target}.port".encode('utf-8'), str(self.cli_args.port).encode('utf-8'))
             if self.cli_args.grpc_host:
                 cap["grpc_ip"] = self.cli_args.grpc_host
-                if self._handle:
-                    lib.DistConf_Set(self._handle, b"capabilities", f"{target}.grpc_ip".encode('utf-8'), self.cli_args.grpc_host.encode('utf-8'))
+                if self._handle and distconf_lib:
+                    distconf_lib.DistConf_Set(self._handle, b"capabilities", f"{target}.grpc_ip".encode('utf-8'), self.cli_args.grpc_host.encode('utf-8'))
             if self.cli_args.grpc_port:
                 cap["grpc_port"] = str(self.cli_args.grpc_port)
-                if self._handle:
-                    lib.DistConf_Set(self._handle, b"capabilities", f"{target}.grpc_port".encode('utf-8'), str(self.cli_args.grpc_port).encode('utf-8'))
+                if self._handle and distconf_lib:
+                    distconf_lib.DistConf_Set(self._handle, b"capabilities", f"{target}.grpc_port".encode('utf-8'), str(self.cli_args.grpc_port).encode('utf-8'))
 
             self.data["capabilities"][target] = cap
             # Ensure local mirror is up to date after bridge updates
-            if self._handle:
+            if self._handle and distconf_lib:
                 self._sync_from_bridge()
 
     # -----------------------------------------------------------------------------------------------
@@ -530,10 +552,11 @@ class AppConfig:
         Resolves the listening address for a capability.
         Prioritizes live bridge resolution (Service Discovery) over local snapshots.
         """
-        if self._handle:
+        distconf_lib = _get_distconf_lib()
+        if self._handle and distconf_lib:
             try:
-                res_ptr = lib.DistConf_GetAddress(self._handle, capability.encode('utf-8'))
-                val = ffi_ptr_to_str(lib, res_ptr)
+                res_ptr = distconf_lib.DistConf_GetAddress(self._handle, capability.encode('utf-8'))
+                val = ffi_ptr_to_str(distconf_lib, res_ptr)
                 if val is not None:
                     return val
             except Exception as e:
@@ -548,10 +571,11 @@ class AppConfig:
         Resolves the gRPC listening address for a capability.
         Requires explicit grpc_ip and grpc_port (matching Go GetGRPCAddress behavior).
         """
-        if self._handle and lib:
+        distconf_lib = _get_distconf_lib()
+        if self._handle and distconf_lib:
             try:
-                res_ptr = lib.DistConf_GetGRPCAddress(self._handle, capability.encode('utf-8'))
-                val = ffi_ptr_to_str(lib, res_ptr)
+                res_ptr = distconf_lib.DistConf_GetGRPCAddress(self._handle, capability.encode('utf-8'))
+                val = ffi_ptr_to_str(distconf_lib, res_ptr)
                 if val is not None:
                     return val
             except Exception as e:
@@ -564,10 +588,11 @@ class AppConfig:
         Resolves the REST Management address for a capability.
         Requires explicit rest_port (falls back to ip if rest_ip is absent).
         """
-        if self._handle and lib:
+        distconf_lib = _get_distconf_lib()
+        if self._handle and distconf_lib:
             try:
-                res_ptr = lib.DistConf_GetRESTAddress(self._handle, capability.encode('utf-8'))
-                val = ffi_ptr_to_str(lib, res_ptr)
+                res_ptr = distconf_lib.DistConf_GetRESTAddress(self._handle, capability.encode('utf-8'))
+                val = ffi_ptr_to_str(distconf_lib, res_ptr)
                 if val is not None:
                     return val
             except Exception as e:
@@ -580,11 +605,11 @@ class AppConfig:
     def _is_own_capability(self, capability: str) -> bool:
         """Returns True when capability matches this process's common.name identity."""
         svc = self.get_service_name()
-        if not svc or svc == "unknown-service":
+        if not svc:
             return False
         norm_svc = svc.strip().lower().replace("-", "_")
         norm_cap = capability.strip().lower().replace("-", "_")
-        return norm_svc == norm_cap or (norm_svc == "log_shipper" and norm_cap == "watchdog_agent")
+        return norm_svc == norm_cap
 
     # -----------------------------------------------------------------------------------------------
 
@@ -646,12 +671,13 @@ class AppConfig:
         Replaces shared sections ('common', 'capabilities') atomically so remotely deleted keys
         are never retained, while preserving service-private 'local' settings.
         """
-        if not self._handle:
+        distconf_lib = _get_distconf_lib()
+        if not self._handle or not distconf_lib:
             return
 
         try:
-            full_ptr = lib.DistConf_GetFullConfig(self._handle)
-            full_json = ffi_ptr_to_str(lib, full_ptr)
+            full_ptr = distconf_lib.DistConf_GetFullConfig(self._handle)
+            full_json = ffi_ptr_to_str(distconf_lib, full_ptr)
             if full_json:
                 bridge_data = jsonLoads(full_json)
                 if isinstance(bridge_data, dict):
@@ -665,7 +691,7 @@ class AppConfig:
                         next_data["local"] = merged_local
                     self.data = next_data
         except Exception:
-            err = lib.DistConf_GetLastError()
+            err = distconf_lib.DistConf_GetLastError()
             if err:
                 self.logger.warning(err.decode('utf-8'))
 
@@ -673,10 +699,11 @@ class AppConfig:
 
     def sync(self) -> bool:
         """Synchronizes configuration state with the remote Config Server via the bridge."""
-        if not self._handle:
+        distconf_lib = _get_distconf_lib()
+        if not self._handle or not distconf_lib:
             return False
         try:
-            res = lib.DistConf_Sync(self._handle) != 0
+            res = distconf_lib.DistConf_Sync(self._handle) != 0
             self._sync_from_bridge()
             return res
         except Exception as e:
@@ -685,11 +712,37 @@ class AppConfig:
 
     # -----------------------------------------------------------------------------------------------
 
+    def lookup(self, section: str, key: str) -> typeOptional[str]:
+        """Exact presence lookup distinguishing missing keys (None) from present empty-string values ('')."""
+        distconf_lib = _get_distconf_lib()
+        if self._handle and distconf_lib:
+            res_ptr = distconf_lib.DistConf_Get(self._handle, section.encode('utf-8'), key.encode('utf-8'))
+            val = ffi_ptr_to_str(distconf_lib, res_ptr)
+            if val is not None:
+                return val
+            if hasattr(distconf_lib, "DistConf_GetLastErrorCode"):
+                code = int(distconf_lib.DistConf_GetLastErrorCode())
+                if code == DISTCONF_ERR_KEY_NOT_FOUND:
+                    return None
+                err = distconf_lib.DistConf_GetLastError()
+                err_msg = err.decode('utf-8') if err else f"error code {code}"
+                raise RuntimeError(f"{self.Name} : lookup({section!r}, {key!r}) failed: {err_msg}")
+            return None
+
+        sect = self.data.get(section)
+        if isinstance(sect, dict) and key in sect:
+            raw_val = sect[key]
+            return "" if raw_val is None else str(raw_val)
+        return None
+
+    # -----------------------------------------------------------------------------------------------
+
     def get_config(self, section: str, key: str, default: typeAny = None) -> typeAny:
         """Retrieves a value from the bridge or local data."""
-        if self._handle:
-            res_ptr = lib.DistConf_Get(self._handle, section.encode('utf-8'), key.encode('utf-8'))
-            val = ffi_ptr_to_str(lib, res_ptr)
+        distconf_lib = _get_distconf_lib()
+        if self._handle and distconf_lib:
+            res_ptr = distconf_lib.DistConf_Get(self._handle, section.encode('utf-8'), key.encode('utf-8'))
+            val = ffi_ptr_to_str(distconf_lib, res_ptr)
             if val is not None:
                 return val
 
@@ -706,7 +759,7 @@ class AppConfig:
             val = caps.get(capability)
             if isinstance(val, dict):
                 svc_name = self.get_service_name()
-                if svc_name and svc_name != "unknown-service" and not self._is_own_capability(capability):
+                if svc_name and not self._is_own_capability(capability):
                     promoted = dict(val)
                     adv_ip = promoted.get("advertise_ip")
                     if self._is_concrete_host(adv_ip):
@@ -800,13 +853,13 @@ class AppConfig:
     def set_logger(self, logger: typeAny) -> None:
         """Updates the logger after instantiation."""
         self.logger = ensure_safe_logger(logger)
-        self.logger.info("{0} : Logger updated successfully".format(self.Name))
 
     # -----------------------------------------------------------------------------------------------
 
     def on_live_conf_update(self, callback: typeCallable[[typeDict[str, typeAny]], None]) -> None:
         """Registers a callback for live configuration updates (Dynamic Fleet Config)."""
-        if not self._handle:
+        distconf_lib = _get_distconf_lib()
+        if not self._handle or not distconf_lib:
             self.logger.warning(f"{self.Name} : Live updates not supported (no bridge)")
             return
 
@@ -819,13 +872,14 @@ class AppConfig:
                 self.logger.error(f"{self.Name} : Live update callback failed: {e}")
 
         self._callback_refs["live"] = CALLBACK_TYPE(_bridge_cb)
-        lib.DistConf_OnLiveConfUpdate(self._handle, self._callback_refs["live"])
+        distconf_lib.DistConf_OnLiveConfUpdate(self._handle, self._callback_refs["live"])
 
     # -----------------------------------------------------------------------------------------------
 
     def on_registry_update(self, callback: typeCallable[[typeDict[str, typeAny]], None]) -> None:
         """Registers a callback for service registry changes (Service Discovery)."""
-        if not self._handle:
+        distconf_lib = _get_distconf_lib()
+        if not self._handle or not distconf_lib:
             self.logger.warning(f"{self.Name} : Registry updates not supported (no bridge)")
             return
 
@@ -838,7 +892,7 @@ class AppConfig:
                 self.logger.error(f"{self.Name} : Registry update callback failed: {e}")
 
         self._callback_refs["registry"] = CALLBACK_TYPE(_bridge_cb)
-        lib.DistConf_OnRegistryUpdate(self._handle, self._callback_refs["registry"])
+        distconf_lib.DistConf_OnRegistryUpdate(self._handle, self._callback_refs["registry"])
 
     # -----------------------------------------------------------------------------------------------
 
@@ -850,10 +904,11 @@ class AppConfig:
 
     def share_config(self, payload: typeDict[str, typeAny]) -> bool:
         """Shares service configuration with the ecosystem."""
-        if not self._handle:
+        distconf_lib = _get_distconf_lib()
+        if not self._handle or not distconf_lib:
             return False
         try:
-            return lib.DistConf_ShareConfig(self._handle, jsonDumps(payload).encode('utf-8')) != 0
+            return distconf_lib.DistConf_ShareConfig(self._handle, jsonDumps(payload).encode('utf-8')) != 0
         except Exception as e:
             self.logger.error(f"{self.Name} : ShareConfig failed: {e}")
             return False
@@ -862,8 +917,9 @@ class AppConfig:
 
     def close(self) -> None:
         """Releases the underlying DistConf handle."""
-        if hasattr(self, "_handle") and self._handle:
-            lib.DistConf_Close(self._handle)
+        distconf_lib = _get_distconf_lib()
+        if hasattr(self, "_handle") and self._handle and distconf_lib:
+            distconf_lib.DistConf_Close(self._handle)
             self._handle = None
 
     # -----------------------------------------------------------------------------------------------

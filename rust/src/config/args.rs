@@ -70,11 +70,16 @@ pub struct ToolboxArgs {
     pub key: Option<String>,
     pub profile: Option<String>,
     pub config_mode: Option<String>,
+    pub docker_guard_suppressed: bool,
     pub extras: HashMap<String, String>,
 }
 
 impl ToolboxArgs {
     pub fn parse_cli_args() -> Self {
+        Self::parse_cli_args_with_logger(None)
+    }
+
+    pub fn parse_cli_args_with_logger(logger: Option<&dyn crate::utils::logger::Logger>) -> Self {
         // Use try_parse to avoid crashing when run inside a test harness (which passes unknown args)
         let raw = RawArgs::try_parse().unwrap_or_else(|_| {
             // If parsing fails (e.g. during tests), return a default RawArgs
@@ -108,7 +113,10 @@ impl ToolboxArgs {
 
         if is_docker {
             if raw.host.is_some() || raw.port.is_some() || raw.grpc_host.is_some() || raw.grpc_port.is_some() {
-                println!("Toolbox (Rust): Running in Docker. Ignoring CLI network overrides to preserve network-aware resolution.");
+                result.docker_guard_suppressed = true;
+                if let Some(log) = logger {
+                    log.warning("Toolbox (Rust): Running in Docker. Ignoring CLI network overrides to preserve network-aware resolution.");
+                }
             }
             result.host = None;
             result.port = None;

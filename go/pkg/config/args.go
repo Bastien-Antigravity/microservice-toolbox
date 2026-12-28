@@ -309,7 +309,7 @@ func (ac *AppConfig) ParseCLIArgsE(specificFlags []string) (*CLIArgs, error) {
 	// Apply Docker Guard
 	if ac.Resolver.IsDocker {
 		if *host != "" || *port != 0 || *grpcHost != "" || *grpcPort != 0 {
-			ac.Logger.Info("Toolbox: Running in Docker. Ignoring CLI overrides for network flags to preserve network-aware resolution.")
+			ac.Logger.Warning("Toolbox: Running in Docker. Ignoring CLI overrides for network flags to preserve network-aware resolution.")
 		}
 		result.Host = ""
 		result.Port = 0
@@ -328,18 +328,4 @@ func (ac *AppConfig) ParseCLIArgsE(specificFlags []string) (*CLIArgs, error) {
 	}
 
 	return result, nil
-}
-
-// ParseCLIArgs parses standard and specific command line arguments.
-// Retained for direct backward-compatible callers; LoadConfig uses ParseCLIArgsE.
-func (ac *AppConfig) ParseCLIArgs(specificFlags []string) *CLIArgs {
-	args, err := ac.ParseCLIArgsE(specificFlags)
-	if err != nil {
-		ac.Logger.Error("Error parsing flags: %v", err)
-		return &CLIArgs{
-			Name:  filepath.Base(os.Args[0]),
-			Extra: make(map[string]string),
-		}
-	}
-	return args
 }

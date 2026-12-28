@@ -24,6 +24,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -257,6 +258,7 @@ pub struct ManagedConnection {
     write_mu: Arc<Mutex<()>>,
     read_mu: Arc<Mutex<()>>,
     reconnecting_bg: Arc<AtomicBool>,
+    warn_state: Arc<std::sync::Mutex<(Option<Instant>, u64)>>,
 }
 
 impl ManagedConnection {
@@ -278,6 +280,7 @@ impl ManagedConnection {
             write_mu: Arc::new(Mutex::new(())),
             read_mu: Arc::new(Mutex::new(())),
             reconnecting_bg: Arc::new(AtomicBool::new(false)),
+            warn_state: Arc::new(std::sync::Mutex::new((None, 0))),
         }
     }
 
@@ -460,7 +463,10 @@ impl ManagedConnection {
             conn.close_conn();
             return Err(Error::NoConnection("ManagedConnection is closed".to_string()));
         }
-        self.nm.logger.info(&format!("ManagedConnection: Reconnected to {}", ep.address));
+        if let Ok(mut ws) = self.warn_state.lock() {
+            *ws = (None, 0);
+        }
+        self.nm.logger.logon(&format!("ManagedConnection: Connected to {}", ep.address));
         self.emit_connect_telemetry(&conn, &ep);
         let old = {
             let mut slot = self.current_conn.write().unwrap();
@@ -617,6 +623,50 @@ impl ManagedConnection {
         }
     }
 
+    fn sync_app_config(&self) {
+        if let Some(ref ac) = self.app_config
+            && let Ok(mut guard) = ac.lock()
+        {
+            let _ = guard.sync();
+        }
+    }
+
+    fn log_reconnect_failure(&self, attempt: isize, addr: &str, err: &Error, delay: Duration) {
+        let now = Instant::now();
+        let (should_warn, suppressed) = match self.warn_state.lock() {
+            Ok(mut ws) => {
+                let elapsed_ok = ws.0.map(|prev| now.duration_since(prev) >= Duration::from_secs(30)).unwrap_or(true);
+                if attempt == 1 || elapsed_ok {
+                    let prev_suppressed = ws.1;
+                    *ws = (Some(now), 0);
+                    (true, prev_suppressed)
+                } else {
+                    ws.1 += 1;
+                    (false, 0)
+                }
+            }
+            Err(_) => (attempt == 1, 0),
+        };
+        if should_warn {
+            if suppressed > 0 {
+                self.nm.logger.warning(&format!(
+                    "ManagedConnection: Reconnect attempt {} to {} failed: {}. Retrying in {:?}... (suppressed {} intermediate retries)",
+                    attempt, addr, err, delay, suppressed
+                ));
+            } else {
+                self.nm.logger.warning(&format!(
+                    "ManagedConnection: Reconnect attempt {} to {} failed: {}. Retrying in {:?}...",
+                    attempt, addr, err, delay
+                ));
+            }
+        } else {
+            self.nm.logger.debug(&format!(
+                "ManagedConnection: Reconnect attempt {} to {} failed: {}. Retrying in {:?}...",
+                attempt, addr, err, delay
+            ));
+        }
+    }
+
     pub async fn reconnect(&self) -> Result<(), Error> {
         self.reconnect_with_limit(self.nm.max_retries).await
     }
@@ -656,9 +706,13 @@ impl ManagedConnection {
                             &format!("Failed to recover connection to {}", ep.address),
                         );
                     }
+                    if attempt % 3 == 0 {
+                        self.sync_app_config();
+                    }
+                    let delay = self.nm.get_next_delay(i);
+                    self.log_reconnect_failure(attempt, &ep.address, &e, delay);
                     last_error = Some(e);
 
-                    let delay = self.nm.get_next_delay(i);
                     sleep(delay).await;
                     i += 1;
                 }
@@ -666,6 +720,10 @@ impl ManagedConnection {
         }
 
         let ep = self.current_endpoint();
+        self.nm.logger.error(&format!(
+            "ManagedConnection: Reached max retries ({}) for {} (last error: {:?})",
+            max_retries, ep.address, last_error
+        ));
         Err(Error::MaxRetriesReached(format!(
             "Reached max retries {} for {} (last error: {:?})",
             max_retries, ep.address, last_error
@@ -677,6 +735,8 @@ impl ManagedConnection {
         let old = self.current_conn.write().unwrap().take();
         if let Some(c) = old {
             self.emit_disconnect_telemetry(&c);
+            let ep = self.endpoint.read().unwrap().clone();
+            self.nm.logger.logout(&format!("ManagedConnection: Disconnected from {}", ep.address));
             c.close_conn();
         }
     }

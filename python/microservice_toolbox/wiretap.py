@@ -28,9 +28,14 @@ from os import getenv as osGetenv, getpid as osGetpid
 from re import IGNORECASE as reIGNORECASE, compile as reCompile
 from secrets import token_hex as secretsTokenHex
 from socket import gethostname as socketGethostname
-from threading import Lock as threadingLock, Thread as threadingThread, local as threadingLocal
-from time import monotonic as timeMonotonic, sleep as timeSleep, time as timeTime
-from typing import Any as typeAny, Dict as typeDict, List as typeList
+from threading import (
+    Event as threadingEvent,
+    Lock as threadingLock,
+    Thread as threadingThread,
+    local as threadingLocal,
+)
+from time import monotonic as timeMonotonic, time as timeTime
+from typing import Any as typeAny, Dict as typeDict, List as typeList, Optional as typeOptional
 from urllib.request import Request as urllibRequest, urlopen as urllibUrlopen
 
 # -----------------------------------------------------------------------------------------------
@@ -52,13 +57,17 @@ _KV_SECRET_RE = reCompile(
 )
 
 _boot_nonce: str = secretsTokenHex(4)
-_enabled: bool = True
+_enabled: bool = False
 _local_service: str = "unknown_service"
 _instance_id: str = f"{_local_service}@{socketGethostname() or 'local'}:{osGetpid()}:{_boot_nonce}"
 _web_hub_url: str = ""
 _auth_token: str = ""
 _reporter_ttl_sec: float = DEFAULT_REPORTER_TTL_SEC
 _reporter_started: bool = False
+_reporter_stop_event: threadingEvent = threadingEvent()
+_reporter_thread: typeOptional[threadingThread] = None
+_reporter_logger: typeOptional[typeAny] = None
+_REPORTER_WARN_INTERVAL_SEC: float = 60.0
 _lock = threadingLock()
 _sample_tls = threadingLocal()
 _reporter_health: typeDict[str, int] = {
@@ -74,12 +83,25 @@ _edges: typeDict[str, typeDict[str, typeAny]] = {}
 _remote_reporters: typeDict[str, typeDict[str, typeAny]] = {}
 
 
+def _needs_redaction_scan(raw: str) -> bool:
+    for ch in (":", "=", "(", "b", "B"):
+        if ch in raw:
+            return True
+    return False
+
+
 def sanitize_payload_summary(raw: str) -> str:
     """Redacts ENC(...), Bearer tokens, and sensitive credential key-value pairs,
     then truncates UTF-8 safely to at most 256 bytes.
+    Fast-path skips regex engines when no redaction trigger characters are present.
     """
     if not raw:
         return ""
+    if not _needs_redaction_scan(raw):
+        encoded = raw.encode("utf-8")
+        if len(encoded) <= MAX_PAYLOAD_SUMMARY_BYTES:
+            return raw
+        return encoded[: MAX_PAYLOAD_SUMMARY_BYTES - 3].decode("utf-8", errors="ignore") + "..."
     s = raw
     if "ENC(" in s:
         parts: typeList[str] = []
@@ -224,12 +246,39 @@ def normalize_service_id(raw: str) -> str:
 # -----------------------------------------------------------------------------------------------
 
 
-def configure_from_config(service_name: str, config: typeAny) -> None:
+def set_logger(logger: typeOptional[typeAny]) -> None:
+    """Binds an optional 11-level Logger for 60s-throttled WireTap background push failure warnings."""
+    global _reporter_logger
+    _reporter_logger = logger
+
+
+def shutdown_reporter(timeout: float = 2.0) -> None:
+    """Deterministically stops the background WireTap reporter daemon thread if running."""
+    global _reporter_started, _reporter_thread
+    with _lock:
+        thread = _reporter_thread
+        if not _reporter_started:
+            return
+        _reporter_started = False
+        _reporter_thread = None
+        _reporter_stop_event.set()
+    if thread is not None and thread.is_alive():
+        thread.join(timeout=timeout)
+
+
+def configure_from_config(
+    service_name: str, config: typeAny, *, logger: typeOptional[typeAny] = None
+) -> None:
     """
     Initializes WireTap from validated AppConfig and starts the background reporter daemon thread.
     Zero silent fallback: reads web_interface capability and wiretap_enabled strictly from AppConfig.
     """
-    global _reporter_started
+    global _reporter_started, _reporter_thread
+
+    if logger is not None:
+        set_logger(logger)
+    elif getattr(config, "logger", None) is not None:
+        set_logger(config.logger)
 
     set_local_service(service_name)
 
@@ -262,10 +311,13 @@ def configure_from_config(service_name: str, config: typeAny) -> None:
     if raw_tok:
         set_auth_token(raw_tok)
 
-    if not _reporter_started and get_local_service() != "web_interface":
-        _reporter_started = True
-        t = threadingThread(target=_reporter_loop, name="wiretap-reporter", daemon=True)
-        t.start()
+    if get_local_service() != "web_interface":
+        with _lock:
+            if not _reporter_started:
+                _reporter_stop_event.clear()
+                _reporter_started = True
+                _reporter_thread = threadingThread(target=_reporter_loop, name="wiretap-reporter", daemon=True)
+                _reporter_thread.start()
 
 
 # -----------------------------------------------------------------------------------------------
@@ -674,42 +726,13 @@ def reset() -> None:
 
 
 # -----------------------------------------------------------------------------------------------
-# FastMCP / External Client Middleware & Tool Wrapper
+# Background Hub Telemetry Reporter
 # -----------------------------------------------------------------------------------------------
 
 
-def record_mcp_tool_call(
-    tool_name: str,
-    caller: str = "antigravity_ide",
-    bytes_count: int = 0,
-    latency_ms: float = 0.0,
-    is_err: bool = False,
-) -> None:
-    """
-    Records an inbound MCP tool invocation on rag_mcp from an external client
-    (such as Antigravity IDE).
-    """
-    if not _enabled:
-        return
-    record_event(
-        source=caller or "antigravity_ide",
-        target="rag_mcp",
-        protocol="SSE",
-        framing="Port 8090 FastMCP (SSE/JSON-RPC)",
-        channel=f"mcp:tool:{tool_name}",
-        category="mcp_tool",
-        direction="inbound",
-        payload_summary=tool_name,
-        bytes_count=bytes_count,
-        latency_ms=latency_ms,
-        is_err=is_err,
-        is_external=True,
-    )
-
-
 def _reporter_loop() -> None:
-    while True:
-        timeSleep(2.0)
+    last_warn_mono = 0.0
+    while not _reporter_stop_event.wait(2.0):
         if not _web_hub_url:
             continue
         start_mono = timeMonotonic()
@@ -750,7 +773,14 @@ def _reporter_loop() -> None:
                         remote_enabled = bool(parsed["enabled"])
                         if remote_enabled != _enabled:
                             set_enabled(remote_enabled)
-        except Exception:  # safe:ignore — background telemetry loop records error metrics instead of crashing service
+        except Exception as err:  # safe:ignore — background telemetry loop records error metrics instead of crashing service
             with _lock:
                 _reporter_health["dropped_reports"] += 1
                 _reporter_health["last_error_ms"] = int(timeTime() * 1000)
+                dropped = _reporter_health["dropped_reports"]
+            now_mono = timeMonotonic()
+            if _reporter_logger is not None and (last_warn_mono == 0.0 or (now_mono - last_warn_mono) >= _REPORTER_WARN_INTERVAL_SEC):
+                last_warn_mono = now_mono
+                _reporter_logger.warning(
+                    f"WireTap : background telemetry push failed ({err}); dropped_reports={dropped}"
+                )

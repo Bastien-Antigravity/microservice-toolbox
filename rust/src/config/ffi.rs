@@ -1,12 +1,15 @@
 // -----------------------------------------------------------------------------
 // ESSENTIAL PROCESS:
-// Dynamic foreign function interface (FFI) bindings to the CGO libdistconf engine.
+// Dynamic foreign function interface (FFI) bindings to the CGO libdistconf engine
+// with C ABI v1 version verification and cached symbol pointers.
+// Failure Policy: Returns None if library is absent or fails ABI v1 verification.
 //
 // DATA FLOW:
-// Host Language -> FFI Bridge -> CGO libdistconf Shared Library
+// Host Language -> FFI Bridge -> CGO libdistconf Shared Library (C ABI v1)
 //
 // KEY PARAMETERS:
 // - LIBDISTCONF_PATH: Environment path to the libdistconf shared library.
+// - DISTCONF_ABI_VERSION: Required C ABI version constant (1).
 // -----------------------------------------------------------------------------
 
 use std::ffi::CStr;
@@ -14,10 +17,15 @@ use std::os::raw::{c_char, c_int};
 use std::sync::OnceLock;
 use libloading::{Library, Symbol};
 
+pub const DISTCONF_ABI_VERSION: c_int = 1;
+pub const DISTCONF_ERR_KEY_NOT_FOUND: i64 = 3;
+
 pub type ConfigUpdateCb = extern "C" fn(handle: usize, json_data: *const c_char);
 
 pub struct DistConfLib {
     _lib: Library,
+    pub dist_conf_get_abi_version: Option<Symbol<'static, extern "C" fn() -> c_int>>,
+    pub dist_conf_is_valid: Option<Symbol<'static, extern "C" fn(handle: usize) -> i64>>,
     pub dist_conf_new: Symbol<'static, extern "C" fn(profile: *const c_char) -> usize>,
     pub dist_conf_close: Symbol<'static, extern "C" fn(handle: usize)>,
     pub dist_conf_get: Symbol<'static, extern "C" fn(handle: usize, section: *const c_char, key: *const c_char) -> *mut c_char>,
@@ -31,6 +39,7 @@ pub struct DistConfLib {
     pub dist_conf_get_capability: Symbol<'static, extern "C" fn(handle: usize, capability: *const c_char) -> *mut c_char>,
     pub dist_conf_get_full_config: Symbol<'static, extern "C" fn(handle: usize) -> *mut c_char>,
     pub dist_conf_get_last_error: Symbol<'static, unsafe extern "C" fn() -> *const c_char>,
+    pub dist_conf_get_last_error_code: Option<Symbol<'static, unsafe extern "C" fn() -> i64>>,
     pub dist_conf_decrypt: Symbol<'static, unsafe extern "C" fn(handle: usize, ciphertext: *const c_char) -> *const c_char>,
     pub dist_conf_apply_file_override: Symbol<'static, extern "C" fn(handle: usize, filename: *const c_char) -> *mut c_char>,
     pub dist_conf_share_config: Symbol<'static, extern "C" fn(handle: usize, payload_json: *const c_char) -> c_int>,
@@ -83,13 +92,58 @@ fn resolve_libdistconf_path() -> String {
     "../../distributed-config/distconf/libdistconf/libdistconf.so".to_string()
 }
 
+fn open_distconf_library() -> Option<Library> {
+    #[cfg(unix)]
+    {
+        // Reuse DistConf_* symbols already linked into the current process image
+        // (e.g. via libunilog under `--features unilog`) so we never dlopen a second
+        // Go c-shared runtime in-process (prevents Darwin pthread TLS collision).
+        let current_proc: Library = libloading::os::unix::Library::this().into();
+        let has_embedded_distconf = unsafe {
+            current_proc
+                .get::<extern "C" fn(*const c_char) -> usize>(b"DistConf_New")
+                .is_ok()
+                && current_proc
+                    .get::<extern "C" fn(usize, *const c_char) -> *mut c_char>(
+                        b"DistConf_GetRESTAddress",
+                    )
+                    .is_ok()
+        };
+        if has_embedded_distconf {
+            return Some(current_proc);
+        }
+    }
+
+    let lib_path = resolve_libdistconf_path();
+    unsafe { Library::new(lib_path).ok() }
+}
+
 pub fn get_lib() -> Option<&'static DistConfLib> {
     LIB.get_or_init(|| {
-        let lib_path = resolve_libdistconf_path();
-        
         unsafe {
-            let lib = Library::new(lib_path).ok()?;
+            let lib = open_distconf_library()?;
+            let dist_conf_get_abi_version = lib
+                .get::<extern "C" fn() -> c_int>(b"DistConf_GetABIVersion")
+                .ok()
+                .map(|s| std::mem::transmute::<Symbol<'_, extern "C" fn() -> c_int>, Symbol<'static, extern "C" fn() -> c_int>>(s));
+            if let Some(ref abi_fn) = dist_conf_get_abi_version
+                && abi_fn() != DISTCONF_ABI_VERSION
+            {
+                std::mem::forget(lib);
+                return None;
+            }
+            let dist_conf_is_valid = lib
+                .get::<extern "C" fn(usize) -> i64>(b"DistConf_IsValid")
+                .ok()
+                .map(|s| std::mem::transmute::<Symbol<'_, extern "C" fn(usize) -> i64>, Symbol<'static, extern "C" fn(usize) -> i64>>(s));
+            let dist_conf_get_last_error_code = lib
+                .get::<unsafe extern "C" fn() -> i64>(b"DistConf_GetLastErrorCode")
+                .ok()
+                .map(|s| std::mem::transmute::<Symbol<'_, unsafe extern "C" fn() -> i64>, Symbol<'static, unsafe extern "C" fn() -> i64>>(s));
+
             Some(DistConfLib {
+                dist_conf_get_abi_version,
+                dist_conf_is_valid,
                 dist_conf_new: std::mem::transmute::<Symbol<'_, extern "C" fn(*const c_char) -> usize>, Symbol<'static, extern "C" fn(*const c_char) -> usize>>(lib.get::<extern "C" fn(*const c_char) -> usize>(b"DistConf_New").ok()?),
                 dist_conf_close: std::mem::transmute::<Symbol<'_, extern "C" fn(usize)>, Symbol<'static, extern "C" fn(usize)>>(lib.get::<extern "C" fn(usize)>(b"DistConf_Close").ok()?),
                 dist_conf_get: std::mem::transmute::<Symbol<'_, extern "C" fn(usize, *const c_char, *const c_char) -> *mut c_char>, Symbol<'static, extern "C" fn(usize, *const c_char, *const c_char) -> *mut c_char>>(lib.get::<extern "C" fn(usize, *const c_char, *const c_char) -> *mut c_char>(b"DistConf_Get").ok()?),
@@ -103,6 +157,7 @@ pub fn get_lib() -> Option<&'static DistConfLib> {
                 dist_conf_get_capability: std::mem::transmute::<Symbol<'_, extern "C" fn(usize, *const c_char) -> *mut c_char>, Symbol<'static, extern "C" fn(usize, *const c_char) -> *mut c_char>>(lib.get::<extern "C" fn(usize, *const c_char) -> *mut c_char>(b"DistConf_GetCapability").ok()?),
                 dist_conf_get_full_config: std::mem::transmute::<Symbol<'_, extern "C" fn(usize) -> *mut c_char>, Symbol<'static, extern "C" fn(usize) -> *mut c_char>>(lib.get::<extern "C" fn(usize) -> *mut c_char>(b"DistConf_GetFullConfig").ok()?),
                 dist_conf_get_last_error: std::mem::transmute::<Symbol<'_, unsafe extern "C" fn() -> *const c_char>, Symbol<'static, unsafe extern "C" fn() -> *const c_char>>(lib.get::<unsafe extern "C" fn() -> *const c_char>(b"DistConf_GetLastError").ok()?),
+                dist_conf_get_last_error_code,
                 dist_conf_decrypt: std::mem::transmute::<Symbol<'_, unsafe extern "C" fn(usize, *const c_char) -> *const c_char>, Symbol<'static, unsafe extern "C" fn(usize, *const c_char) -> *const c_char>>(lib.get::<unsafe extern "C" fn(usize, *const c_char) -> *const c_char>(b"DistConf_Decrypt").ok()?),
                 dist_conf_apply_file_override: std::mem::transmute::<Symbol<'_, extern "C" fn(usize, *const c_char) -> *mut c_char>, Symbol<'static, extern "C" fn(usize, *const c_char) -> *mut c_char>>(lib.get::<extern "C" fn(usize, *const c_char) -> *mut c_char>(b"DistConf_ApplyFileOverride").ok()?),
                 dist_conf_share_config: std::mem::transmute::<Symbol<'_, extern "C" fn(usize, *const c_char) -> c_int>, Symbol<'static, extern "C" fn(usize, *const c_char) -> c_int>>(lib.get::<extern "C" fn(usize, *const c_char) -> c_int>(b"DistConf_ShareConfig").ok()?),
@@ -117,10 +172,7 @@ pub fn get_lib() -> Option<&'static DistConfLib> {
 ///
 /// # Safety
 ///
-/// * `c_ptr` must be a valid, null-terminated C string.
-/// * `c_ptr` must have been allocated by the `dist_conf` library as it will be freed
-///   using `dist_conf_free_string`.
-/// * After calling this function, `c_ptr` must not be used again.
+/// * `c_ptr` must be a valid, null-terminated C string allocated by `libdistconf`.
 pub unsafe fn to_rust_string(c_ptr: *mut c_char) -> Option<String> {
     if c_ptr.is_null() {
         return None;

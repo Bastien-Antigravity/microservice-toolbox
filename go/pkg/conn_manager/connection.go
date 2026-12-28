@@ -53,18 +53,22 @@ func NewEndpoint(ip, port, publicIP, profile string) *Endpoint {
 }
 
 // -----------------------------------------------------------------------------
+const reconnectWarnInterval = 30 * time.Second
+
 // ManagedConnection wraps a connection and handles automatic reconnection lock-free.
 type ManagedConnection struct {
-	endpoint       atomic.Pointer[Endpoint]
-	currentConn    atomic.Pointer[io.WriteCloser]
-	nm             *NetworkManager
-	appConfig      *config.AppConfig
-	capability     string
-	dialMu         sync.Mutex
-	loopMu         sync.Mutex
-	reconnectingBg atomic.Bool
-	closeOnce      sync.Once
-	closing        chan struct{}
+	endpoint        atomic.Pointer[Endpoint]
+	currentConn     atomic.Pointer[io.WriteCloser]
+	nm              *NetworkManager
+	appConfig       *config.AppConfig
+	capability      string
+	dialMu          sync.Mutex
+	loopMu          sync.Mutex
+	reconnectingBg  atomic.Bool
+	lastWarnNano    atomic.Int64
+	suppressedWarns atomic.Int64
+	closeOnce       sync.Once
+	closing         chan struct{}
 }
 
 // NewManagedConnection creates a new connection wrapper with an immutable Endpoint pointer.
@@ -82,19 +86,30 @@ func NewManagedConnection(nm *NetworkManager, ep *Endpoint) *ManagedConnection {
 	return mc
 }
 
-// NewManagedConnectionRaw creates a ManagedConnection from string pointers (backwards compatibility).
-func NewManagedConnectionRaw(nm *NetworkManager, ip, port, publicIP *string, profile string) *ManagedConnection {
-	var sIP, sPort, sPub string
-	if ip != nil {
-		sIP = *ip
+func (mc *ManagedConnection) resetReconnectWarnWindow() {
+	mc.lastWarnNano.Store(0)
+	mc.suppressedWarns.Store(0)
+}
+
+func (mc *ManagedConnection) logTransientConnectFailure(addr string, attempt int, err error, delay time.Duration) {
+	if mc.nm == nil || mc.nm.Logger == nil {
+		return
 	}
-	if port != nil {
-		sPort = *port
+	now := time.Now().UnixNano()
+	last := mc.lastWarnNano.Load()
+	if last == 0 || time.Duration(now-last) >= reconnectWarnInterval {
+		if mc.lastWarnNano.CompareAndSwap(last, now) {
+			suppressed := mc.suppressedWarns.Swap(0)
+			if suppressed > 0 {
+				mc.nm.Logger.Warning("ManagedConnection: Reconnect to %s failed (attempt %d, %d retries suppressed): %v. Retrying in %v...", addr, attempt, suppressed, err, delay)
+			} else {
+				mc.nm.Logger.Warning("ManagedConnection: Reconnect to %s failed (attempt %d): %v. Retrying in %v...", addr, attempt, err, delay)
+			}
+			return
+		}
 	}
-	if publicIP != nil {
-		sPub = *publicIP
-	}
-	return NewManagedConnection(nm, NewEndpoint(sIP, sPort, sPub, profile))
+	mc.suppressedWarns.Add(1)
+	mc.nm.Logger.Debug("ManagedConnection: Reconnect attempt %d to %s failed: %v (retrying in %v)", attempt, addr, err, delay)
 }
 
 // UpdateEndpoint atomically updates the target destination IP and Port.
@@ -182,7 +197,11 @@ func (mc *ManagedConnection) Write(p []byte) (n int, err error) {
 
 	// Hot-path recovery (n == 0): atomically clear failed socket, then fast-retry once or schedule background reconnect
 	if mc.nm != nil && mc.nm.Logger != nil {
-		mc.nm.Logger.Warning("ManagedConnection: Write failed (%v). Reconnecting...", err)
+		addr := ""
+		if ep := mc.endpoint.Load(); ep != nil {
+			addr = ep.Address
+		}
+		mc.nm.Logger.Logout("ManagedConnection: Session to %s lost during write (%v). Reconnecting...", addr, err)
 	}
 	if mc.currentConn.CompareAndSwap(connPtr, nil) && *connPtr != nil {
 		_ = (*connPtr).Close()
@@ -255,6 +274,13 @@ func (mc *ManagedConnection) Close() error {
 
 	connPtr := mc.currentConn.Swap(nil)
 	if connPtr != nil && *connPtr != nil {
+		if mc.nm != nil && mc.nm.Logger != nil {
+			addr := ""
+			if ep := mc.endpoint.Load(); ep != nil {
+				addr = ep.Address
+			}
+			mc.nm.Logger.Logout("ManagedConnection: Closed session to %s", addr)
+		}
 		return (*connPtr).Close()
 	}
 	return nil
@@ -299,7 +325,10 @@ func (mc *ManagedConnection) dialOnce() (*Endpoint, error) {
 		_ = conn.Close()
 		return nil, fmt.Errorf("connection closed")
 	}
-	mc.nm.Logger.Info("ManagedConnection: Reconnected to %s", ep.Address)
+	mc.resetReconnectWarnWindow()
+	if mc.nm.Logger != nil {
+		mc.nm.Logger.Logon("ManagedConnection: Connected to %s (profile=%s)", ep.Address, ep.Profile)
+	}
 	old := mc.currentConn.Swap(&conn)
 	if old != nil && *old != nil {
 		_ = (*old).Close()
@@ -367,7 +396,7 @@ func (mc *ManagedConnection) reconnectWithLimit(maxRetries int) error {
 		}
 
 		delay := nm.GetNextDelay(i)
-		nm.Logger.Warning("ManagedConnection: Reconnect to %s failed: %v. Retrying in %v...", ep.Address, err, delay)
+		mc.logTransientConnectFailure(ep.Address, attempt, err, delay)
 
 		select {
 		case <-mc.closing:
@@ -379,6 +408,9 @@ func (mc *ManagedConnection) reconnectWithLimit(maxRetries int) error {
 	addr := ""
 	if ep := mc.currentEndpoint(); ep != nil {
 		addr = ep.Address
+	}
+	if nm.Logger != nil {
+		nm.Logger.Error("ManagedConnection: Reached max retries %d for %s (last error: %v)", maxRetries, addr, lastErr)
 	}
 	return fmt.Errorf("%w: reached max retries %d for %s (last error: %v)", ErrMaxRetriesReached, maxRetries, addr, lastErr)
 }

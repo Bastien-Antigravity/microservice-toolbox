@@ -195,11 +195,24 @@ impl AppConfig {
                 #[cfg(feature = "unilog")]
                 {
                     let app_name = cli_args.name.as_deref().unwrap_or("rust-app");
-                    match unilog_rs::UniLog::new(&actual_profile, app_name, "standard", LogLevel::Info, false) {
+                    let is_docker = std::env::var("DOCKER_ENV").as_deref() == Ok("true");
+                    let logger_profile = std::env::var("LOGGER_PROFILE")
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                        .unwrap_or_else(|| if is_docker { "cloud".to_string() } else { "standard".to_string() });
+                    let use_local_notif = matches!(app_name, "notif-server" | "notif_server");
+                    match unilog_rs::UniLog::new(
+                        app_name,
+                        &actual_profile,
+                        &logger_profile,
+                        LogLevel::Info,
+                        use_local_notif,
+                        0,
+                    ) {
                         Ok(unilog) => Arc::new(UniLogger::new(unilog)),
                         Err(e) => {
                             let fallback = ensure_safe_logger(None);
-                            fallback.warning(&format!("Failed to bootstrap UniLogger: {}. Falling back to default.", e));
+                            fallback.warning(&format!("Failed to bootstrap UniLogger: {}. Falling back to NoOpLogger.", e));
                             fallback
                         }
                     }
@@ -221,6 +234,12 @@ impl AppConfig {
             _live_cb: None,
             _reg_cb: None,
         };
+
+        if ac.cli_args.docker_guard_suppressed {
+            ac.logger.warning(
+                "Toolbox (Rust): Running in Docker. Ignoring CLI network overrides to preserve network-aware resolution.",
+            );
+        }
 
         let explicit_mode = {
             let cli_hint = ac
@@ -371,7 +390,7 @@ impl AppConfig {
             ac.apply_file_override(&format!("{}.yaml", actual_profile), false)?;
         }
 
-        ac.apply_cli_overrides();
+        ac.apply_cli_overrides()?;
         
         // Synchronize name to common.name
         if let Some(name) = &ac.cli_args.name {
@@ -489,7 +508,7 @@ impl AppConfig {
         let mut path = std::env::var("BASTIEN_PUBLIC_KEY_PATH").unwrap_or_default().trim().to_string();
         if path.is_empty() {
             let svc_name = self.get_service_name();
-            if !svc_name.is_empty() && svc_name != "unknown-service" {
+            if !svc_name.is_empty() {
                 let pub_dir = std::env::var("BASTIEN_PUBLIC_KEYS_DIR")
                     .ok()
                     .map(|v| v.trim().to_string())
@@ -506,9 +525,13 @@ impl AppConfig {
             }
         }
         if path.is_empty() {
+            let is_prod = self.profile.eq_ignore_ascii_case("production")
+                || std::env::var("APP_ENV")
+                    .map(|v| v.trim().eq_ignore_ascii_case("production"))
+                    .unwrap_or(false);
             path = "/etc/bastien/public.pem".to_string();
             if !std::path::Path::new(&path).exists() {
-                if std::path::Path::new("./public.pem").exists() {
+                if !is_prod && std::path::Path::new("./public.pem").exists() {
                     path = "./public.pem".to_string();
                 } else {
                     return;
@@ -645,14 +668,36 @@ impl AppConfig {
         Ok(Some(parsed))
     }
 
-    fn apply_cli_overrides(&mut self) {
+    fn apply_cli_overrides(&mut self) -> Result<(), String> {
         if let Some(name) = self.cli_args.name.clone() {
             let _ = self.set_value("common.name", Value::String(name));
         }
 
-        let target = self.cli_args.name.clone()
-            .or_else(|| self.get_value("common.name").and_then(|v| v.as_str()).map(|s| s.to_string()))
-            .unwrap_or_else(|| "config_server".to_string());
+        let has_net_override = self.cli_args.host.is_some()
+            || self.cli_args.port.is_some()
+            || self.cli_args.grpc_host.is_some()
+            || self.cli_args.grpc_port.is_some();
+        if !has_net_override {
+            return Ok(());
+        }
+
+        let target = self
+            .cli_args
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                self.get_value("common.name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .ok_or_else(|| {
+                "CLI network overrides (--host/--port/--grpc_host/--grpc_port) require an explicit service name (--name or common.name)".to_string()
+            })?;
 
         if self.cli_args.host.is_some() || self.cli_args.port.is_some() {
             if let Some(host) = &self.cli_args.host {
@@ -673,34 +718,51 @@ impl AppConfig {
         }
 
         if let Some(handle) = self._handle
-            && let Some(lib) = crate::config::ffi::get_lib() {
-                let sec_cap = format!("capabilities.{}", target);
-                if let Some(host) = &self.cli_args.host {
-                    if let (Ok(sec_c), Ok(k_c), Ok(v_c)) = (CString::new(sec_cap.as_str()), CString::new("ip"), CString::new(host.as_str())) {
-                        (lib.dist_conf_set)(handle, sec_c.as_ptr(), k_c.as_ptr(), v_c.as_ptr());
-                    }
-                }
-                if let Some(p) = self.cli_args.port {
-                    if let (Ok(sec_c), Ok(k_c), Ok(v_c)) = (CString::new(sec_cap.as_str()), CString::new("port"), CString::new(p.to_string())) {
-                        (lib.dist_conf_set)(handle, sec_c.as_ptr(), k_c.as_ptr(), v_c.as_ptr());
-                    }
-                }
-                if let Some(gh) = &self.cli_args.grpc_host {
-                    if let (Ok(sec_c), Ok(k_c), Ok(v_c)) = (CString::new(sec_cap.as_str()), CString::new("grpc_ip"), CString::new(gh.as_str())) {
-                        (lib.dist_conf_set)(handle, sec_c.as_ptr(), k_c.as_ptr(), v_c.as_ptr());
-                    }
-                }
-                if let Some(gp) = self.cli_args.grpc_port {
-                    if let (Ok(sec_c), Ok(k_c), Ok(v_c)) = (CString::new(sec_cap.as_str()), CString::new("grpc_port"), CString::new(gp.to_string())) {
-                        (lib.dist_conf_set)(handle, sec_c.as_ptr(), k_c.as_ptr(), v_c.as_ptr());
-                    }
-                }
+            && let Some(lib) = crate::config::ffi::get_lib()
+        {
+            let sec_cap = format!("capabilities.{}", target);
+            if let Some(host) = &self.cli_args.host
+                && let (Ok(sec_c), Ok(k_c), Ok(v_c)) = (
+                    CString::new(sec_cap.as_str()),
+                    CString::new("ip"),
+                    CString::new(host.as_str()),
+                )
+            {
+                (lib.dist_conf_set)(handle, sec_c.as_ptr(), k_c.as_ptr(), v_c.as_ptr());
+            }
+            if let Some(p) = self.cli_args.port
+                && let (Ok(sec_c), Ok(k_c), Ok(v_c)) = (
+                    CString::new(sec_cap.as_str()),
+                    CString::new("port"),
+                    CString::new(p.to_string()),
+                )
+            {
+                (lib.dist_conf_set)(handle, sec_c.as_ptr(), k_c.as_ptr(), v_c.as_ptr());
+            }
+            if let Some(gh) = &self.cli_args.grpc_host
+                && let (Ok(sec_c), Ok(k_c), Ok(v_c)) = (
+                    CString::new(sec_cap.as_str()),
+                    CString::new("grpc_ip"),
+                    CString::new(gh.as_str()),
+                )
+            {
+                (lib.dist_conf_set)(handle, sec_c.as_ptr(), k_c.as_ptr(), v_c.as_ptr());
+            }
+            if let Some(gp) = self.cli_args.grpc_port
+                && let (Ok(sec_c), Ok(k_c), Ok(v_c)) = (
+                    CString::new(sec_cap.as_str()),
+                    CString::new("grpc_port"),
+                    CString::new(gp.to_string()),
+                )
+            {
+                (lib.dist_conf_set)(handle, sec_c.as_ptr(), k_c.as_ptr(), v_c.as_ptr());
+            }
         }
+        Ok(())
     }
 
     pub fn set_logger(&mut self, logger: Arc<dyn Logger>) {
         self.logger = ensure_safe_logger(Some(logger));
-        self.logger.info("Logger updated successfully");
     }
 
     pub fn common(&self) -> &Value {
@@ -708,7 +770,12 @@ impl AppConfig {
     }
 
     pub fn get_service_name(&self) -> String {
-        self.common().get("name").and_then(|v| v.as_str()).unwrap_or("unknown-service").to_string()
+        self.common()
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string()
     }
 
     pub fn get_version(&self) -> String {
@@ -772,7 +839,7 @@ impl AppConfig {
         let mut json_val = serde_json::to_value(val)
             .map_err(|e| format!("failed to serialize capability {}: {}", capability, e))?;
         let svc_name = self.get_service_name();
-        if !svc_name.is_empty() && svc_name != "unknown-service" && !self.is_own_capability(capability) {
+        if !svc_name.is_empty() && !self.is_own_capability(capability) {
             if let Some(obj) = json_val.as_object_mut() {
                 if let Some(adv_ip) = obj.get("advertise_ip").and_then(|v| v.as_str()).map(|s| s.trim().to_string()) {
                     if Self::is_concrete_host(Some(adv_ip.as_str())) {
@@ -874,12 +941,12 @@ impl AppConfig {
 
     fn is_own_capability(&self, capability: &str) -> bool {
         let svc = self.get_service_name();
-        if svc.is_empty() || svc == "unknown-service" {
+        if svc.is_empty() {
             return false;
         }
         let norm_svc = svc.trim().to_lowercase().replace('-', "_");
         let norm_cap = capability.trim().to_lowercase().replace('-', "_");
-        norm_svc == norm_cap || (norm_svc == "log_shipper" && norm_cap == "watchdog_agent")
+        norm_svc == norm_cap
     }
 
     fn is_concrete_host(val: Option<&str>) -> bool {
@@ -1007,13 +1074,53 @@ impl AppConfig {
 
     pub fn get_config(&self, section: &str, key: &str) -> Option<String> {
         if let Some(handle) = self._handle
-            && let Some(lib) = crate::config::ffi::get_lib() {
-                let section_c = CString::new(section).ok()?;
-                let key_c = CString::new(key).ok()?;
-                let ptr = (lib.dist_conf_get)(handle, section_c.as_ptr(), key_c.as_ptr());
-                return unsafe { crate::config::ffi::to_rust_string(ptr) };
+            && let Some(lib) = crate::config::ffi::get_lib()
+        {
+            let section_c = CString::new(section).ok()?;
+            let key_c = CString::new(key).ok()?;
+            let ptr = (lib.dist_conf_get)(handle, section_c.as_ptr(), key_c.as_ptr());
+            return unsafe { crate::config::ffi::to_rust_string(ptr) };
         }
-        self.get_value(&format!("{}.{}", section, key)).and_then(|v| v.as_str()).map(|s| s.to_string())
+        self.get_value(&format!("{}.{}", section, key))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+    }
+
+    /// Explicit C ABI v1 lookup distinguishing missing key (`Ok(None)`) from FFI errors (`Err(...)`).
+    pub fn lookup(&self, section: &str, key: &str) -> Result<Option<String>, String> {
+        if let Some(handle) = self._handle
+            && let Some(lib) = crate::config::ffi::get_lib()
+        {
+            let section_c = CString::new(section).map_err(|e| e.to_string())?;
+            let key_c = CString::new(key).map_err(|e| e.to_string())?;
+            let ptr = (lib.dist_conf_get)(handle, section_c.as_ptr(), key_c.as_ptr());
+            if let Some(val) = unsafe { crate::config::ffi::to_rust_string(ptr) } {
+                return Ok(Some(val));
+            }
+            if let Some(ref code_fn) = lib.dist_conf_get_last_error_code {
+                let code = unsafe { code_fn() };
+                if code == crate::config::ffi::DISTCONF_ERR_KEY_NOT_FOUND || code == 0 {
+                    return Ok(None);
+                }
+                return Err(Self::get_bridge_error(
+                    lib,
+                    &format!("distconf lookup({}.{}) failed with code {}", section, key, code),
+                ));
+            }
+            return Ok(None);
+        }
+
+        let path = if section.trim().is_empty() {
+            key.to_string()
+        } else {
+            format!("{}.{}", section, key)
+        };
+        Ok(self.get_value(&path).map(|v| match v {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            other => serde_yml::to_string(other).unwrap_or_default().trim().to_string(),
+        }))
     }
 
     pub fn on_live_conf_update<F>(&self, cb: F)
@@ -1311,7 +1418,7 @@ mod tests {
             _reg_cb: None,
         };
 
-        ac.apply_cli_overrides();
+        ac.apply_cli_overrides().expect("CLI override with explicit name must succeed");
 
         // Target capability (my-svc) should be overridden
         assert_eq!(ac.get_listen_addr("my-svc").unwrap(), "10.0.0.1:5555");

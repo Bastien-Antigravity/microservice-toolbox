@@ -47,6 +47,8 @@ struct TeleClientPolicy {
     local_tls: LocalTLSConfig,
     tls_enabled: bool,
     tls_mode: String,
+    local_host: String,
+    local_port: i32,
 }
 
 impl Default for TeleClientPolicy {
@@ -57,6 +59,8 @@ impl Default for TeleClientPolicy {
             local_tls: LocalTLSConfig::default(),
             tls_enabled: false,
             tls_mode: "auto".to_string(),
+            local_host: crate::utils::helpers::get_hostname().to_string(),
+            local_port: 0,
         }
     }
 }
@@ -117,6 +121,46 @@ impl TeleClient {
 
     //-----------------------------------------------------------------------------------------------
 
+    /// Configures the local host and port advertised in Tele-Remote registration messages.
+    pub fn set_local_endpoint(&self, host: impl Into<String>, port: u16) {
+        if let Ok(mut guard) = self.policy.write() {
+            let h = host.into().trim().to_string();
+            if !h.is_empty() {
+                guard.local_host = h;
+            }
+            guard.local_port = port as i32;
+        }
+    }
+
+    /// Creates a TeleClient directly from AppConfig, resolving the `tele_remote` gRPC endpoint,
+    /// TLS/auth policy, and the service's own advertised host/port identity.
+    pub fn from_config(
+        app_config: &AppConfig,
+        service_key: &str,
+        component_name: &str,
+        logger: Option<Arc<dyn Logger>>,
+    ) -> Result<Self, String> {
+        let addr = app_config.get_grpc_listen_addr("tele_remote")?;
+        let (raw_host, raw_port) = addr
+            .rsplit_once(':')
+            .ok_or_else(|| format!("invalid tele_remote gRPC address '{}'", addr))?;
+        let clean_host = raw_host.trim_start_matches('[').trim_end_matches(']');
+        let target_port = raw_port
+            .parse::<u16>()
+            .map_err(|e| format!("invalid tele_remote gRPC port '{}': {}", raw_port, e))?;
+        let resolved_comp = if !component_name.trim().is_empty() {
+            component_name.trim().to_string()
+        } else if !service_key.trim().is_empty() {
+            service_key.trim().to_string()
+        } else {
+            app_config.get_service_name()
+        };
+        let resolved_logger = logger.unwrap_or_else(|| app_config.logger.clone());
+        let client = Self::new(&resolved_comp, clean_host, target_port, Some(resolved_logger));
+        client.configure_from_app_config(app_config, service_key)?;
+        Ok(client)
+    }
+
     /// Configures the OpenMFE menu priority for this component.
     pub fn set_priority(&self, priority: i32) {
         if let Ok(mut guard) = self.policy.write() {
@@ -162,6 +206,7 @@ impl TeleClient {
         self.set_local_tls(app_config.get_local_tls_config(service_key));
         self.set_tls_policy(tls_enabled, tls_mode);
         self.set_auth_token(auth_token);
+        self.hydrate_local_endpoint_from_config(app_config, service_key);
 
         if let Some(handle) = app_config.bridge_handle() {
             let policy_ref = self.policy.clone();
@@ -192,6 +237,39 @@ impl TeleClient {
         }
 
         Ok(())
+    }
+
+    fn hydrate_local_endpoint_from_config(&self, app_config: &AppConfig, service_key: &str) {
+        let key = service_key.trim();
+        if key.is_empty() {
+            return;
+        }
+        let resolved = app_config
+            .get_listen_addr(key)
+            .or_else(|_| app_config.get_grpc_listen_addr(key))
+            .or_else(|_| app_config.get_rest_addr(key));
+        if let Ok(addr) = resolved
+            && let Some((raw_host, raw_port)) = addr.rsplit_once(':')
+        {
+            let clean_host = raw_host.trim_start_matches('[').trim_end_matches(']').trim();
+            if let Ok(mut guard) = self.policy.write() {
+                if !clean_host.is_empty() && clean_host != "0.0.0.0" && clean_host != "::" {
+                    guard.local_host = clean_host.to_string();
+                }
+                if let Ok(p) = raw_port.parse::<u16>()
+                    && p > 0
+                {
+                    guard.local_port = p as i32;
+                }
+            }
+        }
+    }
+
+    fn local_identity(&self) -> (String, i32) {
+        self.policy
+            .read()
+            .map(|p| (p.local_host.clone(), p.local_port))
+            .unwrap_or_else(|_| (crate::utils::helpers::get_hostname().to_string(), 0))
     }
 
     fn parse_tele_remote_capability<F>(
@@ -280,10 +358,11 @@ impl TeleClient {
         if let Some(ref tx) = *tx_opt {
             let menu = self.generate_menu_json().await;
             let menu_len = menu.len() as u64;
+            let (local_host, local_port) = self.local_identity();
             let msg = ComponentMessage {
                 component_name: self.component_name.clone(),
-                host: "127.0.0.1".to_string(),
-                port: self.target_port as i32,
+                host: local_host,
+                port: local_port,
                 payload: Some(Payload::Registration(Registration { menu_json: menu })),
             };
             let send_err = tx.send(msg).await.is_err();
@@ -310,10 +389,11 @@ impl TeleClient {
     pub async fn send_telemetry(&self, msg: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let tx_opt = self.tx_outbound.lock().await;
         if let Some(ref tx) = *tx_opt {
+            let (local_host, local_port) = self.local_identity();
             let payload = ComponentMessage {
                 component_name: self.component_name.clone(),
-                host: "127.0.0.1".to_string(),
-                port: self.target_port as i32,
+                host: local_host,
+                port: local_port,
                 payload: Some(Payload::Telemetry(msg.to_string())),
             };
             let res = tx.send(payload).await;
@@ -359,7 +439,7 @@ impl TeleClient {
             let mut attempt: isize = 0;
 
             while !closed.load(Ordering::Relaxed) {
-                let (local_tls, tls_enabled, tls_mode, auth_token, priority) = {
+                let (local_tls, tls_enabled, tls_mode, auth_token, priority, local_host, local_port) = {
                     match policy.read() {
                         Ok(guard) => (
                             guard.local_tls.clone(),
@@ -367,12 +447,16 @@ impl TeleClient {
                             guard.tls_mode.clone(),
                             guard.auth_token.clone(),
                             guard.priority,
+                            guard.local_host.clone(),
+                            guard.local_port,
                         ),
                         Err(_) => (
                             LocalTLSConfig::default(),
                             false,
                             "auto".to_string(),
                             String::new(),
+                            0,
+                            crate::utils::helpers::get_hostname().to_string(),
                             0,
                         ),
                     }
@@ -415,8 +499,8 @@ impl TeleClient {
                 let initial_menu_len = menu_json.len() as u64;
                 let initial_reg = ComponentMessage {
                     component_name: component_name.clone(),
-                    host: "127.0.0.1".to_string(),
-                    port: target_port as i32,
+                    host: local_host.clone(),
+                    port: local_port,
                     payload: Some(Payload::Registration(Registration { menu_json })),
                 };
 
@@ -479,7 +563,10 @@ impl TeleClient {
                                 1,
                             );
                         }
-                        logger.info("TeleClient successfully registered with tele-remote");
+                        logger.logon(&format!(
+                            "TeleClient session established with tele-remote at {}:{} (identity={}@{}:{})",
+                            target_ip, target_port, component_name, local_host, local_port
+                        ));
 
                         let mut in_stream = response.into_inner();
                         while let Ok(Some(cmd)) = in_stream.message().await {
@@ -513,8 +600,8 @@ impl TeleClient {
                                 };
                                 let reg = ComponentMessage {
                                     component_name: component_name.clone(),
-                                    host: "127.0.0.1".to_string(),
-                                    port: target_port as i32,
+                                    host: local_host.clone(),
+                                    port: local_port,
                                     payload: Some(Payload::Registration(Registration { menu_json: current_menu })),
                                 };
                                 let _ = tx.send(reg).await;
@@ -585,7 +672,12 @@ impl TeleClient {
 
     /// Gracefully closes the tele-remote client connection.
     pub async fn close(&self) {
-        self.closed.store(true, Ordering::Relaxed);
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            self.logger.logout(&format!(
+                "TeleClient closing session with {}:{}",
+                self.target_ip, self.target_port
+            ));
+        }
         let mut tx_lock = self.tx_outbound.lock().await;
         *tx_lock = None;
         if let Ok(mut th) = self.task_handle.lock() {

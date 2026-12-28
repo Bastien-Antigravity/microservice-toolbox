@@ -18,13 +18,13 @@ import (
 	"strings"
 )
 
-// GetHostname returns the system hostname
+// GetHostname returns the OS system hostname, or empty string on error (zero silent fallback).
 func GetHostname() string {
 	name, err := os.Hostname()
 	if err != nil {
-		return "localhost"
+		return ""
 	}
-	return name
+	return strings.TrimSpace(name)
 }
 
 // GetBaseDir returns the directory where the binary is located, or the source file directory

@@ -20,6 +20,7 @@
 #define MICROSERVICE_TOOLBOX_CONN_MANAGER_MANAGED_CONNECTION_HPP
 
 #include <atomic>
+#include <chrono>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -182,6 +183,10 @@ public:
             }
             if (old_sock) {
                 EmitLifecycleTelemetry(-1, "disconnect");
+                if (nm_ && nm_->logger) {
+                    auto ep = std::atomic_load(&endpoint_);
+                    nm_->logger->Logout("ManagedConnection: Disconnected from " + (ep ? ep->address : ""));
+                }
                 old_sock->close();
             }
         }
@@ -233,18 +238,50 @@ public:
                 }
 
                 EmitLifecycleTelemetry(1, "connect");
-                nm_->logger->Info("ManagedConnection: Reconnected to " + ep->address);
+                has_reconnect_warn_ = false;
+                suppressed_reconnect_warns_ = 0;
+                nm_->logger->Logon("ManagedConnection: Connected to " + ep->address);
                 return;
             } catch (const std::exception& e) {
                 if (nm_->on_error) {
                     nm_->on_error(attempt_num, e.what(), "ManagedConnection", "Reconnection failure to " + ep->address);
                 }
 
+                if (attempt_num % 3 == 0 && app_config_) {
+                    try {
+                        app_config_->Sync();
+                    } catch (const std::exception& sync_err) {
+                        if (nm_->logger) {
+                            nm_->logger->Debug("ManagedConnection: 3-strike AppConfig sync notice: " + std::string(sync_err.what()));
+                        }
+                    }
+                }
+
                 auto delay = nm_->GetNextDelay(attempt);
-                nm_->logger->Warning(
-                    "ManagedConnection: Reconnect to " + ep->address + " failed: " + e.what() +
-                    ". Retrying in " + std::to_string(delay.count()) + "ms..."
-                );
+                auto now = std::chrono::steady_clock::now();
+                bool should_warn = (attempt_num == 1) || !has_reconnect_warn_ ||
+                                   std::chrono::duration_cast<std::chrono::seconds>(now - last_reconnect_warn_).count() >= 30;
+                if (should_warn) {
+                    std::string suffix;
+                    if (suppressed_reconnect_warns_ > 0) {
+                        suffix = " (suppressed " + std::to_string(suppressed_reconnect_warns_) + " intermediate retries)";
+                    }
+                    suppressed_reconnect_warns_ = 0;
+                    last_reconnect_warn_ = now;
+                    has_reconnect_warn_ = true;
+                    nm_->logger->Warning(
+                        "ManagedConnection: Reconnect attempt " + std::to_string(attempt_num) +
+                        " to " + ep->address + " failed: " + e.what() +
+                        ". Retrying in " + std::to_string(delay.count()) + "ms..." + suffix
+                    );
+                } else {
+                    suppressed_reconnect_warns_++;
+                    nm_->logger->Debug(
+                        "ManagedConnection: Reconnect attempt " + std::to_string(attempt_num) +
+                        " to " + ep->address + " failed: " + e.what() +
+                        ". Retrying in " + std::to_string(delay.count()) + "ms..."
+                    );
+                }
 
                 dial_lock.unlock();
                 std::this_thread::sleep_for(delay);
@@ -256,6 +293,12 @@ public:
         }
 
         auto ep = CurrentEndpoint();
+        if (nm_ && nm_->logger) {
+            nm_->logger->Error(
+                "ManagedConnection: Reached max retries (" + std::to_string(nm_->max_retries) +
+                ") for " + (ep ? ep->address : "unknown")
+            );
+        }
         throw std::runtime_error("ManagedConnection: Max retries reached for " + (ep ? ep->address : "unknown"));
     }
 
@@ -352,6 +395,9 @@ private:
     std::mutex send_mutex_;
     std::mutex recv_mutex_;
     std::atomic<bool> closed_{false};
+    std::chrono::steady_clock::time_point last_reconnect_warn_{};
+    bool has_reconnect_warn_{false};
+    uint64_t suppressed_reconnect_warns_{0};
 };
 
 // -----------------------------------------------------------------------------

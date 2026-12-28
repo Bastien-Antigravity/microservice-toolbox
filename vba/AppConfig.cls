@@ -40,16 +40,20 @@ Public Sub LoadConfig(ByVal profile As String)
     m_profile = profile
     Set m_local = CreateObject("Scripting.Dictionary")
     Set m_mirror = CreateObject("Scripting.Dictionary")
-    
+
+    If DistConf.DistConf_GetABIVersion() <> DistConf.DISTCONF_ABI_VERSION Then
+        Err.Raise 512, "AppConfig", "libdistconf C ABI version mismatch (expected v1)"
+    End If
+
     m_handle = DistConf.DistConf_New(profile)
-    
-    If m_handle = 0 Then
+
+    If m_handle = 0 Or DistConf.DistConf_IsValid(m_handle) = 0 Then
         Err.Raise 513, "AppConfig", "Failed to initialize DistConf for profile: " & profile
     End If
-    
+
     ' Phase 2: Sync from bridge (In-Memory Mirroring)
     SyncFromBridge
-    
+
     ' Phase 3: Manual loading of 'local' section (Parity with Go Toolbox)
     LoadLocalOverrides
 End Sub
@@ -68,6 +72,20 @@ End Sub
 
 ' API Methods
 ' -----------------------------------------------------------------------------------------------
+
+' Lookup returns the exact string value for section/key or Null when absent (DISTCONF_ERR_KEY_NOT_FOUND).
+Public Function Lookup(ByVal section As String, ByVal key As String) As Variant
+    Dim ptr As LongPtr
+    ptr = DistConf.DistConf_Get(m_handle, section, key)
+    If ptr = 0 Then
+        If DistConf.DistConf_GetLastErrorCode() = DistConf.DISTCONF_ERR_KEY_NOT_FOUND Then
+            Lookup = Null
+            Exit Function
+        End If
+        Err.Raise 515, "AppConfig", "Lookup failed for " & section & "." & key
+    End If
+    Lookup = Toolbox.PtrToString(ptr)
+End Function
 
 ' GetListenAddr returns the host:port for a capability.
 Public Function GetListenAddr(ByVal capability As String) As String

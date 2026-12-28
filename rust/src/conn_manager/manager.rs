@@ -225,6 +225,8 @@ impl NetworkManager {
         let mc = ManagedConnection::new(ip, port, self.clone());
 
         let mut last_error = None;
+        let mut last_warn: Option<std::time::Instant> = None;
+        let mut suppressed_warns: u64 = 0;
         let mut i: isize = 0;
 
         while self.max_retries == -1 || i < self.max_retries {
@@ -234,6 +236,7 @@ impl NetworkManager {
             match self.establish_connection_endpoint(&ep).await {
                 Ok(conn) => {
                     mc.set_transport(conn);
+                    self.logger.logon(&format!("ManagedConnection: Connected to {}", ep.address));
                     return Ok(mc);
                 }
                 Err(e) => {
@@ -245,13 +248,35 @@ impl NetworkManager {
                             &format!("Initial connection failure to {}", ep.address),
                         );
                     }
-                    last_error = Some(e);
 
                     let sleep_duration = self.get_next_delay(i);
-                    self.logger.info(&format!(
-                        "ManagedConnection: Initial connection to {} failed. Retrying in {:?}...",
-                        ep.address, sleep_duration
-                    ));
+                    let now = std::time::Instant::now();
+                    let should_warn = attempt == 1
+                        || last_warn
+                            .map(|prev| now.duration_since(prev) >= Duration::from_secs(30))
+                            .unwrap_or(true);
+                    if should_warn {
+                        if suppressed_warns > 0 {
+                            self.logger.warning(&format!(
+                                "ManagedConnection: Initial connection to {} failed: {}. Retrying in {:?}... (suppressed {} intermediate retries)",
+                                ep.address, e, sleep_duration, suppressed_warns
+                            ));
+                        } else {
+                            self.logger.warning(&format!(
+                                "ManagedConnection: Initial connection to {} failed: {}. Retrying in {:?}...",
+                                ep.address, e, sleep_duration
+                            ));
+                        }
+                        suppressed_warns = 0;
+                        last_warn = Some(now);
+                    } else {
+                        suppressed_warns += 1;
+                        self.logger.debug(&format!(
+                            "ManagedConnection: Initial connection to {} failed: {}. Retrying in {:?}...",
+                            ep.address, e, sleep_duration
+                        ));
+                    }
+                    last_error = Some(e);
                     sleep(sleep_duration).await;
                     i += 1;
                 }
@@ -259,6 +284,10 @@ impl NetworkManager {
         }
 
         let ep = mc.current_endpoint();
+        self.logger.error(&format!(
+            "ManagedConnection: Failed to connect to {} after {} attempts (last error: {:?})",
+            ep.address, self.max_retries, last_error
+        ));
         Err(Error::MaxRetriesReached(format!(
             "Failed to connect to {} after {} attempts. Last error: {:?}",
             ep.address, self.max_retries, last_error
@@ -314,7 +343,15 @@ impl NetworkManager {
                 }
             }
             ConnectionMode::NonBlocking => self.connect_non_blocking(ip, port),
-            ConnectionMode::Indefinite => self.connect_blocking(ip, port).await,
+            ConnectionMode::Indefinite => {
+                let mc = ManagedConnection::new(ip.clone(), port.clone(), self.clone());
+                if let Err(e) = mc.reconnect_with_limit(-1).await
+                    && let OptionalHandler(Some(ref handler)) = self.on_error
+                {
+                    handler(1, &e, "NetworkManager", &format!("Failed to connect to {}:{}", ip, port));
+                }
+                mc
+            }
         }
     }
 
@@ -454,13 +491,6 @@ pub fn new_network_manager(
         backoff,
         jitter,
     ))
-}
-
-pub fn new_network_manager_with_config(
-    ac: Arc<std::sync::Mutex<crate::config::loader::AppConfig>>,
-    logger: Option<Arc<dyn Logger>>,
-) -> Arc<NetworkManager> {
-    NetworkManager::new_with_config(ac, logger)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -641,7 +671,7 @@ mod tests {
 
         let mc = nm
             .clone()
-            .connect("127.0.0.1".to_string(), "9999".to_string(), ConnectionMode::Indefinite)
+            .connect("127.0.0.1".to_string(), "9999".to_string(), ConnectionMode::Blocking)
             .await;
 
         let res = mc.write(b"hello").await;
@@ -651,9 +681,9 @@ mod tests {
             other => panic!("Expected MaxRetriesReached error, got {:?}", other),
         }
 
-        // Exact attempt parity with Go: 2 dial attempts on connect + 2 dial attempts on write = 4 total dials.
+        // Exact attempt parity with Go: 2 dial attempts on Blocking connect + 2 dial attempts on write = 4 total dials.
         assert_eq!(dial_count.load(Ordering::SeqCst), 4);
-        assert_eq!(error_count.load(Ordering::SeqCst), 5);
+        assert_eq!(error_count.load(Ordering::SeqCst), 4);
     }
 
     #[tokio::test]
@@ -701,7 +731,7 @@ capabilities:
 "#;
         let data: serde_yml::Value = serde_yml::from_str(yaml_str).unwrap();
         let ac = Arc::new(std::sync::Mutex::new(crate::config::loader::AppConfig::from_value(data)));
-        let nm = new_network_manager_with_config(ac, None);
+        let nm = NetworkManager::new_with_config(ac, None);
         assert_eq!(nm.max_retries, -1, "new_with_config must default to infinite retries (-1)");
 
         let mc_res = nm.connect_capability("log-server", ConnectionMode::NonBlocking).await;

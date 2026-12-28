@@ -4,21 +4,17 @@
 """
 ESSENTIAL PROCESS:
 Resolver handles network address validation and resolution strictly from AppConfig.
+Failure Policy: Fail-fast ValueError if configured IP or port is empty; zero hardcoded fallbacks.
 
 DATA FLOW:
 1. Receives pre-validated address or host:port from AppConfig.
-2. Preserves configured bind IP verbatim without injecting hardcoded defaults (fail-fast on empty).
+2. Preserves configured bind IP verbatim without injecting hardcoded defaults.
 
 KEY PARAMETERS:
 - requested_ip: The IP address provided by configuration.
 """
 
 from os import getenv as osGetenv
-from socket import (
-    AF_INET as socketAfInet,
-    getaddrinfo as socketGetAddrInfo,
-    gethostname as socketGetHostName,
-)
 
 # -----------------------------------------------------------------------------------------------
 
@@ -32,8 +28,7 @@ class Resolver:
 
     # -----------------------------------------------------------------------------------------------
 
-    def __init__(self):
-        # Detect Docker environment
+    def __init__(self) -> None:
         self.is_docker = osGetenv("DOCKER_ENV") == "true"
 
     # -----------------------------------------------------------------------------------------------
@@ -78,28 +73,8 @@ class Resolver:
     # -----------------------------------------------------------------------------------------------
 
     def is_loopback(self, ip: str) -> bool:
-        """
-        Checks if the IP is a loopback address.
-        """
+        """Checks if the IP or hostname is a loopback address."""
         return ip.startswith("127.") or ip == "::1" or ip.lower() == "localhost"
-
-    # -----------------------------------------------------------------------------------------------
-
-    def get_primary_interface_ip(self) -> str:
-        """
-        Finds the first non-loopback IPv4 address for the local host without hardcoded probe IPs.
-        """
-        try:
-            infos = socketGetAddrInfo(socketGetHostName(), None, socketAfInet)
-            for info in infos:
-                ip = info[4][0]
-                if ip and not self.is_loopback(ip):
-                    return ip
-        except OSError as exc:
-            raise RuntimeError(
-                "{0} : no primary network interface found ({1})".format(self.Name, exc)
-            ) from exc
-        raise RuntimeError("{0} : no primary network interface found".format(self.Name))
 
 
 # -----------------------------------------------------------------------------------------------

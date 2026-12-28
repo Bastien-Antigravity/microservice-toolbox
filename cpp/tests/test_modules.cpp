@@ -193,22 +193,51 @@ void test_bin_serializer() {
 }
 
 void test_logger_interface() {
-    std::cout << "Testing Logger interface..." << std::endl;
-    unsetenv("STRICT_LOGGER");
-    auto l = logger::EnsureSafeLogger(nullptr);
-    assert(l != nullptr);
-    l->Info("Test log message via EnsureSafeLogger");
+    std::cout << "Testing Logger interface & automatic SourceLocation metadata..." << std::endl;
+    auto l1 = logger::EnsureSafeLogger(nullptr);
+    auto l2 = logger::EnsureSafeLogger(nullptr);
+    assert(l1 != nullptr && l1 == l2);
+    l1->Debug("d");
+    l1->Stream("s");
+    l1->Info("i");
+    l1->Logon("lo");
+    l1->Logout("lx");
+    l1->Trade("t");
+    l1->Schedule("sc");
+    l1->Report("r");
+    l1->Warning("w");
+    l1->Error("e");
+    l1->Critical("c");
 
-    // Test strict mode
-    setenv("STRICT_LOGGER", "true", 1);
-    bool caught = false;
-    try {
-        logger::EnsureSafeLogger(nullptr);
-    } catch (const std::runtime_error& e) {
-        caught = true;
-    }
-    unsetenv("STRICT_LOGGER");
-    assert(caught && "Expected EnsureSafeLogger to throw in strict mode");
+    // Verify automatic C++17 SourceLocation capture + UniLogAdapter metadata forwarding
+    struct FakeUniLog {
+        int last_level{0};
+        std::string last_msg;
+        std::string last_file;
+        std::string last_line;
+        std::string last_func;
+        std::string last_mod;
+        void log_with_metadata(int level, const std::string& msg,
+                               const std::string& file, const std::string& line,
+                               const std::string& func, const std::string& mod) {
+            last_level = level;
+            last_msg = msg;
+            last_file = file;
+            last_line = line;
+            last_func = func;
+            last_mod = mod;
+        }
+    };
+
+    FakeUniLog fake;
+    logger::UniLogAdapter<FakeUniLog> adapter(fake);
+    adapter.Warning("hello metadata");
+    assert(fake.last_level == 9);
+    assert(fake.last_msg == "hello metadata");
+    assert(fake.last_file.find("test_modules.cpp") != std::string::npos);
+    assert(!fake.last_line.empty() && std::stoi(fake.last_line) > 0);
+    assert(fake.last_func.find("test_logger_interface") != std::string::npos);
+    assert(fake.last_mod == "test_modules");
 
     std::cout << "  Passed." << std::endl;
 }
@@ -216,6 +245,9 @@ void test_logger_interface() {
 void test_wiretap() {
     std::cout << "Testing WireTap lock-free telemetry & sampling..." << std::endl;
     using namespace wiretap;
+
+    // Default state before explicit enable or ConfigureFromConfig must be disabled (false)
+    assert(!IsEnabled());
 
     Reset();
     SetEnabled(true);
@@ -332,6 +364,8 @@ void test_wiretap() {
     assert(found_overflow);
 
     Reset();
+    SetEnabled(false);
+    ShutdownReporter();
     std::cout << "  Passed." << std::endl;
 }
 
@@ -379,6 +413,9 @@ void test_conn_manager_app_config_binding() {
     auto nm = conn_manager::NetworkManager::NewWithConfig(std::move(ac));
     assert(nm->app_config != nullptr);
     assert(nm->app_config->GetProfile() == "standalone");
+    assert(nm->app_config->GetServiceName() == "cpp-modules-test");
+    auto missing_key = nm->app_config->Lookup("nonexistent_section", "missing_key");
+    assert(!missing_key.has_value());
     assert(nm->max_retries == -1);
 
     // Test missing capability throws cleanly

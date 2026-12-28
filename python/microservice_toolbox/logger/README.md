@@ -1,15 +1,15 @@
 # Microservice Toolbox - Logger Client
 
-The `microservice_toolbox.logger` module provides a high-performance Python client for the unified ecosystem logging server and configuration bridge. It wraps the compiled Go core library (`libunilog`) via `ctypes` FFI to allow seamless logging and real-time distributed configuration updates.
+The `microservice_toolbox.logger` module exposes the pure 11-level non-owning `Logger` Protocol, the shared zero-allocation `NoOpLogger` singleton (`ensure_safe_logger`), and a direct zero-wrapper re-export of `unilog.facade.UniLog` and `unilog.listeners.ConfigUpdateListener` from `universal-logger`.
 
 ---
 
 ## Key Features
 
-1. **Standard & Domain-Specific Logging**: Supports traditional severity levels (`DEBUG` to `CRITICAL`) along with specialized business domains (`LOGON`, `TRADE`, `SCHEDULE`, `REPORT`, etc.).
-2. **Metadata Injection**: Allows dynamic tag injection (`add_metadata`) onto outgoing logs.
-3. **Live Config Bridging**: Connects to the distributed configuration daemon (`DistConf`) to fetch or set configuration values with Zero-Leak memory safety.
-4. **Subscription Listeners**: Supports both synchronous callbacks and asynchronous iterators (`async for`) to handle live configuration update notifications dynamically.
+1. **Canonical 12-Level Alignment**: Supports the exact 12 `flexible-logger` levels (`NOTSET=0` threshold + 11 active methods: `debug`, `stream`, `info`, `logon`, `logout`, `trade`, `schedule`, `report`, `warning`, `error`, `critical`).
+2. **Automatic Caller Metadata (Zero Wrapper Frame)**: Because `microservice_toolbox.logger.UniLog` re-exports `unilog.facade.UniLog` directly without an intermediate wrapper class, `sys._getframe(3)` captures the exact caller `file`, `line`, `func`, and `module`.
+3. **Non-Owning `Logger` Protocol**: Toolbox modules never call `close()` or mutate process-wide metadata on injected loggers (`add_metadata` is not part of the `Logger` Protocol).
+4. **Live Config Bridging & Subscription Listeners**: `UniLog` supports synchronous callbacks and asynchronous iterators (`async for`) via `ConfigUpdateListener`.
 
 ---
 

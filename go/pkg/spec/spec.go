@@ -42,7 +42,7 @@ import (
 
 	toolbox_config "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/config"
 	toolbox_lifecycle "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/lifecycle"
-	unilog_interfaces "github.com/Bastien-Antigravity/universal-logger/src/interfaces"
+	toolbox_logger "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/logger"
 )
 
 // ProtocolSpec describes a single network protocol and port exposed by a service.
@@ -366,7 +366,7 @@ func BuildSpecFromConfig(appConfig *toolbox_config.AppConfig, capability string,
 
 // Publish validates service specification synchronously (FAIL-FAST) and publishes
 // to web-interface in a non-blocking background goroutine with exponential backoff.
-func Publish(appConfig *toolbox_config.AppConfig, logger unilog_interfaces.Logger, capability string, s ServiceSpec) error {
+func Publish(appConfig *toolbox_config.AppConfig, logger toolbox_logger.Logger, capability string, s ServiceSpec) error {
 	return PublishWithLifecycle(appConfig, logger, nil, capability, s)
 }
 
@@ -402,7 +402,7 @@ func resolveSpecM2MToken(appConfig *toolbox_config.AppConfig, capability string)
 
 // PublishWithLifecycle binds dynamic spec publishing to the service's Lifecycle Manager,
 // validating synchronously (FAIL-FAST) and registering the background worker context cancellation with lm.
-func PublishWithLifecycle(appConfig *toolbox_config.AppConfig, logger unilog_interfaces.Logger, lm *toolbox_lifecycle.Manager, capability string, s ServiceSpec) error {
+func PublishWithLifecycle(appConfig *toolbox_config.AppConfig, logger toolbox_logger.Logger, lm *toolbox_lifecycle.Manager, capability string, s ServiceSpec) error {
 	// 1. Synchronous validation (FAIL-FAST)
 	if appConfig == nil {
 		if logger != nil {
@@ -531,7 +531,7 @@ func PublishWithLifecycle(appConfig *toolbox_config.AppConfig, logger unilog_int
 // with infinite retries and exponential backoff until success or context cancellation.
 // FAIL-FAST: If appConfig is nil, web_interface is not resolvable, or spec validation fails,
 // returns error immediately.
-func PublishSync(ctx context.Context, appConfig *toolbox_config.AppConfig, logger unilog_interfaces.Logger, capability string, s ServiceSpec) error {
+func PublishSync(ctx context.Context, appConfig *toolbox_config.AppConfig, logger toolbox_logger.Logger, capability string, s ServiceSpec) error {
 	// 1. Validate AppConfig strictly (FAIL-FAST)
 	if appConfig == nil {
 		if logger != nil {

@@ -202,8 +202,12 @@ func LoadConfigWithLogger(profile string, l logger.Logger, specificFlags []strin
 	}
 
 	// Phase 3: CLI Arguments (Highest Priority)
-	ac.applyCLIOverrides(cliArgs)
-	ac.applyCLIGRPCOverrides(cliArgs)
+	if err := ac.applyCLIOverrides(cliArgs); err != nil {
+		return nil, err
+	}
+	if err := ac.applyCLIGRPCOverrides(cliArgs); err != nil {
+		return nil, err
+	}
 
 	// Inject the manually defined local config from the test if it was set before LoadConfig (though unlikely in prod)
 	// but mostly to ensure we don't wipe it out if it was already there.
@@ -302,9 +306,12 @@ func LoadConfigWithLogger(profile string, l logger.Logger, specificFlags []strin
 }
 
 func (ac *AppConfig) loadPublicKey() {
-	path := os.Getenv("BASTIEN_PUBLIC_KEY_PATH")
+	path := strings.TrimSpace(os.Getenv("BASTIEN_PUBLIC_KEY_PATH"))
 	if path == "" {
-		candidates := []string{"/etc/bastien/public.pem", "./public.pem"}
+		candidates := []string{"/etc/bastien/public.pem"}
+		if !strings.EqualFold(strings.TrimSpace(os.Getenv("APP_ENV")), "production") {
+			candidates = append(candidates, "./public.pem")
+		}
 		for _, c := range candidates {
 			if _, err := os.Stat(c); err == nil {
 				path = c
@@ -383,74 +390,80 @@ func (ac *AppConfig) applyFileOverride(filename string, explicit bool) error {
 
 // -----------------------------------------------------------------------------
 
-func (ac *AppConfig) applyCLIOverrides(args *CLIArgs) {
+func (ac *AppConfig) applyCLIOverrides(args *CLIArgs) error {
 	if args.Name != "" {
 		ac.Config.Common.Name = args.Name
 	}
 
-	target := args.Name
-	if target == "" {
-		target = ac.Config.Common.Name
-	}
-	if target == "" {
-		target = "config_server"
+	if args.Host == "" && args.Port == 0 {
+		return nil
 	}
 
-	if args.Host != "" || args.Port != 0 {
-		ac.ensurePath("capabilities." + target)
-		capMap, _ := ac.Config.LookupCapabilityMap(target)
-		if capMap == nil {
-			capMap = make(map[string]interface{})
-		}
-		updates := make(map[string]string)
-		if args.Host != "" {
-			capMap["ip"] = args.Host
-			updates["ip"] = args.Host
-		}
-		if args.Port != 0 {
-			portStr := fmt.Sprintf("%d", args.Port)
-			capMap["port"] = portStr
-			updates["port"] = portStr
-		}
-		ac.Config.SetCapability(target, capMap)
-		if err := ac.Config.Set(map[string]map[string]string{target: updates}); err != nil {
-			// Process-local CLI overrides must still take effect locally during offline cloud boot
-			_, _ = ac.Config.SetLocalOnly(map[string]map[string]string{target: updates})
-		}
+	target := strings.TrimSpace(args.Name)
+	if target == "" {
+		target = strings.TrimSpace(ac.Config.Common.Name)
 	}
+	if target == "" {
+		return fmt.Errorf("cannot apply CLI --host/--port override without service name (common.name or --name)")
+	}
+
+	ac.ensurePath("capabilities." + target)
+	capMap, _ := ac.Config.LookupCapabilityMap(target)
+	if capMap == nil {
+		capMap = make(map[string]interface{})
+	}
+	updates := make(map[string]string)
+	if args.Host != "" {
+		capMap["ip"] = args.Host
+		updates["ip"] = args.Host
+	}
+	if args.Port != 0 {
+		portStr := fmt.Sprintf("%d", args.Port)
+		capMap["port"] = portStr
+		updates["port"] = portStr
+	}
+	ac.Config.SetCapability(target, capMap)
+	if err := ac.Config.Set(map[string]map[string]string{target: updates}); err != nil {
+		// Process-local CLI overrides must still take effect locally during offline cloud boot
+		_, _ = ac.Config.SetLocalOnly(map[string]map[string]string{target: updates})
+	}
+	return nil
 }
 
-func (ac *AppConfig) applyCLIGRPCOverrides(args *CLIArgs) {
-	target := args.Name
-	if target == "" {
-		target = ac.Config.Common.Name
-	}
-	if target == "" {
-		target = "config_server"
+func (ac *AppConfig) applyCLIGRPCOverrides(args *CLIArgs) error {
+	if args.GRPCHost == "" && args.GRPCPort == 0 {
+		return nil
 	}
 
-	if args.GRPCHost != "" || args.GRPCPort != 0 {
-		ac.ensurePath("capabilities." + target)
-		capMap, _ := ac.Config.LookupCapabilityMap(target)
-		if capMap == nil {
-			capMap = make(map[string]interface{})
-		}
-		updates := make(map[string]string)
-		if args.GRPCHost != "" {
-			capMap["grpc_ip"] = args.GRPCHost
-			updates["grpc_ip"] = args.GRPCHost
-		}
-		if args.GRPCPort != 0 {
-			portStr := fmt.Sprintf("%d", args.GRPCPort)
-			capMap["grpc_port"] = portStr
-			updates["grpc_port"] = portStr
-		}
-		ac.Config.SetCapability(target, capMap)
-		if err := ac.Config.Set(map[string]map[string]string{target: updates}); err != nil {
-			// Process-local CLI gRPC overrides must still take effect locally during offline cloud boot
-			_, _ = ac.Config.SetLocalOnly(map[string]map[string]string{target: updates})
-		}
+	target := strings.TrimSpace(args.Name)
+	if target == "" {
+		target = strings.TrimSpace(ac.Config.Common.Name)
 	}
+	if target == "" {
+		return fmt.Errorf("cannot apply CLI --grpc_host/--grpc_port override without service name (common.name or --name)")
+	}
+
+	ac.ensurePath("capabilities." + target)
+	capMap, _ := ac.Config.LookupCapabilityMap(target)
+	if capMap == nil {
+		capMap = make(map[string]interface{})
+	}
+	updates := make(map[string]string)
+	if args.GRPCHost != "" {
+		capMap["grpc_ip"] = args.GRPCHost
+		updates["grpc_ip"] = args.GRPCHost
+	}
+	if args.GRPCPort != 0 {
+		portStr := fmt.Sprintf("%d", args.GRPCPort)
+		capMap["grpc_port"] = portStr
+		updates["grpc_port"] = portStr
+	}
+	ac.Config.SetCapability(target, capMap)
+	if err := ac.Config.Set(map[string]map[string]string{target: updates}); err != nil {
+		// Process-local CLI gRPC overrides must still take effect locally during offline cloud boot
+		_, _ = ac.Config.SetLocalOnly(map[string]map[string]string{target: updates})
+	}
+	return nil
 }
 
 func (ac *AppConfig) ensurePath(path string) {

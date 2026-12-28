@@ -31,6 +31,7 @@ struct CLIArgs {
   std::string key;
   std::string profile;
   std::string config_mode;
+  bool docker_guard_suppressed = false;
   std::map<std::string, std::string> extras;
 };
 
@@ -124,6 +125,10 @@ public:
 
     const char *docker_env = std::getenv("DOCKER_ENV");
     if (docker_env && std::string(docker_env) == "true") {
+      if (!args.host.empty() || args.port != 0 || !args.grpc_host.empty() ||
+          args.grpc_port != 0) {
+        args.docker_guard_suppressed = true;
+      }
       args.host.clear();
       args.port = 0;
       args.grpc_host.clear();

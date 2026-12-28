@@ -9,7 +9,7 @@
 // Hot path packet -> relaxed atomic check -> bitmask sampling -> relaxed fetch_add -> background HTTP flush
 //
 // KEY PARAMETERS:
-// - GlobalEnabled(): std::atomic<bool> (default true, configurable via AppConfig)
+// - GlobalEnabled(): std::atomic<bool> (default false; enabled explicitly via ConfigureFromConfig or SetEnabled)
 // - kMaxEdges / kMaxChannelsPerEdge: Hard cardinality bounds with "_overflow" bucket.
 // -----------------------------------------------------------------------------
 
@@ -19,6 +19,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
@@ -253,9 +254,62 @@ static constexpr const char* kOverflowChannelName = "_overflow";
 static constexpr int64_t kDefaultReporterTTLMs = 15000;
 static constexpr const char* kRedactedENCToken = "ENC([REDACTED])";
 
+inline bool ContainsASCIIFold(const std::string& haystack, const char* needle_lower, size_t needle_len) noexcept {
+    if (needle_len == 0 || haystack.size() < needle_len) {
+        return false;
+    }
+    const size_t limit = haystack.size() - needle_len;
+    for (size_t i = 0; i <= limit; ++i) {
+        size_t j = 0;
+        while (j < needle_len) {
+            unsigned char ch = static_cast<unsigned char>(haystack[i + j]);
+            if (ch >= 'A' && ch <= 'Z') {
+                ch = static_cast<unsigned char>(ch + ('a' - 'A'));
+            }
+            if (static_cast<char>(ch) != needle_lower[j]) {
+                break;
+            }
+            ++j;
+        }
+        if (j == needle_len) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool MayContainSecret(const std::string& raw) noexcept {
+    if (raw.find("ENC(") != std::string::npos) {
+        return true;
+    }
+    if (ContainsASCIIFold(raw, "bearer", 6)) {
+        return true;
+    }
+    if (raw.find(':') == std::string::npos && raw.find('=') == std::string::npos) {
+        return false;
+    }
+    return ContainsASCIIFold(raw, "password", 8) ||
+           ContainsASCIIFold(raw, "passwd", 6) ||
+           ContainsASCIIFold(raw, "secret", 6) ||
+           ContainsASCIIFold(raw, "api_key", 7) ||
+           ContainsASCIIFold(raw, "apikey", 6) ||
+           ContainsASCIIFold(raw, "token", 5) ||
+           ContainsASCIIFold(raw, "authorization", 13);
+}
+
 inline std::string SanitizePayloadSummary(const std::string& raw) {
     if (raw.empty()) {
         return "";
+    }
+    if (!MayContainSecret(raw)) {
+        if (raw.size() <= kMaxPayloadSummaryBytes) {
+            return raw;
+        }
+        size_t cut = kMaxPayloadSummaryBytes - 3;
+        while (cut > 0 && (static_cast<unsigned char>(raw[cut]) & 0xC0) == 0x80) {
+            --cut;
+        }
+        return raw.substr(0, cut) + "...";
     }
     std::string s;
     if (raw.find("ENC(") != std::string::npos) {
@@ -393,7 +447,7 @@ struct alignas(64) AtomicEdgeEntry {
 // -----------------------------------------------------------------------------
 
 inline std::atomic<bool>& GlobalEnabled() noexcept {
-    static std::atomic<bool> g_enabled{true};
+    static std::atomic<bool> g_enabled{false};
     return g_enabled;
 }
 
@@ -529,12 +583,53 @@ inline std::unordered_map<std::string, RemoteReporterState>& GetRemoteReporters(
     return map;
 }
 
-inline std::once_flag& GetReporterOnceFlag() noexcept {
-    static std::once_flag flag;
-    return flag;
+inline std::shared_ptr<utils::Logger>& GetLoggerRef() {
+    static std::shared_ptr<utils::Logger> log = utils::EnsureSafeLogger(nullptr);
+    return log;
+}
+
+struct ReporterLifecycle {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool running{false};
+    bool stop{false};
+    std::thread worker;
+
+    ~ReporterLifecycle() {
+        std::thread to_join;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (running) {
+                stop = true;
+                running = false;
+                cv.notify_all();
+                if (worker.joinable()) {
+                    to_join = std::move(worker);
+                }
+            }
+        }
+        if (to_join.joinable()) {
+            to_join.join();
+        }
+    }
+};
+
+inline ReporterLifecycle& GetReporterLifecycle() noexcept {
+    static ReporterLifecycle lc;
+    return lc;
 }
 
 } // namespace detail
+
+inline void SetLogger(std::shared_ptr<utils::Logger> logger) {
+    std::unique_lock<std::shared_mutex> lock(detail::GetStateMutex());
+    detail::GetLoggerRef() = utils::EnsureSafeLogger(std::move(logger));
+}
+
+inline std::shared_ptr<utils::Logger> GetLogger() {
+    std::shared_lock<std::shared_mutex> lock(detail::GetStateMutex());
+    return detail::GetLoggerRef();
+}
 
 inline void SetReporterTTL(std::chrono::milliseconds ttl) noexcept {
     detail::GetReporterTTLMs().store(ttl.count() > 0 ? ttl.count() : 0, std::memory_order_relaxed);
@@ -1349,8 +1444,18 @@ inline bool PostIngestHttp(const std::string& hubUrl, const std::string& payload
 }
 
 inline void ReporterLoop() {
+    auto& lc = GetReporterLifecycle();
+    bool has_warned = false;
+    auto last_warn = std::chrono::steady_clock::now();
+    uint64_t suppressed_failures = 0;
+
     while (true) {
-        std::this_thread::sleep_for(std::chrono::seconds(2));
+        {
+            std::unique_lock<std::mutex> lk(lc.mu);
+            if (lc.cv.wait_for(lk, std::chrono::seconds(2), [&lc]() { return lc.stop; })) {
+                break;
+            }
+        }
         std::string hub = GetWebHubURL();
         if (hub.empty()) continue;
 
@@ -1375,6 +1480,8 @@ inline void ReporterLoop() {
             auto& h = GetReporterHealthAtomics();
             h.last_latency_ms.store(elapsed_ms, std::memory_order_relaxed);
             h.last_success_ms.store(now_ms, std::memory_order_relaxed);
+            has_warned = false;
+            suppressed_failures = 0;
             if (resp.enabled != IsEnabled()) {
                 SetEnabled(resp.enabled);
             }
@@ -1382,14 +1489,51 @@ inline void ReporterLoop() {
             auto& h = GetReporterHealthAtomics();
             h.dropped_reports.fetch_add(1, std::memory_order_relaxed);
             h.last_error_ms.store(now_ms, std::memory_order_relaxed);
+            auto now_steady = std::chrono::steady_clock::now();
+            if (!has_warned || std::chrono::duration_cast<std::chrono::seconds>(now_steady - last_warn).count() >= 60) {
+                auto log = GetLogger();
+                std::string suffix;
+                if (suppressed_failures > 0) {
+                    suffix = " (suppressed " + std::to_string(suppressed_failures) + " intermediate failures)";
+                }
+                suppressed_failures = 0;
+                has_warned = true;
+                last_warn = now_steady;
+                if (log) {
+                    log->Warning("WireTap background ingest push to " + hub + " failed" + suffix);
+                }
+            } else {
+                suppressed_failures++;
+            }
         }
     }
 }
 
 } // namespace detail
 
+inline void ShutdownReporter() {
+    auto& lc = detail::GetReporterLifecycle();
+    std::thread to_join;
+    {
+        std::lock_guard<std::mutex> lk(lc.mu);
+        if (!lc.running) {
+            return;
+        }
+        lc.stop = true;
+        lc.cv.notify_all();
+        if (lc.worker.joinable()) {
+            to_join = std::move(lc.worker);
+        }
+        lc.running = false;
+    }
+    if (to_join.joinable()) {
+        to_join.join();
+    }
+}
+
 inline void ConfigureFromConfig(const std::string& serviceName, const config::AppConfig& appConfig) {
     SetLocalService(serviceName);
+    SetLogger(appConfig.GetLogger());
 
     std::string rawEnabled = appConfig.GetLocal("wiretap_enabled");
     if (rawEnabled.empty()) {
@@ -1434,9 +1578,13 @@ inline void ConfigureFromConfig(const std::string& serviceName, const config::Ap
     }
 
     if (GetLocalService() != "web_interface") {
-        std::call_once(detail::GetReporterOnceFlag(), []() {
-            std::thread(detail::ReporterLoop).detach();
-        });
+        auto& lc = detail::GetReporterLifecycle();
+        std::lock_guard<std::mutex> lk(lc.mu);
+        if (!lc.running) {
+            lc.stop = false;
+            lc.running = true;
+            lc.worker = std::thread(detail::ReporterLoop);
+        }
     }
 }
 

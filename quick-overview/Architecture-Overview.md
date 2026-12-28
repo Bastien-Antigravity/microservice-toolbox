@@ -68,15 +68,17 @@ microservice-toolbox/
 │   ├── conn_manager/     # Reconnection loops with jitter & backoff
 │   ├── connectivity/     # Config-verbatim address Resolver
 │   ├── lifecycle/        # LIFO cleanup Manager & signal trapping
-│   ├── messaging/        # Resilient NATS Core / JetStream connector
-│   ├── network/          # gRPC server builder & WireTap interceptors
-│   ├── notification/     # Direct multi-channel alert client (notif-server)
+│   ├── logger/           # Pure 11-level non-owning Logger & zero-alloc NoOpLogger
+│   ├── messaging/        # Resilient NATS Core / JetStream connector (graceful LOGOUT)
+│   ├── network/          # gRPC DynamicTransportCredentials & WireTap interceptors
+│   ├── notification/     # Direct multi-channel alert client (notif-server + AppConfig mTLS)
 │   ├── serializers/      # JSON and MessagePack handlers
 │   ├── spec/             # ServiceSpec, BuildSpecFromConfig & contracts.go
-│   ├── teleremote/       # TeleRemote bi-di gRPC client
-│   ├── utils/            # Logger, TUI helpers
+│   ├── teleremote/       # TeleRemote bi-di gRPC client (local identity + WaitGroup teardown)
+│   ├── trace/            # Mission ID HTTP/map propagation
+│   ├── utils/            # Hostname & executable base-directory helpers
 │   ├── version/          # Internal VERSION.txt engine backing AppConfig.GetVersion()
-│   └── wiretap/          # Atomic fast-off real-time transport telemetry aggregator
+│   └── wiretap/          # Default-off zero-alloc real-time transport telemetry aggregator
 ├── python/               # Python SDK (incl. contracts.py, spec.py, wiretap.py)
 ├── rust/                 # Rust SDK (incl. spec/, contracts re-export, wiretap, safesock_ffi)
 ├── cpp/                  # C++17 header SDK & pure C11 spec/contracts.h

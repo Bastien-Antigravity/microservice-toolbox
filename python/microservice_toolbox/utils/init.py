@@ -73,6 +73,10 @@ def init_microservice(
         RuntimeError: If the CGO shared library (libunilog) is missing, process relaunch fails,
             or configuration cannot be loaded.
     """
+    resolved_app_name = (app_name or "").strip()
+    if not resolved_app_name:
+        raise ValueError("init_microservice requires a non-empty app_name")
+
     # 1. Resolve path components
     script_dir = pathPath(sysArgv[0]).resolve().parent
     _venv_parent = _find_nearest_venv(str(script_dir))
@@ -133,21 +137,25 @@ def init_microservice(
 
     load_libdistconf()
 
-    config = load_config(config_profile, input_args=[])
+    config = load_config(config_profile, input_args=None)
     if not config:
         raise RuntimeError("Failed to load configuration.")
+
+    if not config.get_service_name():
+        config.data["common"] = config.data.get("common", {})
+        config.data["common"]["name"] = resolved_app_name
 
     config_handle = getattr(config, "_handle", 0) or 0
 
     if not logger_profile:
-        if osEnviron.get("DOCKER_ENV") == "true" or osEnviron.get("CONTAINER") == "true":
+        if osEnviron.get("DOCKER_ENV") == "true":
             logger_profile = osEnviron.get("LOGGER_PROFILE", "cloud")
         else:
             logger_profile = osEnviron.get("LOGGER_PROFILE", "standard")
 
     logger = UniLog(
-        app_name=app_name,
-        config_profile=config_profile,
+        app_name=resolved_app_name,
+        config_profile=config.profile,
         logger_profile=logger_profile,
         log_level=log_level,
         config_handle=config_handle
@@ -158,7 +166,7 @@ def init_microservice(
     bind_mission_from_env(logger)
     try:
         from ..wiretap import configure_from_config
-        configure_from_config(app_name, config)
+        configure_from_config(resolved_app_name, config, logger=logger)
     except Exception as e:
         logger.error(f"Failed to initialize WireTap transport telemetry: {e}")
     return config, logger

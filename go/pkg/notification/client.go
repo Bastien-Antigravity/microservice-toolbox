@@ -17,14 +17,18 @@ package notification
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/config"
 	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/logger"
+	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/network"
 	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/notification/grpc_client"
 	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/wiretap"
+
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
 )
@@ -39,9 +43,10 @@ const DefaultTimeout = 5 * time.Second
 // NotificationClient provides a resilient, thread-safe gRPC client for dispatching
 // notifications directly from L2/L3 microservices to notif-server.
 type NotificationClient struct {
-	targetAddr string
-	logger     logger.Logger
-	timeout    time.Duration
+	targetAddr     string
+	logger         logger.Logger
+	timeout        time.Duration
+	transportCreds credentials.TransportCredentials
 
 	mu     sync.RWMutex
 	conn   *grpc.ClientConn
@@ -52,7 +57,7 @@ type NotificationClient struct {
 // -----------------------------------------------------------------------------
 
 // NewClient initializes a NotificationClient by dynamically resolving the notif_server
-// capability address from the provided ecosystem AppConfig.
+// capability address and Option A TLS/mTLS credentials from the provided AppConfig.
 // It fails fast if the notif_server capability or its gRPC address is unresolvable.
 func NewClient(appConfig *config.AppConfig, l logger.Logger) (*NotificationClient, error) {
 	safeLogger := logger.EnsureSafeLogger(l)
@@ -69,9 +74,24 @@ func NewClient(appConfig *config.AppConfig, l logger.Logger) (*NotificationClien
 		return nil, fmt.Errorf("notif_server gRPC address is empty")
 	}
 
+	localTLS := appConfig.GetLocalTLSConfig(appConfig.GetServiceName())
+	tlsMode := strings.TrimSpace(appConfig.GetLocalString("tls.mode"))
+	tlsEnabled := tlsMode == "strict" || tlsMode == "required" || network.HasProvisionedTLSKeypair(localTLS)
+	creds, credErr := network.DialTransportCredentials(localTLS, addr, tlsEnabled, tlsMode)
+	if credErr != nil {
+		return nil, fmt.Errorf("failed to resolve notif_server gRPC TLS credentials: %w", credErr)
+	}
+
 	safeLogger.Info("NotificationClient configured with target address: %s", addr)
 
-	return NewClientWithTarget(addr, safeLogger), nil
+	c := NewClientWithTarget(addr, safeLogger)
+	c.transportCreds = creds
+	return c, nil
+}
+
+// NewNotificationClientFromConfig is a semantic alias for NewClient matching polyglot naming.
+func NewNotificationClientFromConfig(appConfig *config.AppConfig, l logger.Logger) (*NotificationClient, error) {
+	return NewClient(appConfig, l)
 }
 
 // -----------------------------------------------------------------------------
@@ -80,9 +100,19 @@ func NewClient(appConfig *config.AppConfig, l logger.Logger) (*NotificationClien
 // This is suitable for unit tests, custom service meshes, and explicit endpoint configurations.
 func NewClientWithTarget(targetAddr string, l logger.Logger) *NotificationClient {
 	return &NotificationClient{
-		targetAddr: targetAddr,
-		logger:     logger.EnsureSafeLogger(l),
-		timeout:    DefaultTimeout,
+		targetAddr:     targetAddr,
+		logger:         logger.EnsureSafeLogger(l),
+		timeout:        DefaultTimeout,
+		transportCreds: insecure.NewCredentials(),
+	}
+}
+
+// SetTransportCredentials overrides the gRPC TransportCredentials used when dialing notif-server.
+func (c *NotificationClient) SetTransportCredentials(creds credentials.TransportCredentials) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if creds != nil {
+		c.transportCreds = creds
 	}
 }
 
@@ -198,9 +228,13 @@ func (c *NotificationClient) getOrCreateClient() (grpc_client.NotifServiceClient
 		return c.client, c.timeout, nil
 	}
 
+	creds := c.transportCreds
+	if creds == nil {
+		creds = insecure.NewCredentials()
+	}
 	dialOpts := append(
 		[]grpc.DialOption{
-			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithTransportCredentials(creds),
 			grpc.WithKeepaliveParams(keepalive.ClientParameters{
 				Time:                30 * time.Second,
 				Timeout:             10 * time.Second,

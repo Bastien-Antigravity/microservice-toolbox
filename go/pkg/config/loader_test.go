@@ -220,7 +220,8 @@ func TestAppConfig_KeyFlag(t *testing.T) {
 		Logger:   logger.EnsureSafeLogger(nil),
 		Resolver: connectivity.NewResolver(),
 	}
-	_ = ac.ParseCLIArgs(nil)
+	_, err = ac.ParseCLIArgsE(nil)
+	assert.NoError(t, err)
 
 	assert.Equal(t, "/tmp/my-key.pem", os.Getenv("BASTIEN_PRIVATE_KEY_PATH"))
 	_ = os.Unsetenv("BASTIEN_PRIVATE_KEY_PATH")

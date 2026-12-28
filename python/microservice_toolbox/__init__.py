@@ -23,13 +23,16 @@ def __getattr__(name):
         globals()["Resolver"] = Resolver
         globals()["new_resolver"] = new_resolver
         return globals()[name]
-    if name in ["UniLog", "LogLevel", "Logger", "ensure_safe_logger"]:
-        from .logger import Logger, LogLevel, UniLog, ensure_safe_logger
-        globals()["UniLog"] = UniLog
+    if name in ["LogLevel", "Logger", "ensure_safe_logger"]:
+        from .logger import Logger, LogLevel, ensure_safe_logger
         globals()["LogLevel"] = LogLevel
         globals()["Logger"] = Logger
         globals()["ensure_safe_logger"] = ensure_safe_logger
         return globals()[name]
+    if name == "UniLog":
+        from .logger import UniLog
+        globals()["UniLog"] = UniLog
+        return UniLog
     if name == "init_microservice":
         from .utils.init import init_microservice
         globals()["init_microservice"] = init_microservice

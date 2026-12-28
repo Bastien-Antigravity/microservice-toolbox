@@ -1,6 +1,9 @@
 // -----------------------------------------------------------------------------
 // ESSENTIAL PROCESS:
-// Establishes and manages resilient connections to NATS message brokers.
+// Establishes and manages resilient connections to NATS message brokers with
+// canonical 12-level lifecycle logging (LOGON on connect/reconnect, WARNING on
+// transient disconnect, LOGOUT on graceful close, ERROR only on unexpected drop).
+// Failure Policy: Fail-fast on empty server list or missing mTLS certs; retry on transient disconnect.
 //
 // DATA FLOW:
 // NatsConfig -> Connection Pool -> NATS Client Instance
@@ -15,14 +18,48 @@ import (
 	"crypto/tls"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/logger"
 	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/wiretap"
+
 	"github.com/nats-io/nats.go"
 )
 
+// -----------------------------------------------------------------------------
+
+var gracefulCloseConns sync.Map
+
+// MarkClosing marks nc as undergoing intentional graceful shutdown so its ClosedHandler
+// emits canonical LOGOUT instead of an unexpected ERROR incident.
+func MarkClosing(nc *nats.Conn) {
+	if nc != nil {
+		gracefulCloseConns.Store(nc, struct{}{})
+	}
+}
+
+// CloseGracefully marks nc as intentionally closing and closes it cleanly.
+func CloseGracefully(nc *nats.Conn) {
+	if nc == nil {
+		return
+	}
+	MarkClosing(nc)
+	nc.Close()
+}
+
+// DrainGracefully marks nc as intentionally closing and drains it cleanly.
+func DrainGracefully(nc *nats.Conn) error {
+	if nc == nil {
+		return nil
+	}
+	MarkClosing(nc)
+	return nc.Drain()
+}
+
+// -----------------------------------------------------------------------------
+
 // Connect establishes a connection to the NATS server using unified configuration options
-// and routes NATS lifecycle events to the shared logger.
+// and routes NATS lifecycle events to the shared 11-level logger.
 func Connect(cfg *NatsConfig, l logger.Logger) (*nats.Conn, error) {
 	log := logger.EnsureSafeLogger(l)
 
@@ -45,16 +82,28 @@ func Connect(cfg *NatsConfig, l logger.Logger) (*nats.Conn, error) {
 
 		// Standardized Connection Event Handlers
 		nats.ClosedHandler(func(nc *nats.Conn) {
-			wiretap.RecordNATSDisconnect(cfg.ClientID, true)
-			log.Error("[%s] NATS connection closed unexpectedly", cfg.ClientID)
+			_, markedClosing := gracefulCloseConns.LoadAndDelete(nc)
+			lastErr := nc.LastError()
+			isGraceful := markedClosing || lastErr == nil
+			wiretap.RecordNATSDisconnect(cfg.ClientID, !isGraceful)
+			if isGraceful {
+				log.Logout("[%s] NATS connection closed cleanly", cfg.ClientID)
+			} else {
+				log.Error("[%s] NATS connection closed unexpectedly: %v", cfg.ClientID, lastErr)
+			}
 		}),
 		nats.DisconnectErrHandler(func(nc *nats.Conn, err error) {
-			wiretap.RecordNATSDisconnect(cfg.ClientID, err != nil)
-			log.Warning("[%s] NATS disconnected, attempting reconnect: %v", cfg.ClientID, err)
+			_, markedClosing := gracefulCloseConns.Load(nc)
+			wiretap.RecordNATSDisconnect(cfg.ClientID, err != nil && !markedClosing)
+			if markedClosing || err == nil {
+				log.Logout("[%s] NATS disconnecting cleanly", cfg.ClientID)
+			} else {
+				log.Warning("[%s] NATS disconnected, attempting reconnect: %v", cfg.ClientID, err)
+			}
 		}),
 		nats.ReconnectHandler(func(nc *nats.Conn) {
 			wiretap.RecordNATSConnect(cfg.ClientID, nc.ConnectedUrl())
-			log.Info("[%s] NATS successfully reconnected to %s", cfg.ClientID, nc.ConnectedUrl())
+			log.Logon("[%s] NATS successfully reconnected to %s", cfg.ClientID, nc.ConnectedUrl())
 		}),
 	}
 
@@ -103,6 +152,6 @@ func Connect(cfg *NatsConfig, l logger.Logger) (*nats.Conn, error) {
 	}
 
 	wiretap.RecordNATSConnect(cfg.ClientID, conn.ConnectedUrl())
-	log.Info("[%s] Successfully connected to NATS at %s", cfg.ClientID, conn.ConnectedUrl())
+	log.Logon("[%s] Successfully connected to NATS at %s", cfg.ClientID, conn.ConnectedUrl())
 	return conn, nil
 }

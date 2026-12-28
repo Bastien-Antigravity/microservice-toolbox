@@ -24,11 +24,11 @@ from sys import argv as sysArgv
 
 @functoolsLruCache(maxsize=1)
 def get_hostname() -> str:
-    """Get system hostname (cached)"""
+    """Get OS system hostname (cached); returns empty string on error (zero silent fallback)."""
     try:
-        return socketGetHostName()
+        return (socketGetHostName() or "").strip()
     except Exception:
-        return "localhost"
+        return ""
 
 
 # -----------------------------------------------------------------------------------------------

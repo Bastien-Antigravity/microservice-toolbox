@@ -5,7 +5,6 @@ from types import SimpleNamespace as tSimpleNamespace
 from unittest import TestCase as utTestCase, main as utMain
 
 from microservice_toolbox.contracts import (
-    ContractOperation,
     ContractPeer,
     ContractsEnvelope,
     ExchangeContract,

@@ -66,19 +66,18 @@ build-lib:
 
 build:
 	@echo "Building repository (version $(VERSION))..."
-	@if [ -f "go.mod" ]; then go build ./go/...; fi
-	@if [ -f "rust/Cargo.toml" ]; then (cd rust && cargo build --release); fi
-	@if [ -f "cpp/Makefile" ]; then $(MAKE) -C cpp all; fi
+	@if [ -f "go.mod" ]; then GOWORK=off go build ./go/...; fi
+	@if [ -f "rust/Cargo.toml" ]; then cargo build --manifest-path rust/Cargo.toml --release --locked; fi
+	@if [ -f "cpp/CMakeLists.txt" ]; then cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release && cmake --build cpp/build --parallel; fi
 
 test:
 	@echo "Running tests (version $(VERSION))..."
-	@if [ -f "go.mod" ]; then go test ./go/...; fi
-	@if [ -f "rust/Cargo.toml" ]; then (cd rust && cargo test); fi
-	@if [ -f "python/pyproject.toml" ]; then pytest python/; fi
-	@if [ -f "cpp/Makefile" ]; then $(MAKE) -C cpp test; fi
+	@if [ -f "go.mod" ]; then GOWORK=off go vet ./go/... && GOWORK=off go test -race -count=1 ./go/...; fi
+	@if [ -f "rust/Cargo.toml" ]; then cargo test --manifest-path rust/Cargo.toml --locked && cargo test --manifest-path rust/Cargo.toml --features full --locked; fi
+	@if [ -f "python/pyproject.toml" ]; then pytest python/tests; fi
+	@if [ -f "cpp/CMakeLists.txt" ]; then cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release && cmake --build cpp/build --parallel && ctest --test-dir cpp/build --output-on-failure; fi
 
 clean:
 	@echo "Cleaning build artifacts..."
-	@rm -rf dist build *.egg-info bin/
-	@if [ -f "cpp/Makefile" ]; then $(MAKE) -C cpp clean; fi
+	@rm -rf dist build *.egg-info bin/ cpp/build
 

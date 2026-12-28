@@ -59,13 +59,13 @@ func UnaryClientInterceptor(targetServiceHint string) grpc.UnaryClientIntercepto
 		invoker grpc.UnaryInvoker,
 		opts ...grpc.CallOption,
 	) error {
+		if !IsEnabled() {
+			return invoker(ctx, method, req, reply, cc, opts...)
+		}
+
 		self := GetLocalService()
 		if self != "" && self != "unknown_service" {
 			ctx = metadata.AppendToOutgoingContext(ctx, metadataSourceServiceKey, self)
-		}
-
-		if !IsEnabled() {
-			return invoker(ctx, method, req, reply, cc, opts...)
 		}
 
 		start := time.Now()
@@ -104,6 +104,10 @@ func StreamClientInterceptor(targetServiceHint string) grpc.StreamClientIntercep
 		streamer grpc.Streamer,
 		opts ...grpc.CallOption,
 	) (grpc.ClientStream, error) {
+		if !IsEnabled() {
+			return streamer(ctx, desc, cc, method, opts...)
+		}
+
 		self := GetLocalService()
 		if self != "" && self != "unknown_service" {
 			ctx = metadata.AppendToOutgoingContext(ctx, metadataSourceServiceKey, self)
