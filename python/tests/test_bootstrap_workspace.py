@@ -63,7 +63,7 @@ def test_sync_workspace_python_paths_prefers_local_over_site_packages(tmp_path, 
     assert "if os.path.isdir(p) and p not in sys.path]" in pth_content
     assert len(pth_content.strip().splitlines()) == 1
     for relpath in WORKSPACE_PYTHON_SDK_RELPATHS:
-        assert str((ws_root / relpath).resolve()) in pth_content
+        assert repr(str((ws_root / relpath).resolve())) in pth_content
 
 
 # -----------------------------------------------------------------------------------------------
@@ -171,4 +171,38 @@ def test_sync_workspace_python_paths_discovers_custom_new_ecosystem_toolbox(tmp_
     pth_file = site_packages / "_bastien_workspace.pth"
     assert pth_file.is_file()
     pth_content = pth_file.read_text(encoding="utf-8")
-    assert custom_str in pth_content
+    assert repr(custom_str) in pth_content
+
+
+# -----------------------------------------------------------------------------------------------
+
+
+def test_bootstrap_shares_libunilog_for_libdistconf_on_darwin_and_linux(tmp_path, monkeypatch):
+    from microservice_toolbox.utils import bootstrap as bootstrap_mod
+
+    repo_dir = tmp_path / "svc"
+    repo_dir.mkdir(parents=True)
+    (repo_dir / "standalone.yaml").write_text("common:\n  name: test\n", encoding="utf-8")
+    entry = repo_dir / "main.py"
+    entry.write_text("# entry\n", encoding="utf-8")
+
+    for plat, fake_unilog in (("darwin", "/opt/lib/libunilog.dylib"), ("linux", "/opt/lib/libunilog.so")):
+        fake_env = {}
+        monkeypatch.setattr(bootstrap_mod, "sysPlatform", plat)
+        monkeypatch.setattr(bootstrap_mod, "osEnviron", fake_env)
+        monkeypatch.setattr(bootstrap_mod, "osChdir", lambda _p: None)
+        monkeypatch.setattr(bootstrap_mod, "sync_workspace_python_paths", lambda *_a, **_kw: [])
+        monkeypatch.setattr(
+            bootstrap_mod,
+            "resolve_library_path",
+            lambda name, _env=None, _u=fake_unilog: _u if name == "libunilog" else "/opt/lib/libdistconf.so",
+        )
+        bootstrap_mod.bootstrap_microservice(str(entry), app_name="svc")
+        assert fake_env["LIBUNILOG_PATH"] == fake_unilog
+        assert fake_env["LIBDISTCONF_PATH"] == fake_unilog
+
+        # Explicit LIBDISTCONF_PATH override must be preserved
+        explicit_env = {"LIBDISTCONF_PATH": "/custom/libdistconf.so"}
+        monkeypatch.setattr(bootstrap_mod, "osEnviron", explicit_env)
+        bootstrap_mod.bootstrap_microservice(str(entry), app_name="svc")
+        assert explicit_env["LIBDISTCONF_PATH"] == "/custom/libdistconf.so"

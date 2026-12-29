@@ -295,8 +295,9 @@ def bootstrap_microservice(file_path: str, app_name: str = "app") -> None:
     unilog_path = resolve_library_path("libunilog", "LIBUNILOG_PATH")
     if unilog_path:
         osEnviron["LIBUNILOG_PATH"] = unilog_path
-        if sysPlatform == "darwin":
-            # On macOS, prevent double Go runtime initialization by sharing the consolidated library
+        if sysPlatform in ("darwin", "linux") and not osEnviron.get("LIBDISTCONF_PATH"):
+            # Share consolidated libunilog (re-exports DistConf_* C ABI) on macOS & Linux
+            # to avoid dual Go runtime initialization and keep AppConfig/UniLog handles in one FacadeStore
             osEnviron["LIBDISTCONF_PATH"] = unilog_path
 
     if not osEnviron.get("LIBDISTCONF_PATH"):

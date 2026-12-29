@@ -43,7 +43,7 @@ from sys import (
     stderr as sysStderr,
     version_info as sysVersionInfo,
 )
-from typing import Any as typeAny, Dict as typeDict, List as typeList, Optional as typeOptional
+from typing import Any as typeAny, Dict as typeDict, List as typeList, Optional as typeOptional, Set as typeSet
 
 # -----------------------------------------------------------------------------------------------
 # Callback Types & Error Constants matching C ABI v1 Header Signatures
@@ -282,21 +282,36 @@ def _try_autobuild_library(lib_name: str) -> typeOptional[str]:
 
 _distconf_handle: typeOptional[ctypesCDLL] = None
 _dll_dir_handles: typeList[typeAny] = []
+_registered_dll_dirs: typeSet[str] = set()
 
 
 def _register_windows_dll_dir(lib_path: str) -> None:
-    """Registers a DLL's parent directory with Python 3.8+ Windows DLL search rules."""
+    """Registers a DLL's parent directory and MinGW/Bastien runtime directories with Python 3.8+ Windows DLL rules."""
     if sysPlatform != "win32":
         return
     os_mod = sysModules.get("os")
     add_dll_dir = getattr(os_mod, "add_dll_directory", None) if os_mod is not None else None
     if add_dll_dir is None:
         return
-    dll_dir = str(pathPath(lib_path).resolve().parent)
-    try:
-        _dll_dir_handles.append(add_dll_dir(dll_dir))
-    except OSError as exc:
-        sysStderr.write(f"lib_loader : add_dll_directory({dll_dir}) warning: {exc}\n")
+
+    candidate_dirs: typeList[str] = [str(pathPath(lib_path).resolve().parent)]
+    for raw_entry in osEnviron.get("PATH", "").split(";"):
+        entry = raw_entry.strip()
+        if not entry:
+            continue
+        low = entry.lower()
+        if ("mingw" in low or ".bastien" in low) and pathPath(entry).is_dir():
+            candidate_dirs.append(str(pathPath(entry).resolve()))
+
+    for dll_dir in candidate_dirs:
+        key = dll_dir.lower()
+        if key in _registered_dll_dirs:
+            continue
+        try:
+            _dll_dir_handles.append(add_dll_dir(dll_dir))
+            _registered_dll_dirs.add(key)
+        except OSError as exc:
+            sysStderr.write(f"lib_loader : add_dll_directory({dll_dir}) warning: {exc}\n")
 
 
 def _bind_distconf_signatures(handle: ctypesCDLL) -> None:
