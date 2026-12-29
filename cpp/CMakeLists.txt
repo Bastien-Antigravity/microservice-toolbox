@@ -33,6 +33,8 @@ project(microservice_toolbox VERSION ${MICROSERVICE_TOOLBOX_VERSION} LANGUAGES C
 # -----------------------------------------------------------------------------
 # Header-Only INTERFACE Target Definition
 # -----------------------------------------------------------------------------
+find_package(Threads REQUIRED)
+
 add_library(microservice_toolbox INTERFACE)
 add_library(microservice_toolbox::toolbox ALIAS microservice_toolbox)
 
@@ -41,6 +43,7 @@ target_include_directories(microservice_toolbox INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>
 )
+target_link_libraries(microservice_toolbox INTERFACE Threads::Threads)
 if(WIN32)
     target_link_libraries(microservice_toolbox INTERFACE ws2_32)
 endif()
@@ -116,8 +119,6 @@ endif()
 if(CMAKE_PROJECT_NAME STREQUAL PROJECT_NAME)
     include(CTest)
     if(BUILD_TESTING)
-        find_package(Threads REQUIRED)
-
         add_executable(test_version tests/test_version.cpp)
         target_link_libraries(test_version PRIVATE microservice_toolbox::toolbox)
         add_test(NAME test_version COMMAND test_version WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")

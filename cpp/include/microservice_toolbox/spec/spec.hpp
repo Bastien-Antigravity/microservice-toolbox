@@ -29,6 +29,7 @@
 
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
@@ -47,9 +48,11 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <netdb.h>
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -80,11 +83,11 @@ inline bool SendHttpRequest(const std::string& targetAddr, const std::string& pa
     if (port <= 0) return false;
 
 #if defined(_WIN32)
-    static std::once_flag wsa_init;
-    std::call_once(wsa_init, []() {
+    static const int wsa_rc = []() {
         WSADATA wsa;
-        WSAStartup(MAKEWORD(2, 2), &wsa);
-    });
+        return WSAStartup(MAKEWORD(2, 2), &wsa);
+    }();
+    (void)wsa_rc;
 #endif
 
     struct addrinfo hints{}, *res = nullptr;
@@ -95,31 +98,83 @@ inline bool SendHttpRequest(const std::string& targetAddr, const std::string& pa
         return false;
     }
 
+#if defined(_WIN32)
+    SOCKET sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (sock == INVALID_SOCKET) {
+        freeaddrinfo(res);
+        return false;
+    }
+    u_long nb = 1;
+    ioctlsocket(sock, FIONBIO, &nb);
+    int rc = connect(sock, res->ai_addr, static_cast<int>(res->ai_addrlen));
+    if (rc != 0) {
+        bool connected = false;
+        if (WSAGetLastError() == WSAEWOULDBLOCK) {
+            fd_set wfds, efds;
+            FD_ZERO(&wfds);
+            FD_ZERO(&efds);
+            FD_SET(sock, &wfds);
+            FD_SET(sock, &efds);
+            struct timeval ctv{1, 0};
+            if (select(0, nullptr, &wfds, &efds, &ctv) > 0 &&
+                FD_ISSET(sock, &wfds) && !FD_ISSET(sock, &efds)) {
+                int so_err = 0;
+                int slen = sizeof(so_err);
+                if (getsockopt(sock, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_err), &slen) == 0 && so_err == 0) {
+                    connected = true;
+                }
+            }
+        }
+        if (!connected) {
+            freeaddrinfo(res);
+            closesocket(sock);
+            return false;
+        }
+    }
+    nb = 0;
+    ioctlsocket(sock, FIONBIO, &nb);
+    DWORD tv = 3000;
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+#else
     int sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
     if (sock < 0) {
         freeaddrinfo(res);
         return false;
     }
-
-#if defined(_WIN32)
-    DWORD tv = 3000;
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
-#else
+    int flags = fcntl(sock, F_GETFL, 0);
+    if (flags >= 0) {
+        fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+    }
+    int rc = connect(sock, res->ai_addr, res->ai_addrlen);
+    if (rc != 0) {
+        bool connected = false;
+        if (errno == EINPROGRESS) {
+            fd_set wfds;
+            FD_ZERO(&wfds);
+            FD_SET(sock, &wfds);
+            struct timeval ctv{1, 0};
+            if (select(sock + 1, nullptr, &wfds, nullptr, &ctv) > 0 && FD_ISSET(sock, &wfds)) {
+                int so_err = 0;
+                socklen_t slen = sizeof(so_err);
+                if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
+                    connected = true;
+                }
+            }
+        }
+        if (!connected) {
+            freeaddrinfo(res);
+            close(sock);
+            return false;
+        }
+    }
+    if (flags >= 0) {
+        fcntl(sock, F_SETFL, flags);
+    }
     struct timeval tv{3, 0};
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 #endif
-
-    if (connect(sock, res->ai_addr, res->ai_addrlen) != 0) {
-        freeaddrinfo(res);
-#if defined(_WIN32)
-        closesocket(sock);
-#else
-        close(sock);
-#endif
-        return false;
-    }
     freeaddrinfo(res);
 
     std::ostringstream req;
@@ -133,18 +188,18 @@ inline bool SendHttpRequest(const std::string& targetAddr, const std::string& pa
 
     size_t sent = 0;
     while (sent < reqStr.size()) {
-        ssize_t n = send(sock, reqStr.c_str() + sent, reqStr.size() - sent, 0);
+        auto n = send(sock, reqStr.c_str() + sent, static_cast<int>(reqStr.size() - sent), 0);
         if (n <= 0) break;
-        sent += n;
+        sent += static_cast<size_t>(n);
     }
 
     char buf[1024];
     std::string resp;
     while (true) {
-        ssize_t n = recv(sock, buf, sizeof(buf) - 1, 0);
+        auto n = recv(sock, buf, static_cast<int>(sizeof(buf) - 1), 0);
         if (n <= 0) break;
         buf[n] = '\0';
-        resp.append(buf, n);
+        resp.append(buf, static_cast<size_t>(n));
     }
 
 #if defined(_WIN32)
