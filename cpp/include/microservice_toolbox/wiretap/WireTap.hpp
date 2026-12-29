@@ -41,8 +41,15 @@
 #endif
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
 #else
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -57,6 +64,29 @@
 
 namespace microservice_toolbox {
 namespace wiretap {
+
+namespace detail {
+
+#if defined(_WIN32)
+class SharedMutex {
+public:
+    SharedMutex() noexcept = default;
+    SharedMutex(const SharedMutex&) = delete;
+    SharedMutex& operator=(const SharedMutex&) = delete;
+
+    void lock() noexcept { AcquireSRWLockExclusive(&lock_); }
+    void unlock() noexcept { ReleaseSRWLockExclusive(&lock_); }
+    void lock_shared() noexcept { AcquireSRWLockShared(&lock_); }
+    void unlock_shared() noexcept { ReleaseSRWLockShared(&lock_); }
+
+private:
+    SRWLOCK lock_ = SRWLOCK_INIT;
+};
+#else
+using SharedMutex = std::shared_mutex;
+#endif
+
+} // namespace detail
 
 // -----------------------------------------------------------------------------
 // Wire Data Contracts (100% parity with Go, Python & Rust)
@@ -395,7 +425,7 @@ struct alignas(64) AtomicChannelEntry {
     std::atomic<uint64_t> lat_samples{0};
     std::atomic<int64_t>  last_seen_ms{0};
 
-    mutable std::shared_mutex payload_mutex;
+    mutable detail::SharedMutex payload_mutex;
     std::string last_payload;
 
     AtomicChannelEntry(std::string ch, std::string cat, std::string dir)
@@ -417,7 +447,7 @@ struct alignas(64) AtomicChannelEntry {
 
         if (!payload.empty()) {
             const std::string sanitized = SanitizePayloadSummary(payload);
-            std::unique_lock<std::shared_mutex> lock(payload_mutex);
+            std::unique_lock<detail::SharedMutex> lock(payload_mutex);
             last_payload = sanitized;
         }
     }
@@ -428,7 +458,7 @@ struct alignas(64) AtomicEdgeEntry {
     std::string target;
     std::string protocol;
 
-    mutable std::shared_mutex framing_mutex;
+    mutable detail::SharedMutex framing_mutex;
     std::string framing;
 
     std::atomic<bool>     is_external{false};
@@ -438,7 +468,7 @@ struct alignas(64) AtomicEdgeEntry {
     std::atomic<uint64_t> total_errors{0};
     std::atomic<int64_t>  last_seen_ms{0};
 
-    mutable std::shared_mutex channels_mutex;
+    mutable detail::SharedMutex channels_mutex;
     std::unordered_map<std::string, std::shared_ptr<AtomicChannelEntry>> channels;
 
     AtomicEdgeEntry(std::string src, std::string tgt, std::string proto, std::string fr)
@@ -503,8 +533,8 @@ inline std::string normalize_service_id(const std::string& raw) {
 
 namespace detail {
 
-inline std::shared_mutex& GetStateMutex() noexcept {
-    static std::shared_mutex m;
+inline detail::SharedMutex& GetStateMutex() noexcept {
+    static detail::SharedMutex m;
     return m;
 }
 
@@ -576,8 +606,8 @@ struct RemoteReporterState {
     std::vector<EdgeReport> edges;
 };
 
-inline std::shared_mutex& GetRemoteReportersMutex() noexcept {
-    static std::shared_mutex m;
+inline detail::SharedMutex& GetRemoteReportersMutex() noexcept {
+    static detail::SharedMutex m;
     return m;
 }
 
@@ -625,12 +655,12 @@ inline ReporterLifecycle& GetReporterLifecycle() noexcept {
 } // namespace detail
 
 inline void SetLogger(std::shared_ptr<utils::Logger> logger) {
-    std::unique_lock<std::shared_mutex> lock(detail::GetStateMutex());
+    std::unique_lock<detail::SharedMutex> lock(detail::GetStateMutex());
     detail::GetLoggerRef() = utils::EnsureSafeLogger(std::move(logger));
 }
 
 inline std::shared_ptr<utils::Logger> GetLogger() {
-    std::shared_lock<std::shared_mutex> lock(detail::GetStateMutex());
+    std::shared_lock<detail::SharedMutex> lock(detail::GetStateMutex());
     return detail::GetLoggerRef();
 }
 
@@ -642,19 +672,19 @@ inline void SetAuthToken(const std::string& token) {
     std::string clean = token;
     while (!clean.empty() && std::isspace(static_cast<unsigned char>(clean.front()))) clean.erase(clean.begin());
     while (!clean.empty() && std::isspace(static_cast<unsigned char>(clean.back()))) clean.pop_back();
-    std::unique_lock<std::shared_mutex> lock(detail::GetStateMutex());
+    std::unique_lock<detail::SharedMutex> lock(detail::GetStateMutex());
     detail::GetAuthTokenRef() = std::move(clean);
 }
 
 inline std::string GetAuthToken() {
-    std::shared_lock<std::shared_mutex> lock(detail::GetStateMutex());
+    std::shared_lock<detail::SharedMutex> lock(detail::GetStateMutex());
     return detail::GetAuthTokenRef();
 }
 
 inline void SetLocalService(const std::string& serviceName) {
     std::string norm = NormalizeServiceID(serviceName);
     std::string eff = norm.empty() ? "unknown_service" : norm;
-    std::unique_lock<std::shared_mutex> lock(detail::GetStateMutex());
+    std::unique_lock<detail::SharedMutex> lock(detail::GetStateMutex());
     detail::GetLocalServiceRef() = eff;
     detail::GetInstanceIDRef() = detail::BuildInstanceID(eff);
 }
@@ -667,12 +697,12 @@ inline void SetInstanceID(const std::string& instanceId) {
     std::string trimmed = instanceId;
     while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.front()))) trimmed.erase(trimmed.begin());
     while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.back()))) trimmed.pop_back();
-    std::unique_lock<std::shared_mutex> lock(detail::GetStateMutex());
+    std::unique_lock<detail::SharedMutex> lock(detail::GetStateMutex());
     detail::GetInstanceIDRef() = trimmed.empty() ? detail::BuildInstanceID(detail::GetLocalServiceRef()) : trimmed;
 }
 
 inline std::string GetInstanceID() {
-    std::shared_lock<std::shared_mutex> lock(detail::GetStateMutex());
+    std::shared_lock<detail::SharedMutex> lock(detail::GetStateMutex());
     const std::string& inst = detail::GetInstanceIDRef();
     return inst.empty() ? detail::BuildInstanceID(detail::GetLocalServiceRef()) : inst;
 }
@@ -688,7 +718,7 @@ inline ReporterHealth GetReporterHealth() noexcept {
 }
 
 inline std::string GetLocalService() {
-    std::shared_lock<std::shared_mutex> lock(detail::GetStateMutex());
+    std::shared_lock<detail::SharedMutex> lock(detail::GetStateMutex());
     const std::string& s = detail::GetLocalServiceRef();
     return s.empty() ? "unknown_service" : s;
 }
@@ -701,7 +731,7 @@ inline void SetWebHubURL(const std::string& url) {
     std::string clean = url;
     while (!clean.empty() && std::isspace(static_cast<unsigned char>(clean.back()))) clean.pop_back();
     while (!clean.empty() && clean.back() == '/') clean.pop_back();
-    std::unique_lock<std::shared_mutex> lock(detail::GetStateMutex());
+    std::unique_lock<detail::SharedMutex> lock(detail::GetStateMutex());
     detail::GetWebHubURLRef() = std::move(clean);
 }
 
@@ -710,7 +740,7 @@ inline void set_web_hub_url(const std::string& url) {
 }
 
 inline std::string GetWebHubURL() {
-    std::shared_lock<std::shared_mutex> lock(detail::GetStateMutex());
+    std::shared_lock<detail::SharedMutex> lock(detail::GetStateMutex());
     return detail::GetWebHubURLRef();
 }
 
@@ -718,8 +748,8 @@ inline std::string get_web_hub_url() {
     return GetWebHubURL();
 }
 
-inline std::shared_mutex& GetRegistryMutex() noexcept {
-    static std::shared_mutex m;
+inline detail::SharedMutex& GetRegistryMutex() noexcept {
+    static detail::SharedMutex m;
     return m;
 }
 
@@ -778,14 +808,14 @@ inline void RecordEventWithConnDelta(
 
     std::shared_ptr<AtomicEdgeEntry> edge_ptr;
     {
-        std::shared_lock<std::shared_mutex> rlock(GetRegistryMutex());
+        std::shared_lock<detail::SharedMutex> rlock(GetRegistryMutex());
         auto it = GetEdgeRegistry().find(edge_key);
         if (it != GetEdgeRegistry().end()) {
             edge_ptr = it->second;
         }
     }
     if (!edge_ptr) {
-        std::unique_lock<std::shared_mutex> wlock(GetRegistryMutex());
+        std::unique_lock<detail::SharedMutex> wlock(GetRegistryMutex());
         auto& reg = GetEdgeRegistry();
         auto existing = reg.find(edge_key);
         if (existing != reg.end()) {
@@ -819,11 +849,11 @@ inline void RecordEventWithConnDelta(
     if (!framing.empty() && framing != "raw") {
         bool needs_update = false;
         {
-            std::shared_lock<std::shared_mutex> rlock(edge_ptr->framing_mutex);
+            std::shared_lock<detail::SharedMutex> rlock(edge_ptr->framing_mutex);
             needs_update = (edge_ptr->framing != framing);
         }
         if (needs_update) {
-            std::unique_lock<std::shared_mutex> flock(edge_ptr->framing_mutex);
+            std::unique_lock<detail::SharedMutex> flock(edge_ptr->framing_mutex);
             if (edge_ptr->framing != framing) {
                 edge_ptr->framing = framing;
             }
@@ -851,14 +881,14 @@ inline void RecordEventWithConnDelta(
 
     std::shared_ptr<AtomicChannelEntry> ch_ptr;
     {
-        std::shared_lock<std::shared_mutex> rlock(edge_ptr->channels_mutex);
+        std::shared_lock<detail::SharedMutex> rlock(edge_ptr->channels_mutex);
         auto it = edge_ptr->channels.find(ch_name);
         if (it != edge_ptr->channels.end()) {
             ch_ptr = it->second;
         }
     }
     if (!ch_ptr) {
-        std::unique_lock<std::shared_mutex> wlock(edge_ptr->channels_mutex);
+        std::unique_lock<detail::SharedMutex> wlock(edge_ptr->channels_mutex);
         std::string effective_ch = ch_name;
         if (edge_ptr->channels.find(effective_ch) == edge_ptr->channels.end() &&
             edge_ptr->channels.size() >= kMaxChannelsPerEdge) {
@@ -941,7 +971,7 @@ inline std::string FormatIso(int64_t ms) {
 
 inline std::vector<EdgeReport> LocalEdgesSnapshot() {
     std::vector<EdgeReport> reports;
-    std::shared_lock<std::shared_mutex> rlock(GetRegistryMutex());
+    std::shared_lock<detail::SharedMutex> rlock(GetRegistryMutex());
 
     for (const auto& pair : GetEdgeRegistry()) {
         const auto& edge = pair.second;
@@ -950,7 +980,7 @@ inline std::vector<EdgeReport> LocalEdgesSnapshot() {
         r.target = edge->target;
         r.protocol = edge->protocol;
         {
-            std::shared_lock<std::shared_mutex> flock(edge->framing_mutex);
+            std::shared_lock<detail::SharedMutex> flock(edge->framing_mutex);
             r.framing = edge->framing;
         }
         r.active_conns = edge->active_conns.load(std::memory_order_relaxed);
@@ -961,7 +991,7 @@ inline std::vector<EdgeReport> LocalEdgesSnapshot() {
         r.last_seen = FormatIso(edge->last_seen_ms.load(std::memory_order_relaxed));
 
         {
-            std::shared_lock<std::shared_mutex> ch_lock(edge->channels_mutex);
+            std::shared_lock<detail::SharedMutex> ch_lock(edge->channels_mutex);
             for (const auto& ch_pair : edge->channels) {
                 const auto& ce = ch_pair.second;
                 ChannelMetric cm;
@@ -975,7 +1005,7 @@ inline std::vector<EdgeReport> LocalEdgesSnapshot() {
                 cm.avg_latency_ms = samples > 0 ? (ce->total_lat_us.load(std::memory_order_relaxed) / static_cast<double>(samples)) / 1000.0 : 0.0;
                 cm.last_seen = FormatIso(ce->last_seen_ms.load(std::memory_order_relaxed));
                 {
-                    std::shared_lock<std::shared_mutex> p_lock(ce->payload_mutex);
+                    std::shared_lock<detail::SharedMutex> p_lock(ce->payload_mutex);
                     cm.last_payload = ce->last_payload;
                 }
                 r.channels.push_back(std::move(cm));
@@ -1071,7 +1101,7 @@ inline std::vector<EdgeReport> Snapshot() {
         std::chrono::system_clock::now().time_since_epoch()).count();
     int64_t ttl_ms = detail::GetReporterTTLMs().load(std::memory_order_relaxed);
     {
-        std::shared_lock<std::shared_mutex> rlock(detail::GetRemoteReportersMutex());
+        std::shared_lock<detail::SharedMutex> rlock(detail::GetRemoteReportersMutex());
         for (const auto& kv : detail::GetRemoteReporters()) {
             if (ttl_ms > 0 && now_ms - kv.second.last_seen_ms > ttl_ms) {
                 continue;
@@ -1208,7 +1238,7 @@ inline void MergeRemotePayload(const IngestPayload& payload) {
     auto normalized = detail::NormalizeRemoteEdges(edges_in, now_ms);
     int64_t ttl_ms = detail::GetReporterTTLMs().load(std::memory_order_relaxed);
 
-    std::unique_lock<std::shared_mutex> wlock(detail::GetRemoteReportersMutex());
+    std::unique_lock<detail::SharedMutex> wlock(detail::GetRemoteReportersMutex());
     auto& remotes = detail::GetRemoteReporters();
     if (ttl_ms > 0) {
         for (auto it = remotes.begin(); it != remotes.end(); ) {
@@ -1243,7 +1273,7 @@ inline void MergeRemoteSnapshot(const std::vector<EdgeReport>& incoming) {
         std::chrono::system_clock::now().time_since_epoch()).count();
     auto normalized = detail::NormalizeRemoteEdges(incoming, now_ms);
 
-    std::unique_lock<std::shared_mutex> wlock(detail::GetRemoteReportersMutex());
+    std::unique_lock<detail::SharedMutex> wlock(detail::GetRemoteReportersMutex());
     auto& remotes = detail::GetRemoteReporters();
     std::unordered_map<std::string, EdgeReport> by_key;
     auto existing_it = remotes.find("_legacy_remote");
@@ -1271,11 +1301,11 @@ inline void merge_remote_snapshot(const std::vector<EdgeReport>& incoming) {
 
 inline void Reset() {
     {
-        std::unique_lock<std::shared_mutex> wlock(GetRegistryMutex());
+        std::unique_lock<detail::SharedMutex> wlock(GetRegistryMutex());
         GetEdgeRegistry().clear();
     }
     {
-        std::unique_lock<std::shared_mutex> wlock(detail::GetRemoteReportersMutex());
+        std::unique_lock<detail::SharedMutex> wlock(detail::GetRemoteReportersMutex());
         detail::GetRemoteReporters().clear();
     }
 }

@@ -1,5 +1,5 @@
 # [FLEET-ARCHITECT] Fleet Polyglot Release
-# Sync-ID: 2026-12-29-TOOLBOX-004
+# Sync-ID: 2026-12-29-TOOLBOX-005
 name: Fleet Release
 
 on:
@@ -88,8 +88,14 @@ jobs:
             echo "DYLD_LIBRARY_PATH=$HOME/.bastien/lib:${DYLD_LIBRARY_PATH}" >> "$GITHUB_ENV"
           elif [ "${{ matrix.os }}" = "windows-latest" ]; then
             EXT="dll"
-            export PATH="/c/msys64/mingw64/bin:${PATH}"
-            echo "C:\\msys64\\mingw64\\bin" >> "$GITHUB_PATH"
+            if [ -x "/c/mingw64/bin/g++.exe" ]; then
+              MINGW_BIN="/c/mingw64/bin"
+            else
+              MINGW_BIN="/c/msys64/mingw64/bin"
+            fi
+            export PATH="${MINGW_BIN}:${PATH}"
+            echo "$(cygpath -w "${MINGW_BIN}")" >> "$GITHUB_PATH"
+            echo "MINGW_BIN=${MINGW_BIN}" >> "$GITHUB_ENV"
             WIN_LIB_DIR=$(cygpath -w "$HOME/.bastien/lib")
             WIN_LIB_DIR_M=$(cygpath -m "$HOME/.bastien/lib")
             echo "${WIN_LIB_DIR}" >> "$GITHUB_PATH"
@@ -117,7 +123,7 @@ jobs:
                 GOWORK=off go mod download
                 GOWORK=off go mod verify
                 if [ "${{ matrix.os }}" = "windows-latest" ]; then
-                  GOWORK=off CGO_ENABLED=1 CC=gcc CGO_LDFLAGS="${EXTRA_CGO_LDFLAGS}" go build -buildmode=c-shared -ldflags="-extldflags '${EXTRA_CGO_LDFLAGS}'" -o "$HOME/.bastien/lib/${base}.${EXT}" "$pkg"
+                  GOWORK=off CGO_ENABLED=1 CC="${MINGW_BIN}/gcc.exe" CGO_LDFLAGS="${EXTRA_CGO_LDFLAGS}" go build -buildmode=c-shared -ldflags="-extldflags '${EXTRA_CGO_LDFLAGS}'" -o "$HOME/.bastien/lib/${base}.${EXT}" "$pkg"
                   objdump -p "$HOME/.bastien/lib/${base}.${EXT}" | grep "DLL Name:" || true
                 else
                   GOWORK=off CGO_ENABLED=1 go build -buildmode=c-shared -o "$HOME/.bastien/lib/${base}.${EXT}" "$pkg"
@@ -163,9 +169,9 @@ jobs:
             else
               CMAKE_GEN="MSYS Makefiles"
             fi
-            cmake -S cpp -B cpp/build -G "${CMAKE_GEN}" -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release
+            cmake -S cpp -B cpp/build -G "${CMAKE_GEN}" -DCMAKE_C_COMPILER="${MINGW_BIN}/gcc.exe" -DCMAKE_CXX_COMPILER="${MINGW_BIN}/g++.exe" -DCMAKE_BUILD_TYPE=Release
             cmake --build cpp/build --parallel
-            ctest --test-dir cpp/build -V --timeout 60
+            ctest --test-dir cpp/build -V --timeout 60 || { cat cpp/build/Testing/Temporary/LastTest.log || true; exit 1; }
           fi
           if [ "${{ matrix.os }}" = "ubuntu-latest" ]; then
             sudo apt-get update && sudo apt-get install -y protobuf-compiler libprotobuf-dev
@@ -182,7 +188,7 @@ jobs:
             RUSTFLAGS="-L $HOME/.bastien/lib" cargo check --manifest-path rust/Cargo.toml --all-targets --features full,unilog --locked
             cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release
             cmake --build cpp/build --parallel
-            ctest --test-dir cpp/build -V --timeout 60
+            ctest --test-dir cpp/build -V --timeout 60 || { cat cpp/build/Testing/Temporary/LastTest.log || true; exit 1; }
             CI=true STRICT_INTEGRATION=true REQUIRE_SAFESOCKET=true GOWORK=off bash ./integration/run_tests.sh
           elif [ "${{ matrix.os }}" = "macos-latest" ]; then
             if ! command -v protoc >/dev/null 2>&1; then
@@ -193,7 +199,7 @@ jobs:
             RUSTFLAGS="-L $HOME/.bastien/lib" cargo check --manifest-path rust/Cargo.toml --all-targets --features full,unilog --locked
             cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release
             cmake --build cpp/build --parallel
-            ctest --test-dir cpp/build -V --timeout 60
+            ctest --test-dir cpp/build -V --timeout 60 || { cat cpp/build/Testing/Temporary/LastTest.log || true; exit 1; }
           fi
 
       - name: Upload artifacts
