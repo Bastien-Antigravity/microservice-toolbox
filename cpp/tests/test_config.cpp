@@ -12,9 +12,19 @@
 #include "../include/microservice_toolbox/config/AppConfig.hpp"
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
+#ifdef _WIN32
+static inline int setenv(const char *name, const char *value, int) {
+  return _putenv_s(name, value ? value : "");
+}
+static inline int unsetenv(const char *name) {
+  return _putenv_s(name, "");
+}
+#else
 #include <unistd.h>
+#endif
 
 using namespace microservice_toolbox::config;
 

@@ -86,7 +86,7 @@ make test-integration
 CI=true STRICT_INTEGRATION=true REQUIRE_SAFESOCKET=true GOWORK=off bash ./integration/run_tests.sh
 ```
 
-> **Platform Validation Boundary**: Full polyglot + native FFI verification runs on Linux (`ubuntu-latest`) and macOS (`macos-latest`). Windows (`windows-latest`) release verification is **partial** (Go SDK without `-race` + pure-Python core tests; native POSIX CGO bridges are not verified on Windows).
+> **Platform Validation Boundary**: Full 4-language + native FFI verification runs across Linux (`ubuntu-latest`), macOS (`macos-latest`), and Windows (`windows-latest`, building static-runtime MinGW CGO `.dll`s and running Go, Python `[all,ecosystem]`, Rust default+`full`, and MinGW C11/C++17 CTest `7/7` in `.github/workflows/release.yml`).
 
 ---
 

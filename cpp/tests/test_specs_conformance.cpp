@@ -14,6 +14,7 @@
 #include <cassert>
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -80,7 +81,7 @@ static void TestTransportBackoffCeiling() {
 
 static void TestConfigModes() {
     auto vec = nlohmann::json::parse(ReadFile("../specs/test-vectors/config_modes.json"));
-    std::string tmp_yaml = "/tmp/toolbox_cpp_spec_cfg_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".yaml";
+    std::string tmp_yaml = (std::filesystem::temp_directory_path() / ("toolbox_cpp_spec_cfg_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".yaml")).string();
     {
         std::ofstream out(tmp_yaml);
         out << "common:\n"

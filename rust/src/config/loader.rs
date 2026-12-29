@@ -330,6 +330,7 @@ impl AppConfig {
         } else {
             crate::config::ffi::get_lib()
         };
+        let mut ffi_init_err = String::new();
         if let Some(lib) = ffi_lib {
             let profile_c = CString::new(actual_profile.clone()).unwrap();
             let handle = (lib.dist_conf_new)(profile_c.as_ptr());
@@ -337,13 +338,28 @@ impl AppConfig {
                 ac._handle = Some(handle);
                 ac.logger.info(&format!("libdistconf session initialized (handle: {})", handle));
                 ac.sync_from_bridge();
+            } else {
+                unsafe {
+                    let err_ptr = (lib.dist_conf_get_last_error)();
+                    if !err_ptr.is_null() {
+                        let detail = CStr::from_ptr(err_ptr).to_string_lossy().trim().to_string();
+                        if !detail.is_empty() {
+                            ffi_init_err = detail;
+                        }
+                    }
+                }
             }
         }
         if ac._handle.is_none() {
             if explicit_mode == Some(ConfigMode::RemoteRequired) {
+                let detail_suffix = if ffi_init_err.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", ffi_init_err)
+                };
                 return Err(format!(
-                    "CONFIG_MODE=REMOTE_REQUIRED requires libdistconf and live config-server sync for profile '{}'",
-                    actual_profile
+                    "CONFIG_MODE=REMOTE_REQUIRED requires libdistconf and live config-server sync for profile '{}'{}",
+                    actual_profile, detail_suffix
                 )
                 .into());
             }
@@ -359,9 +375,14 @@ impl AppConfig {
                 ffi_lib.is_some(),
                 allow_native,
             ) {
+                let detail_suffix = if ffi_init_err.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", ffi_init_err)
+                };
                 return Err(format!(
-                    "libdistconf FFI bridge initialization failed for profile '{}' (set BASTIEN_ALLOW_NATIVE_CONFIG_FALLBACK=true only for explicit offline diagnostics)",
-                    actual_profile
+                    "libdistconf FFI bridge initialization failed for profile '{}'{} (set BASTIEN_ALLOW_NATIVE_CONFIG_FALLBACK=true only for explicit offline diagnostics)",
+                    actual_profile, detail_suffix
                 )
                 .into());
             }

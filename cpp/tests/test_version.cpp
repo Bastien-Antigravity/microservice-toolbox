@@ -13,6 +13,14 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#ifdef _WIN32
+static inline int setenv(const char *name, const char *value, int) {
+    return _putenv_s(name, value ? value : "");
+}
+static inline int unsetenv(const char *name) {
+    return _putenv_s(name, "");
+}
+#endif
 
 #include "../include/microservice_toolbox/version/Version.hpp"
 
