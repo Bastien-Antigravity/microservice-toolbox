@@ -165,7 +165,7 @@ jobs:
             fi
             cmake -S cpp -B cpp/build -G "${CMAKE_GEN}" -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release
             cmake --build cpp/build --parallel
-            ctest --test-dir cpp/build --output-on-failure
+            ctest --test-dir cpp/build -V --timeout 60
           fi
           if [ "${{ matrix.os }}" = "ubuntu-latest" ]; then
             sudo apt-get update && sudo apt-get install -y protobuf-compiler libprotobuf-dev
@@ -182,15 +182,18 @@ jobs:
             RUSTFLAGS="-L $HOME/.bastien/lib" cargo check --manifest-path rust/Cargo.toml --all-targets --features full,unilog --locked
             cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release
             cmake --build cpp/build --parallel
-            ctest --test-dir cpp/build --output-on-failure
+            ctest --test-dir cpp/build -V --timeout 60
             CI=true STRICT_INTEGRATION=true REQUIRE_SAFESOCKET=true GOWORK=off bash ./integration/run_tests.sh
           elif [ "${{ matrix.os }}" = "macos-latest" ]; then
+            if ! command -v protoc >/dev/null 2>&1; then
+              HOMEBREW_NO_AUTO_UPDATE=1 brew install protobuf
+            fi
             cargo test --manifest-path rust/Cargo.toml --locked
             cargo test --manifest-path rust/Cargo.toml --features full --locked
             RUSTFLAGS="-L $HOME/.bastien/lib" cargo check --manifest-path rust/Cargo.toml --all-targets --features full,unilog --locked
             cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release
             cmake --build cpp/build --parallel
-            ctest --test-dir cpp/build --output-on-failure
+            ctest --test-dir cpp/build -V --timeout 60
           fi
 
       - name: Upload artifacts
