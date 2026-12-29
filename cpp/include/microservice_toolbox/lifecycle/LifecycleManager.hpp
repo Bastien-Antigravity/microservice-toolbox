@@ -18,8 +18,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
+#include <exception>
 #include <functional>
-#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -140,12 +140,37 @@ public:
             logger_->Info("Lifecycle: Running cleanup '" + it->name + "'...");
             CancelToken token = std::make_shared<std::atomic<bool>>(false);
             if (timeout.count() > 0) {
-                auto task = std::make_shared<std::packaged_task<void()>>(
-                    [fn = it->func, token]() { fn(token); }
-                );
-                auto fut = task->get_future();
-                std::thread worker([task]() { (*task)(); });
-                if (fut.wait_for(timeout) == std::future_status::timeout) {
+                struct HookState {
+                    std::mutex mu;
+                    std::condition_variable cv;
+                    bool done{false};
+                    std::exception_ptr err;
+                };
+                auto state = std::make_shared<HookState>();
+                std::thread worker([fn = it->func, token, state]() {
+                    std::exception_ptr captured;
+                    try {
+                        fn(token);
+                    } catch (...) {
+                        captured = std::current_exception();
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(state->mu);
+                        state->err = captured;
+                        state->done = true;
+                    }
+                    state->cv.notify_all();
+                });
+                bool finished = false;
+                std::exception_ptr hook_err;
+                {
+                    std::unique_lock<std::mutex> lk(state->mu);
+                    finished = state->cv.wait_for(lk, timeout, [&state]() { return state->done; });
+                    if (finished) {
+                        hook_err = state->err;
+                    }
+                }
+                if (!finished) {
                     token->store(true, std::memory_order_release);
                     worker.detach();
                     logger_->Error(
@@ -154,12 +179,14 @@ public:
                     );
                 } else {
                     worker.join();
-                    try {
-                        fut.get();
-                    } catch (const std::exception& e) {
-                        logger_->Error("Lifecycle: Cleanup '" + it->name + "' failed: " + e.what());
-                    } catch (...) {
-                        logger_->Error("Lifecycle: Cleanup '" + it->name + "' failed with unknown error");
+                    if (hook_err) {
+                        try {
+                            std::rethrow_exception(hook_err);
+                        } catch (const std::exception& e) {
+                            logger_->Error("Lifecycle: Cleanup '" + it->name + "' failed: " + e.what());
+                        } catch (...) {
+                            logger_->Error("Lifecycle: Cleanup '" + it->name + "' failed with unknown error");
+                        }
                     }
                 }
             } else {

@@ -102,6 +102,13 @@ void test_lifecycle_manager_lifo() {
     assert(pre_wait_ran);
 
     // Bounded per-hook timeout must advance past hung hooks
+    struct HungHookSync {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool release{false};
+        bool exited{false};
+    };
+    auto hung_sync = std::make_shared<HungHookSync>();
     lifecycle::LifecycleManager lm_timeout(nullptr, std::chrono::milliseconds(40));
     std::mutex mu;
     std::vector<std::string> timeout_order;
@@ -109,12 +116,17 @@ void test_lifecycle_manager_lifo() {
         std::lock_guard<std::mutex> lk(mu);
         timeout_order.push_back("first_surviving");
     });
-    lm_timeout.Register("second_hung", [&]() {
+    lm_timeout.Register("second_hung", [hung_sync, &mu, &timeout_order]() {
         {
             std::lock_guard<std::mutex> lk(mu);
             timeout_order.push_back("second_hung_started");
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        {
+            std::unique_lock<std::mutex> lk(hung_sync->mu);
+            hung_sync->cv.wait_for(lk, std::chrono::milliseconds(400), [&]() { return hung_sync->release; });
+            hung_sync->exited = true;
+        }
+        hung_sync->cv.notify_all();
     });
     lm_timeout.Register("third_fast", [&]() {
         std::lock_guard<std::mutex> lk(mu);
@@ -131,6 +143,12 @@ void test_lifecycle_manager_lifo() {
         assert(timeout_order[0] == "third_fast");
         assert(timeout_order[1] == "second_hung_started");
         assert(timeout_order[2] == "first_surviving");
+    }
+    {
+        std::unique_lock<std::mutex> lk(hung_sync->mu);
+        hung_sync->release = true;
+        hung_sync->cv.notify_all();
+        hung_sync->cv.wait_for(lk, std::chrono::milliseconds(500), [&]() { return hung_sync->exited; });
     }
 
     std::cout << "  Passed (Hooks registered, pre-wait shutdown, timeout & LIFO executed)." << std::endl;
