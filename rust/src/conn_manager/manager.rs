@@ -46,6 +46,15 @@ pub enum ConnectionMode {
     Indefinite,
 }
 
+/// ReconnectMode defines how operational I/O (write/receive) recovers when disconnected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconnectMode {
+    /// Attempt one immediate dial and schedule asynchronous background recovery while returning an error immediately.
+    Background,
+    /// Block the caller with backoff/jitter until reconnected, max_retries is exhausted, or close() cancels recovery.
+    Blocking,
+}
+
 /// NetworkManager handles reliable connection establishment with retries.
 pub struct NetworkManager {
     pub max_retries: isize, // Supports -1 for infinite retries
@@ -59,6 +68,7 @@ pub struct NetworkManager {
     pub app_config: Option<Arc<std::sync::Mutex<crate::config::loader::AppConfig>>>,
     pub dialer: Option<TransportDialer>,
     pub use_raw_tcp: bool,
+    pub reconnect_mode: Option<ReconnectMode>,
 }
 
 pub struct OptionalHandler(pub Option<OnErrorHandler>);
@@ -111,6 +121,26 @@ impl NetworkManager {
             app_config: None,
             dialer: None,
             use_raw_tcp: false,
+            reconnect_mode: None,
+        }
+    }
+
+    /// Explicitly selects ReconnectMode::Background or ReconnectMode::Blocking for operational I/O recovery.
+    pub fn with_reconnect_mode(mut self, mode: ReconnectMode) -> Self {
+        self.reconnect_mode = Some(mode);
+        self
+    }
+
+    /// Returns the effective operational reconnect behavior: explicit reconnect_mode if set,
+    /// otherwise Background for max_retries == -1 and Blocking for finite max_retries >= 0.
+    pub fn effective_reconnect_mode(&self) -> ReconnectMode {
+        if let Some(mode) = self.reconnect_mode {
+            return mode;
+        }
+        if self.max_retries == -1 {
+            ReconnectMode::Background
+        } else {
+            ReconnectMode::Blocking
         }
     }
 
@@ -453,6 +483,7 @@ impl NetworkManager {
             app_config: Some(ac),
             dialer: None,
             use_raw_tcp: false,
+            reconnect_mode: None,
         })
     }
 
@@ -742,5 +773,263 @@ capabilities:
         assert_eq!(port, "8080");
         assert_eq!(mc.capability, Some("log-server".to_string()));
         mc.close().await;
+    }
+
+    struct DuplexMockConn {
+        fail_recv: bool,
+        block_recv: bool,
+        payload: Vec<u8>,
+        recv_calls: Arc<AtomicUsize>,
+        write_calls: Arc<AtomicUsize>,
+        closed: Arc<AtomicUsize>,
+        recv_entered: Arc<tokio::sync::Notify>,
+        close_notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl TransportConn for DuplexMockConn {
+        fn write_frame<'a>(
+            &'a self,
+            data: &'a [u8],
+        ) -> TransportFuture<'a, Result<usize, TransportWriteError>> {
+            let writes = self.write_calls.clone();
+            let len = data.len();
+            Box::pin(async move {
+                writes.fetch_add(1, Ordering::SeqCst);
+                Ok(len)
+            })
+        }
+
+        fn read_frame<'a>(&'a self, _max_length: usize) -> TransportFuture<'a, Result<Vec<u8>, Error>> {
+            let calls = self.recv_calls.clone();
+            let fail = self.fail_recv;
+            let block = self.block_recv;
+            let payload = self.payload.clone();
+            let entered = self.recv_entered.clone();
+            let notify = self.close_notify.clone();
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if block {
+                    entered.notify_one();
+                    notify.notified().await;
+                    return Err(Error::NoConnection("mock closed".to_string()));
+                }
+                if fail {
+                    return Err(Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "remote EOF",
+                    )));
+                }
+                Ok(payload)
+            })
+        }
+
+        fn close_conn(&self) {
+            self.closed.fetch_add(1, Ordering::SeqCst);
+            self.close_notify.notify_waiters();
+        }
+
+        fn transport_kind(&self) -> &'static str {
+            "SAFESOCKET"
+        }
+    }
+
+    #[tokio::test]
+    async fn test_receive_failure_invalidates_and_reconnects_without_stale_reuse() {
+        let dials = Arc::new(AtomicUsize::new(0));
+        let recv1 = Arc::new(AtomicUsize::new(0));
+        let closed1 = Arc::new(AtomicUsize::new(0));
+
+        let d_clone = dials.clone();
+        let r1 = recv1.clone();
+        let c1 = closed1.clone();
+
+        let dialer: TransportDialer = Arc::new(move |_ep| {
+            let idx = d_clone.fetch_add(1, Ordering::SeqCst);
+            if idx == 0 {
+                Ok(Arc::new(DuplexMockConn {
+                    fail_recv: true,
+                    block_recv: false,
+                    payload: Vec::new(),
+                    recv_calls: r1.clone(),
+                    write_calls: Arc::new(AtomicUsize::new(0)),
+                    closed: c1.clone(),
+                    recv_entered: Arc::new(tokio::sync::Notify::new()),
+                    close_notify: Arc::new(tokio::sync::Notify::new()),
+                }))
+            } else {
+                Ok(Arc::new(DuplexMockConn {
+                    fail_recv: false,
+                    block_recv: false,
+                    payload: b"recovered-rust".to_vec(),
+                    recv_calls: Arc::new(AtomicUsize::new(0)),
+                    write_calls: Arc::new(AtomicUsize::new(0)),
+                    closed: Arc::new(AtomicUsize::new(0)),
+                    recv_entered: Arc::new(tokio::sync::Notify::new()),
+                    close_notify: Arc::new(tokio::sync::Notify::new()),
+                }))
+            }
+        });
+
+        let nm = Arc::new(NetworkManager::new(3, 5, 20, 50, 1.0, 0.0).with_dialer(dialer));
+        let mc = nm
+            .connect_with_retry("127.0.0.1".to_string(), "9300".to_string())
+            .await
+            .expect("initial connect");
+
+        // Receive fails -> returns original EOF error without silent retry, closes & invalidates conn1
+        let err = mc.receive(4096).await.expect_err("expected EOF");
+        assert!(err.to_string().contains("remote EOF"));
+        assert_eq!(closed1.load(Ordering::SeqCst), 1);
+        assert!(!mc.is_connected());
+        assert_eq!(dials.load(Ordering::SeqCst), 1);
+
+        // Next receive reconnects onto conn2 without touching stale conn1 again
+        let frame = mc.receive(4096).await.expect("expected recovered frame");
+        assert_eq!(frame, b"recovered-rust");
+        assert_eq!(dials.load(Ordering::SeqCst), 2);
+        assert_eq!(recv1.load(Ordering::SeqCst), 1);
+        mc.close().await;
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_receive_write_and_close_interrupts_blocked_receive() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let writes = Arc::new(AtomicUsize::new(0));
+        let closed = Arc::new(AtomicUsize::new(0));
+
+        let e_clone = entered.clone();
+        let w_clone = writes.clone();
+        let c_clone = closed.clone();
+
+        let dialer: TransportDialer = Arc::new(move |_ep| {
+            Ok(Arc::new(DuplexMockConn {
+                fail_recv: false,
+                block_recv: true,
+                payload: Vec::new(),
+                recv_calls: Arc::new(AtomicUsize::new(0)),
+                write_calls: w_clone.clone(),
+                closed: c_clone.clone(),
+                recv_entered: e_clone.clone(),
+                close_notify: Arc::new(tokio::sync::Notify::new()),
+            }))
+        });
+
+        let nm = Arc::new(NetworkManager::new(2, 5, 20, 50, 1.0, 0.0).with_dialer(dialer));
+        let mc = nm
+            .connect_with_retry("127.0.0.1".to_string(), "9301".to_string())
+            .await
+            .expect("initial connect");
+
+        let mc_reader = mc.clone();
+        let reader_handle = tokio::spawn(async move { mc_reader.receive(4096).await });
+        entered.notified().await;
+
+        // Concurrent write succeeds while receive is blocked
+        let n = mc.write(b"duplex-ok").await.expect("concurrent write");
+        assert_eq!(n, 9);
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+
+        let start = std::time::Instant::now();
+        mc.close().await;
+        let res = tokio::time::timeout(Duration::from_millis(400), reader_handle)
+            .await
+            .expect("close must interrupt blocked receive")
+            .expect("join ok");
+        assert!(res.is_err());
+        assert!(start.elapsed() < Duration::from_millis(300));
+        assert!(closed.load(Ordering::SeqCst) >= 1);
+        assert!(!mc.is_connected());
+    }
+
+    #[tokio::test]
+    async fn test_reconnect_mode_blocking_vs_background_and_close_cancellation() {
+        // 1. Explicit Blocking with max_retries == -1 waits until recovered
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let a_clone = attempts.clone();
+        let dialer: TransportDialer = Arc::new(move |_ep| {
+            if a_clone.fetch_add(1, Ordering::SeqCst) < 2 {
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "starting",
+                )));
+            }
+            Ok(Arc::new(DuplexMockConn {
+                fail_recv: false,
+                block_recv: false,
+                payload: b"ok".to_vec(),
+                recv_calls: Arc::new(AtomicUsize::new(0)),
+                write_calls: Arc::new(AtomicUsize::new(0)),
+                closed: Arc::new(AtomicUsize::new(0)),
+                recv_entered: Arc::new(tokio::sync::Notify::new()),
+                close_notify: Arc::new(tokio::sync::Notify::new()),
+            }))
+        });
+
+        let nm_blk = Arc::new(
+            NetworkManager::new(-1, 10, 20, 50, 1.0, 0.0)
+                .with_reconnect_mode(ReconnectMode::Blocking)
+                .with_dialer(dialer),
+        );
+        assert_eq!(nm_blk.effective_reconnect_mode(), ReconnectMode::Blocking);
+        let mc_blk = ManagedConnection::new("127.0.0.1".to_string(), "9302".to_string(), nm_blk);
+        let n = mc_blk.write(b"ready").await.expect("blocking write should recover");
+        assert_eq!(n, 5);
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        mc_blk.close().await;
+
+        // 2. Blocking mode cancels immediately on close() during long retry sleep
+        let first_dial = Arc::new(tokio::sync::Notify::new());
+        let fd_clone = first_dial.clone();
+        let offline_dialer: TransportDialer = Arc::new(move |_ep| {
+            fd_clone.notify_one();
+            Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "offline",
+            )))
+        });
+        let nm_cancel = Arc::new(
+            NetworkManager::new(-1, 2000, 2000, 50, 1.0, 0.0)
+                .with_reconnect_mode(ReconnectMode::Blocking)
+                .with_dialer(offline_dialer),
+        );
+        let mc_cancel = ManagedConnection::new("127.0.0.1".to_string(), "9303".to_string(), nm_cancel);
+        let mc_writer = mc_cancel.clone();
+        let writer = tokio::spawn(async move { mc_writer.write(b"cancel").await });
+        first_dial.notified().await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        let c_start = std::time::Instant::now();
+        mc_cancel.close().await;
+        let w_res = tokio::time::timeout(Duration::from_millis(400), writer)
+            .await
+            .expect("close must cancel blocking sleep")
+            .expect("join ok");
+        assert!(w_res.is_err());
+        assert!(c_start.elapsed() < Duration::from_millis(300));
+
+        // 3. Default Background with max_retries == -1 fast-fails write & receive without blocking
+        let bg_dials = Arc::new(AtomicUsize::new(0));
+        let bg_d_clone = bg_dials.clone();
+        let bg_dialer: TransportDialer = Arc::new(move |_ep| {
+            bg_d_clone.fetch_add(1, Ordering::SeqCst);
+            Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "offline",
+            )))
+        });
+        let nm_bg = Arc::new(
+            NetworkManager::new(2, 10, 20, 50, 1.0, 0.0)
+                .with_reconnect_mode(ReconnectMode::Background)
+                .with_dialer(bg_dialer),
+        );
+        assert_eq!(nm_bg.effective_reconnect_mode(), ReconnectMode::Background);
+        let mc_bg = ManagedConnection::new("127.0.0.1".to_string(), "9304".to_string(), nm_bg);
+        let bg_start = std::time::Instant::now();
+        assert!(mc_bg.receive(1024).await.is_err());
+        assert!(bg_start.elapsed() < Duration::from_millis(150));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // 1 immediate dial_once + 2 bounded background retries = 3 total dials
+        assert_eq!(bg_dials.load(Ordering::SeqCst), 3);
+        mc_bg.close().await;
     }
 }

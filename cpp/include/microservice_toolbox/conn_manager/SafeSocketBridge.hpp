@@ -360,11 +360,21 @@ private:
 
 // -----------------------------------------------------------------------------
 
-class SafeSocketHandle {
+class ITransportSocket {
+public:
+    virtual ~ITransportSocket() = default;
+    virtual void send(const std::vector<uint8_t> &data) = 0;
+    virtual std::vector<uint8_t> receive(int max_length = 65535) = 0;
+    virtual void close() = 0;
+};
+
+// -----------------------------------------------------------------------------
+
+class SafeSocketHandle : public ITransportSocket {
 public:
     explicit SafeSocketHandle(int32_t handle) : handle_(handle) {}
 
-    ~SafeSocketHandle() {
+    ~SafeSocketHandle() override {
         close();
     }
 
@@ -379,7 +389,7 @@ public:
         return SafeSocketBridgeLoader::Instance().SendWithOutcome(h, data);
     }
 
-    void send(const std::vector<uint8_t> &data) {
+    void send(const std::vector<uint8_t> &data) override {
         int32_t h = handle_.load(std::memory_order_acquire);
         if (h == -1) {
             throw std::runtime_error("SafeSocket handle is closed");
@@ -387,7 +397,7 @@ public:
         (void)SafeSocketBridgeLoader::Instance().Send(h, data);
     }
 
-    std::vector<uint8_t> receive(int max_length = 65535) {
+    std::vector<uint8_t> receive(int max_length = 65535) override {
         int32_t h = handle_.load(std::memory_order_acquire);
         if (h == -1) {
             throw std::runtime_error("SafeSocket handle is closed");
@@ -395,7 +405,7 @@ public:
         return SafeSocketBridgeLoader::Instance().Receive(h, max_length);
     }
 
-    void close() {
+    void close() override {
         int32_t h = handle_.exchange(-1, std::memory_order_acq_rel);
         if (h != -1) {
             SafeSocketBridgeLoader::Instance().Close(h);

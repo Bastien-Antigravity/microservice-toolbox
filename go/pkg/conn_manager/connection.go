@@ -154,22 +154,52 @@ func (mc *ManagedConnection) currentEndpoint() *Endpoint {
 
 // -----------------------------------------------------------------------------
 
+// invalidateConn atomically removes and closes connPtr if it is still the active socket.
+func (mc *ManagedConnection) invalidateConn(connPtr *io.WriteCloser, cause error) {
+	if connPtr == nil || *connPtr == nil {
+		return
+	}
+	if mc.currentConn.CompareAndSwap(connPtr, nil) {
+		if !mc.isClosing() && mc.nm != nil && mc.nm.Logger != nil {
+			addr := ""
+			if ep := mc.endpoint.Load(); ep != nil {
+				addr = ep.Address
+			}
+			mc.nm.Logger.Logout("ManagedConnection: Session to %s lost (%v)", addr, cause)
+		}
+		_ = (*connPtr).Close()
+	}
+}
+
+func (mc *ManagedConnection) useBackgroundReconnect() bool {
+	return mc.nm != nil && mc.nm.EffectiveReconnectMode() == ReconnectBackground
+}
+
+func (mc *ManagedConnection) recoverConnection() error {
+	if mc.isClosing() {
+		return fmt.Errorf("%w: connection closed", ErrNoConnection)
+	}
+	if mc.useBackgroundReconnect() {
+		if mc.reconnectingBg.Load() {
+			return fmt.Errorf("%w: background reconnect in progress", ErrNoConnection)
+		}
+		if _, dErr := mc.dialOnce(); dErr != nil {
+			mc.triggerBackgroundReconnect()
+			return fmt.Errorf("%w: %v", ErrNoConnection, dErr)
+		}
+		return nil
+	}
+	return mc.reconnect()
+}
+
+// -----------------------------------------------------------------------------
+
 // Write sends data over the connection, lock-free on the hot path.
 func (mc *ManagedConnection) Write(p []byte) (n int, err error) {
 	connPtr := mc.currentConn.Load()
 	if connPtr == nil || *connPtr == nil {
-		if mc.nm != nil && mc.nm.MaxRetries == -1 {
-			if mc.reconnectingBg.Load() {
-				return 0, fmt.Errorf("%w: background reconnect in progress", ErrNoConnection)
-			}
-			if _, dErr := mc.dialOnce(); dErr != nil {
-				mc.triggerBackgroundReconnect()
-				return 0, fmt.Errorf("%w: %v", ErrNoConnection, dErr)
-			}
-		} else {
-			if err := mc.reconnect(); err != nil {
-				return 0, err
-			}
+		if err := mc.recoverConnection(); err != nil {
+			return 0, err
 		}
 		connPtr = mc.currentConn.Load()
 		if connPtr == nil || *connPtr == nil {
@@ -196,18 +226,13 @@ func (mc *ManagedConnection) Write(p []byte) (n int, err error) {
 	}
 
 	// Hot-path recovery (n == 0): atomically clear failed socket, then fast-retry once or schedule background reconnect
-	if mc.nm != nil && mc.nm.Logger != nil {
-		addr := ""
-		if ep := mc.endpoint.Load(); ep != nil {
-			addr = ep.Address
-		}
-		mc.nm.Logger.Logout("ManagedConnection: Session to %s lost during write (%v). Reconnecting...", addr, err)
-	}
-	if mc.currentConn.CompareAndSwap(connPtr, nil) && *connPtr != nil {
-		_ = (*connPtr).Close()
+	mc.invalidateConn(connPtr, err)
+
+	if mc.isClosing() {
+		return 0, fmt.Errorf("%w: connection closed", ErrNoConnection)
 	}
 
-	if mc.nm != nil && mc.nm.MaxRetries == -1 {
+	if mc.useBackgroundReconnect() {
 		if _, dErr := mc.dialOnce(); dErr != nil {
 			mc.triggerBackgroundReconnect()
 			return 0, fmt.Errorf("%w: base write error: %v; fast reconnect error: %v", ErrWriteFailed, err, dErr)
@@ -226,28 +251,53 @@ func (mc *ManagedConnection) Write(p []byte) (n int, err error) {
 }
 
 // Receive reads the next framed message from the active connection without holding
-// any lock that could block concurrent Write() or Close() calls.
+// any lock that could block concurrent Write() or Close() calls. On read failure,
+// the failed socket is atomically invalidated and closed, and the original read
+// error is returned without silently replaying Receive(); the next call reconnects.
 func (mc *ManagedConnection) Receive() ([]byte, error) {
+	if mc.isClosing() {
+		return nil, fmt.Errorf("%w: connection closed", ErrNoConnection)
+	}
+
 	connPtr := mc.currentConn.Load()
 	if connPtr == nil || *connPtr == nil {
-		return nil, ErrNoConnection
-	}
-	raw := *connPtr
-	if sock, ok := raw.(interface{ Receive() ([]byte, error) }); ok {
-		return sock.Receive()
-	}
-	if framed, ok := raw.(interface{ ReadMessage() ([]byte, error) }); ok {
-		return framed.ReadMessage()
-	}
-	if rdr, ok := raw.(io.Reader); ok {
-		buf := make([]byte, 65536)
-		n, err := rdr.Read(buf)
-		if err != nil {
+		if err := mc.recoverConnection(); err != nil {
 			return nil, err
 		}
-		return buf[:n], nil
+		connPtr = mc.currentConn.Load()
+		if connPtr == nil || *connPtr == nil {
+			return nil, ErrNoConnection
+		}
 	}
-	return nil, errors.New("ManagedConnection: underlying transport does not support Receive")
+
+	raw := *connPtr
+	var (
+		data []byte
+		err  error
+	)
+	if sock, ok := raw.(interface{ Receive() ([]byte, error) }); ok {
+		data, err = sock.Receive()
+	} else if framed, ok := raw.(interface{ ReadMessage() ([]byte, error) }); ok {
+		data, err = framed.ReadMessage()
+	} else if rdr, ok := raw.(io.Reader); ok {
+		buf := make([]byte, 65536)
+		var n int
+		n, err = rdr.Read(buf)
+		if err == nil {
+			data = buf[:n]
+		}
+	} else {
+		return nil, errors.New("ManagedConnection: underlying transport does not support Receive")
+	}
+
+	if err != nil {
+		mc.invalidateConn(connPtr, err)
+		if mc.isClosing() {
+			return nil, fmt.Errorf("%w: %v", ErrNoConnection, err)
+		}
+		return nil, err
+	}
+	return data, nil
 }
 
 func (mc *ManagedConnection) isClosing() bool {
@@ -347,9 +397,13 @@ func (mc *ManagedConnection) triggerBackgroundReconnect() {
 		return
 	}
 	if mc.reconnectingBg.CompareAndSwap(false, true) {
+		limit := -1
+		if mc.nm != nil {
+			limit = mc.nm.MaxRetries
+		}
 		go func() {
 			defer mc.reconnectingBg.Store(false)
-			_ = mc.reconnectWithLimit(-1)
+			_ = mc.reconnectWithLimit(limit)
 		}()
 	}
 }

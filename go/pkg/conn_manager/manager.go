@@ -46,6 +46,21 @@ const (
 	ModeIndefinite
 )
 
+// ReconnectMode defines how operational I/O (Write/Receive) recovers when disconnected.
+type ReconnectMode int
+
+const (
+	// Unset zero value preserves backwards compatibility:
+	// MaxRetries == -1 -> ReconnectBackground; MaxRetries >= 0 -> ReconnectBlocking.
+	_ ReconnectMode = iota
+	// ReconnectBackground attempts one immediate dial and schedules asynchronous
+	// background recovery while returning an error immediately to the caller.
+	ReconnectBackground
+	// ReconnectBlocking blocks the caller with backoff/jitter until reconnected,
+	// MaxRetries is exhausted, or Close() cancels recovery.
+	ReconnectBlocking
+)
+
 // -----------------------------------------------------------------------------
 // NetworkManager handles reliable connection establishment with retries.
 type NetworkManager struct {
@@ -61,6 +76,9 @@ type NetworkManager struct {
 	Backoff float64
 	// Jitter is the amount of randomness (0.0 to 1.0) added to the delay.
 	Jitter float64
+	// ReconnectMode controls operational Write/Receive recovery behavior (Background vs Blocking).
+	// When unset (zero value), MaxRetries == -1 defaults to ReconnectBackground and MaxRetries >= 0 defaults to ReconnectBlocking.
+	ReconnectMode ReconnectMode
 
 	// OnError is an optional hook for fine-grained error reporting and retry logic.
 	OnError OnErrorHandler
@@ -121,6 +139,31 @@ func (nm *NetworkManager) WithPolicy(maxRetries int, baseDelayMs, maxDelayMs, co
 	nm.Backoff = backoff
 	nm.Jitter = jitter
 	return nm
+}
+
+// WithReconnectMode explicitly selects ReconnectBackground or ReconnectBlocking
+// for operational Write/Receive recovery regardless of MaxRetries.
+func (nm *NetworkManager) WithReconnectMode(mode ReconnectMode) *NetworkManager {
+	if mode == ReconnectBackground || mode == ReconnectBlocking {
+		nm.ReconnectMode = mode
+	}
+	return nm
+}
+
+// EffectiveReconnectMode returns the active recovery behavior: explicit ReconnectMode
+// if configured, otherwise ReconnectBackground for infinite retries (-1) and
+// ReconnectBlocking for finite retries (>= 0).
+func (nm *NetworkManager) EffectiveReconnectMode() ReconnectMode {
+	if nm == nil {
+		return ReconnectBlocking
+	}
+	if nm.ReconnectMode == ReconnectBackground || nm.ReconnectMode == ReconnectBlocking {
+		return nm.ReconnectMode
+	}
+	if nm.MaxRetries == -1 {
+		return ReconnectBackground
+	}
+	return ReconnectBlocking
 }
 
 // NewNetworkManagerWithPolicy creates a manager with explicit retry policies (durations in milliseconds).

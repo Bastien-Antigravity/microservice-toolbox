@@ -14,9 +14,10 @@
 
 #include <chrono>
 #include <cmath>
-#include <random>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <random>
 #include <string>
 #include <thread>
 #include "../utils/Logger.hpp"
@@ -28,6 +29,7 @@ class AppConfig;
 namespace conn_manager {
 
 class ManagedConnection; // Forward declaration
+class ITransportSocket;  // Forward declaration
 
 struct Endpoint {
     std::string ip;
@@ -62,6 +64,13 @@ enum class ConnectionMode {
     Indefinite
 };
 
+enum class ReconnectMode {
+    Background = 0,
+    Blocking = 1
+};
+
+using TransportDialer = std::function<std::shared_ptr<ITransportSocket>(const Endpoint&)>;
+
 /**
  * NetworkManager handles reliable connection establishment policy with retries.
  * Implements backoff and jitter.
@@ -77,6 +86,8 @@ public:
     OnErrorHandler on_error;
     std::shared_ptr<utils::Logger> logger;
     std::shared_ptr<config::AppConfig> app_config;
+    std::optional<ReconnectMode> reconnect_mode;
+    TransportDialer dialer;
 
     NetworkManager(int max_retries, int base_delay_ms, int max_delay_ms, int connect_timeout_ms, double backoff, double jitter, std::shared_ptr<utils::Logger> logger = nullptr, std::shared_ptr<config::AppConfig> app_config = nullptr)
         : max_retries(max_retries),
@@ -87,7 +98,26 @@ public:
           jitter(jitter),
           on_error(nullptr),
           logger(utils::EnsureSafeLogger(logger)),
-          app_config(std::move(app_config)) {}
+          app_config(std::move(app_config)),
+          reconnect_mode(std::nullopt),
+          dialer(nullptr) {}
+
+    std::shared_ptr<NetworkManager> WithReconnectMode(ReconnectMode mode) {
+        reconnect_mode = mode;
+        return shared_from_this();
+    }
+
+    std::shared_ptr<NetworkManager> WithDialer(TransportDialer custom_dialer) {
+        dialer = std::move(custom_dialer);
+        return shared_from_this();
+    }
+
+    ReconnectMode EffectiveReconnectMode() const {
+        if (reconnect_mode.has_value()) {
+            return *reconnect_mode;
+        }
+        return (max_retries == -1) ? ReconnectMode::Background : ReconnectMode::Blocking;
+    }
 
     std::chrono::milliseconds GetNextDelay(int attempt) {
         double delay = base_delay.count() * std::pow(backoff, attempt);

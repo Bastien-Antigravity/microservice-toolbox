@@ -95,16 +95,20 @@ Measured on `darwin/amd64` (`Intel(R) Core(TM) i5-7360U CPU @ 2.30GHz`, Go `GOWO
 
 | Benchmark | Package | Latency (`ns/op`) | Memory (`B/op`) | Allocations (`allocs/op`) |
 | :--- | :--- | ---: | ---: | ---: |
-| `BenchmarkUnaryClientInterceptor_Disabled` | `go/pkg/wiretap` | `1.342 ns/op` | `0 B/op` | `0 allocs/op` |
-| `BenchmarkManagedConnectionWrite_AtomicFastPath` | `go/pkg/conn_manager` | `8.739 ns/op` | `0 B/op` | `0 allocs/op` |
-| `BenchmarkWireTapRecordEvent_Disabled` | `go/pkg/wiretap` | `17.31 ns/op` | `0 B/op` | `0 allocs/op` |
-| `BenchmarkWireTapRecordEvent_EnabledFastPath` | `go/pkg/wiretap` | `625.6 ns/op` | `0 B/op` | `0 allocs/op` |
-| `BenchmarkSanitizePayloadSummary_FastPathClean` | `go/pkg/wiretap` | `1,942 ns/op` | `0 B/op` | `0 allocs/op` |
-| `BenchmarkSanitizePayloadSummary_SecretRedaction` | `go/pkg/wiretap` | `17,739 ns/op` | `1,141 B/op` | `19 allocs/op` |
+| `BenchmarkUnaryClientInterceptor_Disabled` | `go/pkg/wiretap` | `2.194 ns/op` | `0 B/op` | `0 allocs/op` |
+| `BenchmarkManagedConnectionWrite_AtomicFastPath` | `go/pkg/conn_manager` | `6.656 ns/op` | `0 B/op` | `0 allocs/op` |
+| `BenchmarkWireTapRecordEvent_Disabled` | `go/pkg/wiretap` | `6.811 ns/op` | `0 B/op` | `0 allocs/op` |
+| `BenchmarkWireTapRecordEvent_EnabledFastPath` | `go/pkg/wiretap` | `479.3 ns/op` | `0 B/op` | `0 allocs/op` |
+| `BenchmarkSanitizePayloadSummary_FastPathClean` | `go/pkg/wiretap` | `868.2 ns/op` | `0 B/op` | `0 allocs/op` |
+| `BenchmarkBinSerializer_Marshal` (MsgPack) | `go/pkg/serializers` | `1,306 ns/op` | `496 B/op` | `4 allocs/op` |
+| `BenchmarkBinSerializer_Unmarshal` (MsgPack) | `go/pkg/serializers` | `1,571 ns/op` | `96 B/op` | `5 allocs/op` |
+| `BenchmarkJSONSerializer_Marshal` | `go/pkg/serializers` | `2,022 ns/op` | `272 B/op` | `2 allocs/op` |
+| `BenchmarkJSONSerializer_Unmarshal` | `go/pkg/serializers` | `3,782 ns/op` | `0 B/op` | `0 allocs/op` |
+| `BenchmarkSanitizePayloadSummary_SecretRedaction` | `go/pkg/wiretap` | `17,012 ns/op` | `1,142 B/op` | `19 allocs/op` |
 
 Reproduce anytime via:
 ```bash
-GOWORK=off go test -bench=. -benchmem -run=^$ ./go/pkg/wiretap ./go/pkg/conn_manager
+GOWORK=off go test -bench=. -benchmem -run=^$ ./go/pkg/serializers ./go/pkg/conn_manager ./go/pkg/wiretap
 ```
 
 ---
