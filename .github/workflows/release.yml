@@ -146,6 +146,9 @@ jobs:
           if [ "${{ matrix.os }}" != "windows-latest" ]; then
             GOWORK=off go test -race -count=1 ./go/...
           else
+            choco install protoc --no-progress -y
+            export PATH="/c/ProgramData/chocolatey/bin:${PATH}"
+            protoc --version
             GOWORK=off go test -count=1 ./go/...
             python -m pip install --upgrade pip pytest ruff
             python -m pip install -e "./python[all,ecosystem]"
