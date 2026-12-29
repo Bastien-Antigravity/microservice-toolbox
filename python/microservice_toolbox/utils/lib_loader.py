@@ -152,15 +152,19 @@ def resolve_library_path(lib_name: str, env_var: typeOptional[str] = None) -> ty
     ]
 
     if hasattr(sysPrefix, "lower") and sysPrefix != sysBasePrefix:
-        venv_sp = pathPath(sysPrefix) / "lib" / f"python{sysVersionInfo.major}.{sysVersionInfo.minor}" / "site-packages"
-        if venv_sp.exists():
-            candidate_paths.extend([
-                venv_sp / "unilog" / filename,
-                venv_sp / "distconf" / filename,
-                venv_sp / "safesocket" / filename,
-                venv_sp / "notif" / filename,
-                venv_sp / filename,
-            ])
+        venv_sps = [
+            pathPath(sysPrefix) / "lib" / f"python{sysVersionInfo.major}.{sysVersionInfo.minor}" / "site-packages",
+            pathPath(sysPrefix) / "Lib" / "site-packages",
+        ]
+        for venv_sp in venv_sps:
+            if venv_sp.exists():
+                candidate_paths.extend([
+                    venv_sp / "unilog" / filename,
+                    venv_sp / "distconf" / filename,
+                    venv_sp / "safesocket" / filename,
+                    venv_sp / "notif" / filename,
+                    venv_sp / filename,
+                ])
 
     candidate_paths.extend([
         pathPath.home() / ".bastien" / "lib" / filename,
@@ -277,6 +281,22 @@ def _try_autobuild_library(lib_name: str) -> typeOptional[str]:
 # -----------------------------------------------------------------------------------------------
 
 _distconf_handle: typeOptional[ctypesCDLL] = None
+_dll_dir_handles: typeList[typeAny] = []
+
+
+def _register_windows_dll_dir(lib_path: str) -> None:
+    """Registers a DLL's parent directory with Python 3.8+ Windows DLL search rules."""
+    if sysPlatform != "win32":
+        return
+    os_mod = sysModules.get("os")
+    add_dll_dir = getattr(os_mod, "add_dll_directory", None) if os_mod is not None else None
+    if add_dll_dir is None:
+        return
+    dll_dir = str(pathPath(lib_path).resolve().parent)
+    try:
+        _dll_dir_handles.append(add_dll_dir(dll_dir))
+    except OSError as exc:
+        sysStderr.write(f"lib_loader : add_dll_directory({dll_dir}) warning: {exc}\n")
 
 
 def _bind_distconf_signatures(handle: ctypesCDLL) -> None:
@@ -379,6 +399,7 @@ def load_libdistconf() -> typeOptional[ctypesCDLL]:
         return None
 
     try:
+        _register_windows_dll_dir(lib_path)
         handle = ctypesCDLL(lib_path)
         _bind_distconf_signatures(handle)
         _distconf_handle = handle
@@ -411,6 +432,7 @@ def load_libnotif() -> typeOptional[ctypesCDLL]:
         return None
 
     try:
+        _register_windows_dll_dir(lib_path)
         handle = ctypesCDLL(lib_path)
 
         handle.Notif_Send.argtypes = [ctypesCCharP, ctypesCCharP, ctypesCCharP, ctypesCCharP, ctypesCCharP]

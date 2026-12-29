@@ -109,6 +109,9 @@ public:
         }
 
         const char *home = std::getenv("HOME");
+        if (!home || !*home) {
+            home = std::getenv("USERPROFILE");
+        }
 #if defined(__APPLE__)
         const std::string libName = "libsafesocket.dylib";
 #elif defined(_WIN32)

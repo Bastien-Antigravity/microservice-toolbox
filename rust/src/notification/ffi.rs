@@ -39,30 +39,58 @@ static LIB: OnceLock<Option<NotifLib>> = OnceLock::new();
 
 pub fn get_lib() -> Option<&'static NotifLib> {
     LIB.get_or_init(|| {
-        let lib_path = std::env::var("LIBNOTIF_PATH")
-            .unwrap_or_else(|_| {
-                let paths = [
-                    "../../notif-server/notif/libnotif/libnotif.dylib",
-                    "../../notif-server/notif/libnotif/libnotif.so",
-                    "../notif-server/notif/libnotif/libnotif.dylib",
-                    "../notif-server/notif/libnotif/libnotif.so",
-                    "notif-server/notif/libnotif/libnotif.dylib",
-                    "notif-server/notif/libnotif/libnotif.so",
-                    "/usr/local/lib/libnotif.dylib",
-                    "/usr/local/lib/libnotif.so",
-                    "./libnotif.dylib",
-                    "./libnotif.so",
-                ];
-                for p in paths {
-                    if std::path::Path::new(p).exists() {
-                        return p.to_string();
+        let lib_names = if cfg!(target_os = "macos") {
+            ["libnotif.dylib", "libnotif.so", "libnotif.dll"]
+        } else if cfg!(target_os = "windows") {
+            ["libnotif.dll", "libnotif.so", "libnotif.dylib"]
+        } else {
+            ["libnotif.so", "libnotif.dylib", "libnotif.dll"]
+        };
+
+        let mut lib_path: Option<String> = None;
+        if let Ok(explicit) = std::env::var("LIBNOTIF_PATH") {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() && std::path::Path::new(trimmed).exists() {
+                lib_path = Some(trimmed.to_string());
+            }
+        }
+
+        if lib_path.is_none()
+            && let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"))
+        {
+            let home_lib = std::path::Path::new(&home).join(".bastien").join("lib");
+            for name in lib_names {
+                let cand = home_lib.join(name);
+                if cand.exists() {
+                    lib_path = Some(cand.to_string_lossy().into_owned());
+                    break;
+                }
+            }
+        }
+
+        if lib_path.is_none() {
+            let rel_dirs = [
+                "/usr/local/lib",
+                "../../notif-server/notif/libnotif",
+                "../notif-server/notif/libnotif",
+                "notif-server/notif/libnotif",
+                ".",
+            ];
+            'outer: for dir in rel_dirs {
+                for name in lib_names {
+                    let cand = std::path::Path::new(dir).join(name);
+                    if cand.exists() {
+                        lib_path = Some(cand.to_string_lossy().into_owned());
+                        break 'outer;
                     }
                 }
-                "../../notif-server/notif/libnotif/libnotif.dylib".to_string()
-            });
+            }
+        }
+
+        let resolved = lib_path?;
 
         unsafe {
-            let lib = Library::new(lib_path).ok()?;
+            let lib = Library::new(resolved).ok()?;
             Some(NotifLib {
                 notif_send: std::mem::transmute(lib.get::<extern "C" fn(*const c_char, *const c_char, *const c_char, *const c_char, *const c_char) -> c_int>(b"Notif_Send").ok()?),
                 notif_send_with_timeout: std::mem::transmute(lib.get::<extern "C" fn(*const c_char, *const c_char, *const c_char, *const c_char, *const c_char, c_double) -> c_int>(b"Notif_SendWithTimeout").ok()?),

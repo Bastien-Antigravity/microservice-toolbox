@@ -597,6 +597,9 @@ private:
       candidates.push_back("./public.pem");
     }
     const char *home = std::getenv("HOME");
+    if (!home || !*home) {
+      home = std::getenv("USERPROFILE");
+    }
     if (home && std::string(home).size() > 0) {
       candidates.push_back(std::string(home) + "/.bastien/keys/public.pem");
     }

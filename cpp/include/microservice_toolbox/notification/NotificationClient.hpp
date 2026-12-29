@@ -77,17 +77,31 @@ public:
       candidates.push_back(envPath);
     }
 
+    const char *home = std::getenv("HOME");
+    if (!home || !*home) {
+      home = std::getenv("USERPROFILE");
+    }
+
 #if defined(__APPLE__)
+    if (home && *home) {
+      candidates.push_back(std::string(home) + "/.bastien/lib/libnotif.dylib");
+    }
     candidates.push_back("../../notif-server/notif/libnotif/libnotif.dylib");
     candidates.push_back("../notif-server/notif/libnotif/libnotif.dylib");
     candidates.push_back("notif-server/notif/libnotif/libnotif.dylib");
     candidates.push_back("/usr/local/lib/libnotif.dylib");
     candidates.push_back("lib/libnotif.dylib");
 #elif defined(_WIN32)
+    if (home && *home) {
+      candidates.push_back(std::string(home) + "/.bastien/lib/libnotif.dll");
+    }
     candidates.push_back("libnotif.dll");
     candidates.push_back("../../notif-server/notif/libnotif/libnotif.dll");
     candidates.push_back("../notif-server/notif/libnotif/libnotif.dll");
 #else
+    if (home && *home) {
+      candidates.push_back(std::string(home) + "/.bastien/lib/libnotif.so");
+    }
     candidates.push_back("../../notif-server/notif/libnotif/libnotif.so");
     candidates.push_back("../notif-server/notif/libnotif/libnotif.so");
     candidates.push_back("notif-server/notif/libnotif/libnotif.so");

@@ -1,10 +1,11 @@
 # [FLEET-ARCHITECT] Fleet Polyglot Release
-# Sync-ID: 2026-12-29-TOOLBOX-003
+# Sync-ID: 2026-12-29-TOOLBOX-004
 name: Fleet Release
 
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
 
 env:
   GOPRIVATE: 'github.com/Bastien-Antigravity/*'
@@ -33,17 +34,23 @@ jobs:
             echo "ERROR: VERSION.txt is empty!" >&2
             exit 1
           fi
-          EXPECTED_TAG="v${VERSION}"
-          if [ "${GITHUB_REF_NAME}" != "${EXPECTED_TAG}" ]; then
-            echo "ERROR: Release tag '${GITHUB_REF_NAME}' does not match VERSION.txt ('${VERSION}', expected '${EXPECTED_TAG}')" >&2
-            exit 1
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            EXPECTED_TAG="v${VERSION}"
+            if [ "${GITHUB_REF_NAME}" != "${EXPECTED_TAG}" ]; then
+              echo "ERROR: Release tag '${GITHUB_REF_NAME}' does not match VERSION.txt ('${VERSION}', expected '${EXPECTED_TAG}')" >&2
+              exit 1
+            fi
           fi
           if [ -f rust/Cargo.toml ] && ! grep -Eq "^version[[:space:]]*=[[:space:]]*\"${VERSION}\"" rust/Cargo.toml; then
             echo "ERROR: rust/Cargo.toml version does not match VERSION.txt (${VERSION})" >&2
             exit 1
           fi
+          if [ -f python/pyproject.toml ] && ! grep -Eq "^version[[:space:]]*=[[:space:]]*\"${VERSION}\"" python/pyproject.toml; then
+            echo "ERROR: python/pyproject.toml version does not match VERSION.txt (${VERSION})" >&2
+            exit 1
+          fi
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "Release version verified: $VERSION (tag: $GITHUB_REF_NAME)"
+          echo "Release version verified: $VERSION (event: $GITHUB_EVENT_NAME, ref: $GITHUB_REF_NAME)"
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -56,7 +63,6 @@ jobs:
           python-version: '3.12'
 
       - name: Set up Rust
-        if: matrix.os != 'windows-latest'
         uses: actions-rust-lang/setup-rust-toolchain@v1
 
       - name: Configure Private Go Module Auth
@@ -69,14 +75,25 @@ jobs:
           fi
 
       - name: Build Pinned Native FFI Libraries (fleet-ffi.lock)
-        if: matrix.os != 'windows-latest'
         shell: bash
         run: |
           mkdir -p "$HOME/.bastien/lib"
           EXT="so"
+          EXTRA_CGO_LDFLAGS=""
           if [ "${{ matrix.os }}" = "macos-latest" ]; then
             EXT="dylib"
             echo "DYLD_LIBRARY_PATH=$HOME/.bastien/lib:${DYLD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          elif [ "${{ matrix.os }}" = "windows-latest" ]; then
+            EXT="dll"
+            export PATH="/c/msys64/mingw64/bin:${PATH}"
+            echo "C:\\msys64\\mingw64\\bin" >> "$GITHUB_PATH"
+            WIN_LIB_DIR=$(cygpath -w "$HOME/.bastien/lib")
+            WIN_LIB_DIR_M=$(cygpath -m "$HOME/.bastien/lib")
+            echo "${WIN_LIB_DIR}" >> "$GITHUB_PATH"
+            echo "LIBDISTCONF_PATH=${WIN_LIB_DIR_M}/libdistconf.dll" >> "$GITHUB_ENV"
+            echo "LIBUNILOG_PATH=${WIN_LIB_DIR_M}/libunilog.dll" >> "$GITHUB_ENV"
+            echo "LIBSAFESOCKET_PATH=${WIN_LIB_DIR_M}/libsafesocket.dll" >> "$GITHUB_ENV"
+            EXTRA_CGO_LDFLAGS="-static-libgcc -static-libstdc++ -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic"
           else
             echo "LD_LIBRARY_PATH=$HOME/.bastien/lib:${LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
           fi
@@ -96,7 +113,11 @@ jobs:
                 cd "$tmpdir"
                 GOWORK=off go mod download
                 GOWORK=off go mod verify
-                GOWORK=off CGO_ENABLED=1 go build -buildmode=c-shared -o "$HOME/.bastien/lib/${base}.${EXT}" "$pkg"
+                if [ "${{ matrix.os }}" = "windows-latest" ]; then
+                  GOWORK=off CGO_ENABLED=1 CC=gcc CGO_LDFLAGS="${EXTRA_CGO_LDFLAGS}" go build -buildmode=c-shared -o "$HOME/.bastien/lib/${base}.${EXT}" "$pkg"
+                else
+                  GOWORK=off CGO_ENABLED=1 go build -buildmode=c-shared -o "$HOME/.bastien/lib/${base}.${EXT}" "$pkg"
+                fi
               )
               rm -rf "$tmpdir"
             }
@@ -109,31 +130,35 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
-          if [ ! -f python/pyproject.toml ]; then
-            echo "ERROR: python/pyproject.toml is missing" >&2
-            exit 1
-          fi
-          if ! grep -Eq "^version[[:space:]]*=[[:space:]]*\"${VERSION}\"" python/pyproject.toml; then
-            echo "ERROR: python/pyproject.toml version does not match VERSION.txt (${VERSION})" >&2
-            exit 1
-          fi
           echo "--- Packaging Python SDK v${VERSION} in python/ ---"
           cd python
           python -m pip install --upgrade pip build setuptools wheel
           python -m build --wheel
 
-      - name: Verify Release Suite (Full Polyglot on Linux/macOS; Partial Go + Core Python on Windows)
+      - name: Verify Release Suite (Full 4-Language Polyglot on Linux, macOS & Windows)
         shell: bash
         run: |
           GOWORK=off go vet ./go/...
           if [ "${{ matrix.os }}" != "windows-latest" ]; then
             GOWORK=off go test -race -count=1 ./go/...
           else
-            echo "::notice::Windows release validation is PARTIAL: verifies Go SDK (without -race) and pure-Python core tests; native POSIX CGO FFI bridges (Rust/C++/Python FFI) are validated on Linux/macOS."
             GOWORK=off go test -count=1 ./go/...
-            python -m pip install --upgrade pip pytest
-            python -m pip install -e "./python[serialization]"
-            python -m pytest -v python/tests/test_version.py python/tests/test_connectivity.py python/tests/test_ensure_safe_logger.py python/tests/test_serializers.py
+            python -m pip install --upgrade pip pytest ruff
+            python -m pip install -e "./python[all,ecosystem]"
+            ruff check --select F811,F821 python/
+            python -m pytest -v python/tests
+            cargo check --manifest-path rust/Cargo.toml --all-targets --locked
+            cargo test --manifest-path rust/Cargo.toml --locked
+            cargo check --manifest-path rust/Cargo.toml --all-targets --features full --locked
+            cargo test --manifest-path rust/Cargo.toml --features full --locked
+            if command -v ninja >/dev/null 2>&1; then
+              CMAKE_GEN="Ninja"
+            else
+              CMAKE_GEN="MSYS Makefiles"
+            fi
+            cmake -S cpp -B cpp/build -G "${CMAKE_GEN}" -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release
+            cmake --build cpp/build --parallel
+            ctest --test-dir cpp/build --output-on-failure
           fi
           if [ "${{ matrix.os }}" = "ubuntu-latest" ]; then
             sudo apt-get update && sudo apt-get install -y protobuf-compiler libprotobuf-dev

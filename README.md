@@ -125,7 +125,7 @@ Rather than blindly porting every utility into every language, `microservice-too
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **Linux (`ubuntu-latest`)** | ✅ (`-race`) | ✅ (wheel + full `pytest` + `ruff`) | ✅ (default + `full` + `unilog`) | ✅ (CMake/CTest 7/7) | ✅ Full (`make build-lib` + `integration/run_tests.sh`) |
 | **macOS (`macos-latest`)** | ✅ (`-race`) | ⚠️ (local dev; CI runs Linux wheel) | ✅ (default + `full` + `unilog`) | ✅ (CMake/CTest 7/7) | ✅ Full (`.dylib` FFI staging) |
-| **Windows (`windows-latest`)** | ✅ (`go vet` + `go test`, no `-race`) | ⚠️ Partial (pure-Python core tests) | ❌ Not CI-verified | ❌ Not CI-verified | ❌ Partial support (VBA/DLL bridge only; POSIX FFI validated on Linux/macOS) |
+| **Windows (`windows-latest`)** | ✅ (`go vet` + `go test`) | ✅ (full `[all,ecosystem]` `pytest` + `ruff`) | ✅ (default + `full`) | ✅ (MinGW CMake/CTest 7/7) | ✅ Full (MinGW static-runtime `.dll` FFI staging) |
 
 ---
 

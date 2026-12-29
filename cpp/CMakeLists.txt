@@ -41,6 +41,9 @@ target_include_directories(microservice_toolbox INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>
 )
+if(WIN32)
+    target_link_libraries(microservice_toolbox INTERFACE ws2_32)
+endif()
 
 # -----------------------------------------------------------------------------
 # Optional libdistconf Shared Library Discovery
@@ -67,6 +70,9 @@ if(NOT MICROSERVICE_TOOLBOX_DISTCONF_LIB)
         "/usr/local/lib"
         "${CMAKE_CURRENT_SOURCE_DIR}/../../distributed-config/distconf/libdistconf"
     )
+    if(DEFINED ENV{USERPROFILE} AND NOT "$ENV{USERPROFILE}" STREQUAL "")
+        list(PREPEND _DISTCONF_SEARCH_PATHS "$ENV{USERPROFILE}/.bastien/lib")
+    endif()
     if(DEFINED ENV{HOME} AND NOT "$ENV{HOME}" STREQUAL "")
         list(PREPEND _DISTCONF_SEARCH_PATHS "$ENV{HOME}/.bastien/lib")
     endif()
@@ -77,6 +83,13 @@ if(NOT MICROSERVICE_TOOLBOX_DISTCONF_LIB)
     )
     if(_FOUND_DISTCONF_LIB)
         set(MICROSERVICE_TOOLBOX_DISTCONF_LIB "${_FOUND_DISTCONF_LIB}")
+    elseif(WIN32)
+        foreach(_cand_dir IN LISTS _DISTCONF_SEARCH_PATHS)
+            if(EXISTS "${_cand_dir}/libdistconf.dll")
+                set(MICROSERVICE_TOOLBOX_DISTCONF_LIB "${_cand_dir}/libdistconf.dll")
+                break()
+            endif()
+        endforeach()
     endif()
 endif()
 

@@ -14,6 +14,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <mutex>
@@ -21,6 +22,14 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+static inline int setenv(const char *name, const char *value, int) {
+    return _putenv_s(name, value ? value : "");
+}
+static inline int unsetenv(const char *name) {
+    return _putenv_s(name, "");
+}
+#endif
 
 #include "../include/microservice_toolbox/connectivity/Resolver.hpp"
 #include "../include/microservice_toolbox/lifecycle/LifecycleManager.hpp"
@@ -404,7 +413,7 @@ void test_conn_manager_reload() {
 
 void test_conn_manager_app_config_binding() {
     std::cout << "Testing ConnManager AppConfig attachment..." << std::endl;
-    const std::string tmp_yaml = "/tmp/mtb_cpp_test_modules_standalone.yaml";
+    const std::string tmp_yaml = (std::filesystem::temp_directory_path() / "mtb_cpp_test_modules_standalone.yaml").string();
     {
         std::ofstream out(tmp_yaml);
         out << "common:\n  name: cpp-modules-test\n  public_ip: 127.0.0.1\ncapabilities:\n  log_server:\n    ip: 127.0.0.1\n    port: '19020'\n";

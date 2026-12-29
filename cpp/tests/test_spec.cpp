@@ -15,12 +15,19 @@
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
 #ifdef _WIN32
 #include <process.h>
 #define MT_TEST_GETPID() _getpid()
+static inline int setenv(const char *name, const char *value, int) {
+    return _putenv_s(name, value ? value : "");
+}
+static inline int unsetenv(const char *name) {
+    return _putenv_s(name, "");
+}
 #else
 #include <unistd.h>
 #define MT_TEST_GETPID() getpid()
@@ -118,7 +125,7 @@ void test_build_spec_from_config() {
     assert(enriched.dataStructure["version"].is_string());
 
     // Brain ID resolution from BRAIN_ID env var using isolated temp config override
-    const std::string brainCfgPath = "/tmp/mt_cpp_spec_brain_" + std::to_string(MT_TEST_GETPID()) + ".yaml";
+    const std::string brainCfgPath = (std::filesystem::temp_directory_path() / ("mt_cpp_spec_brain_" + std::to_string(MT_TEST_GETPID()) + ".yaml")).string();
     {
         std::ofstream ofs(brainCfgPath);
         ofs << "common:\n  name: spec-brain-test\n"
@@ -376,7 +383,7 @@ int main() {
     std::cout << "  Running C++ Spec Unit Tests" << std::endl;
     std::cout << "=======================================" << std::endl;
 
-    g_defaultSpecCfgPath = "/tmp/mt_cpp_spec_test_" + std::to_string(MT_TEST_GETPID()) + ".yaml";
+    g_defaultSpecCfgPath = (std::filesystem::temp_directory_path() / ("mt_cpp_spec_test_" + std::to_string(MT_TEST_GETPID()) + ".yaml")).string();
     {
         std::ofstream ofs(g_defaultSpecCfgPath);
         ofs << "common:\n  name: spec-unit-test\n  public_ip: '127.0.0.2'\n"
