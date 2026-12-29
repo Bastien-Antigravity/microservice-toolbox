@@ -9,12 +9,15 @@
 // - None (Unit Test Suite).
 // -----------------------------------------------------------------------------
 
+#include <atomic>
 #include <cassert>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -429,6 +432,199 @@ void test_conn_manager_app_config_binding() {
     std::cout << "  Passed (ConnManager AppConfig attachment verified)." << std::endl;
 }
 
+class MockDuplexSocket : public conn_manager::ITransportSocket {
+public:
+    std::function<void(const std::vector<uint8_t>&)> on_send;
+    std::function<std::vector<uint8_t>(int)> on_receive;
+    std::atomic<bool> closed{false};
+    std::atomic<int> send_calls{0};
+    std::atomic<int> recv_calls{0};
+    std::mutex cv_mu;
+    std::condition_variable close_cv;
+
+    void send(const std::vector<uint8_t>& data) override {
+        send_calls.fetch_add(1);
+        if (closed.load()) throw std::runtime_error("mock socket closed");
+        if (on_send) on_send(data);
+    }
+
+    std::vector<uint8_t> receive(int max_length = 65535) override {
+        recv_calls.fetch_add(1);
+        if (closed.load()) throw std::runtime_error("mock socket closed");
+        if (on_receive) return on_receive(max_length);
+        return {'o', 'k'};
+    }
+
+    void close() override {
+        closed.store(true);
+        {
+            std::lock_guard<std::mutex> lk(cv_mu);
+        }
+        close_cv.notify_all();
+    }
+};
+
+void test_conn_manager_receive_invalidation_and_reconnect_modes() {
+    std::cout << "Testing ConnManager Receive invalidation, concurrent I/O, Close & ReconnectMode..." << std::endl;
+
+    // 1. Remote disconnect during Receive invalidates socket without silent retry; next call reconnects
+    auto nm = std::make_shared<conn_manager::NetworkManager>(3, 5, 20, 50, 1.0, 0.0, nullptr);
+    auto sock1 = std::make_shared<MockDuplexSocket>();
+    sock1->on_receive = [](int) -> std::vector<uint8_t> {
+        throw std::runtime_error("peer EOF");
+    };
+    auto sock2 = std::make_shared<MockDuplexSocket>();
+    sock2->on_receive = [](int) -> std::vector<uint8_t> {
+        return {'r', 'e', 'c', 'o', 'v', 'e', 'r', 'e', 'd'};
+    };
+    std::atomic<int> dials{0};
+    nm->WithDialer([&](const conn_manager::Endpoint&) -> std::shared_ptr<conn_manager::ITransportSocket> {
+        return (dials.fetch_add(1) == 0) ? sock1 : sock2;
+    });
+
+    auto mc = nm->ConnectBlocking("127.0.0.1", "9200", "", "tcp");
+    assert(mc->IsConnected());
+    bool got_eof = false;
+    try {
+        (void)mc->Receive();
+    } catch (const std::runtime_error& e) {
+        got_eof = std::string(e.what()).find("peer EOF") != std::string::npos;
+    }
+    assert(got_eof);
+    assert(sock1->closed.load());
+    assert(!mc->IsConnected());
+    assert(dials.load() == 1);
+
+    auto recovered_bytes = mc->Receive();
+    assert(std::string(recovered_bytes.begin(), recovered_bytes.end()) == "recovered");
+    assert(dials.load() == 2);
+    assert(sock1->recv_calls.load() == 1);
+    mc->Close();
+
+    // Send & Receive after Close must throw (no silent drop / empty return)
+    bool send_threw_closed = false;
+    try { mc->Send({'a'}); } catch (const std::exception&) { send_threw_closed = true; }
+    assert(send_threw_closed);
+    bool recv_threw_closed = false;
+    try { (void)mc->Receive(); } catch (const std::exception&) { recv_threw_closed = true; }
+    assert(recv_threw_closed);
+
+    // 2. Concurrent Receive + Send and Close() interrupting blocked Receive()
+    auto nm_dup = std::make_shared<conn_manager::NetworkManager>(2, 5, 20, 50, 1.0, 0.0, nullptr);
+    auto blocking_sock = std::make_shared<MockDuplexSocket>();
+    std::atomic<bool> recv_entered{false};
+    std::vector<uint8_t> sent_payload;
+    blocking_sock->on_send = [&](const std::vector<uint8_t>& d) { sent_payload = d; };
+    blocking_sock->on_receive = [&](int) -> std::vector<uint8_t> {
+        recv_entered.store(true);
+        std::unique_lock<std::mutex> lk(blocking_sock->cv_mu);
+        blocking_sock->close_cv.wait_for(lk, std::chrono::seconds(2), [&]() { return blocking_sock->closed.load(); });
+        throw std::runtime_error("socket closed");
+    };
+    nm_dup->WithDialer([&](const conn_manager::Endpoint&) { return blocking_sock; });
+    auto mc_dup = nm_dup->ConnectBlocking("127.0.0.1", "9201", "", "tcp");
+
+    std::atomic<bool> recv_threw{false};
+    std::thread reader([&]() {
+        try {
+            (void)mc_dup->Receive();
+        } catch (const std::exception&) {
+            recv_threw.store(true);
+        }
+    });
+    while (!recv_entered.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    mc_dup->Send({'o', 'k'});
+    assert(sent_payload.size() == 2);
+
+    auto close_start = std::chrono::steady_clock::now();
+    mc_dup->Close();
+    reader.join();
+    auto close_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - close_start).count();
+    assert(recv_threw.load());
+    assert(close_ms < 300);
+    assert(blocking_sock->closed.load());
+
+    // 3. ReconnectMode::Background (default when max_retries == -1) fast-fails & recovers in background
+    auto nm_bg = std::make_shared<conn_manager::NetworkManager>(-1, 10, 20, 50, 1.0, 0.0, nullptr);
+    assert(nm_bg->EffectiveReconnectMode() == conn_manager::ReconnectMode::Background);
+    std::atomic<bool> peer_online{false};
+    auto bg_sock = std::make_shared<MockDuplexSocket>();
+    nm_bg->WithDialer([&](const conn_manager::Endpoint&) -> std::shared_ptr<conn_manager::ITransportSocket> {
+        if (!peer_online.load()) throw std::runtime_error("peer offline");
+        return bg_sock;
+    });
+    auto mc_bg = nm_bg->ConnectNonBlocking("127.0.0.1", "9202", "", "tcp");
+    auto bg_start = std::chrono::steady_clock::now();
+    bool bg_fast_failed = false;
+    try {
+        mc_bg->Send({'h', 'i'});
+    } catch (const std::exception&) {
+        bg_fast_failed = true;
+    }
+    auto bg_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - bg_start).count();
+    assert(bg_fast_failed && bg_ms < 200);
+
+    peer_online.store(true);
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (!mc_bg->IsConnected() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(mc_bg->IsConnected());
+    mc_bg->Send({'h', 'i'});
+    assert(bg_sock->send_calls.load() == 1);
+    mc_bg->Close();
+
+    // 4. Explicit ReconnectMode::Blocking with max_retries == -1 waits until recovered & cancels on Close()
+    auto nm_blk = std::make_shared<conn_manager::NetworkManager>(-1, 10, 20, 50, 1.0, 0.0, nullptr);
+    nm_blk->WithReconnectMode(conn_manager::ReconnectMode::Blocking);
+    assert(nm_blk->EffectiveReconnectMode() == conn_manager::ReconnectMode::Blocking);
+    std::atomic<int> blk_dials{0};
+    auto blk_sock = std::make_shared<MockDuplexSocket>();
+    nm_blk->WithDialer([&](const conn_manager::Endpoint&) -> std::shared_ptr<conn_manager::ITransportSocket> {
+        if (blk_dials.fetch_add(1) < 2) throw std::runtime_error("booting");
+        return blk_sock;
+    });
+    conn_manager::ManagedConnection mc_blk("127.0.0.1", "9203", "", "tcp", nm_blk);
+    mc_blk.Send({'g', 'o'});
+    assert(blk_dials.load() == 3);
+    assert(blk_sock->send_calls.load() == 1);
+    mc_blk.Close();
+
+    // Blocking cancellation via Close() during long retry sleep
+    auto nm_cancel = std::make_shared<conn_manager::NetworkManager>(-1, 2000, 2000, 50, 1.0, 0.0, nullptr);
+    nm_cancel->WithReconnectMode(conn_manager::ReconnectMode::Blocking);
+    std::atomic<bool> first_dial_seen{false};
+    nm_cancel->WithDialer([&](const conn_manager::Endpoint&) -> std::shared_ptr<conn_manager::ITransportSocket> {
+        first_dial_seen.store(true);
+        throw std::runtime_error("offline");
+    });
+    auto mc_cancel = std::make_shared<conn_manager::ManagedConnection>("127.0.0.1", "9204", "", "tcp", nm_cancel);
+    std::atomic<bool> cancel_threw{false};
+    std::thread writer([&]() {
+        try {
+            mc_cancel->Send({'x'});
+        } catch (const std::exception&) {
+            cancel_threw.store(true);
+        }
+    });
+    while (!first_dial_seen.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    auto c_start = std::chrono::steady_clock::now();
+    mc_cancel->Close();
+    writer.join();
+    auto c_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - c_start).count();
+    assert(cancel_threw.load() && c_ms < 300);
+
+    std::cout << "  Passed (Receive invalidation, concurrent I/O, Close & ReconnectMode verified)." << std::endl;
+}
+
 int main() {
     try {
         test_connectivity_resolver();
@@ -441,6 +637,7 @@ int main() {
         test_mission_trace();
         test_conn_manager_reload();
         test_conn_manager_app_config_binding();
+        test_conn_manager_receive_invalidation_and_reconnect_modes();
 
         std::cout << "\n=======================================" << std::endl;
         std::cout << "  All C++ Modules Tests Passed!" << std::endl;

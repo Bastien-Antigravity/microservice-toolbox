@@ -6,7 +6,7 @@ require (
 	capnproto.org/go/capnp/v3 v3.1.0-alpha.2
 	github.com/Bastien-Antigravity/distributed-config v0.0.2-0.20261227133433-bd2eb0ba5d58
 	github.com/Bastien-Antigravity/safe-socket v0.0.2-0.20261227131424-9f1a5e69a41a
-	github.com/Bastien-Antigravity/universal-logger v0.0.2-0.20261228174600-b28f20c9a9c7
+	github.com/Bastien-Antigravity/universal-logger v0.0.2-0.20261228181325-4de7c9850d91
 	github.com/nats-io/nats.go v1.52.0
 	github.com/spf13/pflag v1.0.10
 	github.com/stretchr/testify v1.11.1

@@ -7,9 +7,11 @@ from .errors import (
     NoConnectionError,
     WriteFailedError,
 )
-from .manager import NetworkManager, new_network_manager
+from .manager import ConnectionMode, NetworkManager, ReconnectMode, new_network_manager
 
 __all__ = [
+    "ConnectionMode",
+    "ReconnectMode",
     "NetworkManager",
     "new_network_manager",
     "ManagedConnection",

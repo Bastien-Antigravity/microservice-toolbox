@@ -79,7 +79,8 @@ Switchable, low-overhead real-time inter-service connection and segregated chann
 - **Zero-Touch Mesh Integration & HTTPS Reporting**: Automatically initialized by `BootstrapService` (Go) and `init_microservice` (Python), or configured via `ConfigureFromConfig` / `configure_from_config` in C++ and Rust, streaming `EdgeReport` snapshots to `web-interface` (`/api/v1/system/wiretap/ingest`) with optional M2M Bearer authentication and HTTPS support across Go (`net/http`), Python (`urllib`), Rust (`rustls`), and C++ (optional `libcurl`).
 
 ### 8. Authoritative `SafeSocket` Connection Manager & Cooperative Lifecycle (`conn_manager`, `lifecycle`)
-- **Unified `SafeSocket` Transport & 3-State Write Outcome (`SafeSocket_SendEx`)**: Go, Python, Rust (`safesock_ffi.rs`), and C++ (`SafeSocketBridge.hpp`) all default to the authoritative `SafeSocket` framed TCP/mTLS transport (with `LocalTLSConfig` propagation, post-jitter backoff clamped `<= max_delay`, and 3-state write classification: `OK`, `NOT_SENT` safe inline reconnect/retry, and `DELIVERY_UNKNOWN` closing the socket with **zero automatic replay**).
+- **Unified `SafeSocket` Transport, 3-State Write Safety & Receive Invalidation**: Go, Python, Rust (`safesock_ffi.rs`), and C++ (`SafeSocketBridge.hpp`) all default to the authoritative `SafeSocket` framed TCP/mTLS transport (`LocalTLSConfig` propagation, post-jitter backoff clamped `<= max_delay`, 3-state write classification: `OK`, `NOT_SENT`, and `DELIVERY_UNKNOWN` with zero automatic replay). On `Receive()` failure, all 4 SDKs atomically invalidate and close the broken socket, emit `LOGOUT` + WireTap `-1`, and return/raise the original read error without silently replaying `Receive()` (the next call reconnects cleanly).
+- **Two Explicit `ReconnectMode` Behaviors (`BACKGROUND` vs `BLOCKING`)**: Operational I/O (`Write`/`Send`/`Receive`) supports `ReconnectBackground` (default when `max_retries = -1`: 1 immediate dial attempt + deduplicated background recovery, returning error immediately) and `ReconnectBlocking` (default for finite `max_retries >= 0` or explicit opt-in via `WithReconnectMode`: blocks with backoff/jitter until recovered, `max_retries` is exhausted, or `Close()` cancels immediately).
 - **Cooperative `LifecycleManager` Shutdown**: Standardized `10s` per-hook timeout, idempotent `ExecuteCleanups()`, post-shutdown hook rejection, and native cancellation tokens (`TryRegisterContext` in Go, `register_with_cancel` in Python/Rust, `RegisterWithCancel` in C++17).
 
 ### 9. Shared Behavioral Specifications (`specs/`) & Modular Packaging
@@ -112,12 +113,19 @@ Switchable, low-overhead real-time inter-service connection and segregated chann
 
 ---
 
-## Polyglot Parity Rules
-To ensure the ecosystem remains unified, all contributions to this toolbox must follow these rules:
-1. **The Mirroring Mandate**: New features added to the Go (Reference) implementation must be ported to Python, Rust, and C++ in the same PR/cycle.
-2. **Behavioral Identity**: Logic and error handling must be identical across all languages.
-3. **Semantic Naming**: Use language-appropriate casing (`PascalCase` for Go, `snake_case` for Python/Rust), but the semantic name must be identical (e.g., `GetListenAddr` vs `get_listen_addr`).
-4. **Integration Validation**: All changes must pass the `integration/run_tests.sh` matrix.
+## Polyglot Support Tiers (`specs/ownership.yaml`)
+Rather than blindly porting every utility into every language, `microservice-toolbox` maintains three explicit support levels anchored in [`specs/ownership.yaml`](specs/ownership.yaml) and [`specs/test-vectors/`](specs/test-vectors/):
+1. **Core (Mandatory 4-Language Parity — Go, Python, Rust, C++17)**: `AppConfig` (`ConfigMode`, `Lookup`, `DecryptSecret`, `GetVersion`), 11-level non-owning `Logger`, `conn_manager` (`SafeSocket`, 3-state writes, `Receive()` invalidation, `ReconnectMode`), `connectivity.Resolver`, `lifecycle`, `wiretap`, `spec`/`contracts`, and `trace`. Validated continuously by `specs/test-vectors/*.json` and strict `integration/run_tests.sh`.
+2. **Optional Extensions (Consumer-Driven Only)**: Implemented only where real ecosystem consumers exist (e.g., `messaging` NATS connector in Go/Python/Rust; `teleremote` gRPC client in Go/Python/Rust; `extract_fastapi_operations` in Python; `ExtractProtoDescriptorOperations` in Go). Do not port optional extensions without an active consumer.
+3. **Legacy / Bridge Integrations (Explicitly Scoped — C11 & VBA)**: Pure C11 `contracts.h` (ABI contract JSON serialization) and Excel/Office VBA (`AppConfig.cls`, `NotificationClient.cls` bridging `libdistconf`/`libnotif` DLLs) with explicitly documented boundaries.
+
+## Release Platform Validation Matrix
+
+| Platform | Go SDK | Python SDK | Rust Crate | C11 / C++17 | Native FFI (`fleet-ffi.lock`) & Strict Integration |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Linux (`ubuntu-latest`)** | ✅ (`-race`) | ✅ (wheel + full `pytest` + `ruff`) | ✅ (default + `full` + `unilog`) | ✅ (CMake/CTest 7/7) | ✅ Full (`make build-lib` + `integration/run_tests.sh`) |
+| **macOS (`macos-latest`)** | ✅ (`-race`) | ⚠️ (local dev; CI runs Linux wheel) | ✅ (default + `full` + `unilog`) | ✅ (CMake/CTest 7/7) | ✅ Full (`.dylib` FFI staging) |
+| **Windows (`windows-latest`)** | ✅ (`go vet` + `go test`, no `-race`) | ⚠️ Partial (pure-Python core tests) | ❌ Not CI-verified | ❌ Not CI-verified | ❌ Partial support (VBA/DLL bridge only; POSIX FFI validated on Linux/macOS) |
 
 ---
 
@@ -182,16 +190,19 @@ This repository uses a comprehensive, cross-language test suite to ensure archit
 - **C++ (Authoritative CMake + CTest — 7/7 suites)**: `cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release && cmake --build cpp/build --parallel && ctest --test-dir cpp/build --output-on-failure`
 
 ### Integration Tests
-Cross-language serialization compatibility (`32/32` Go/Python/Rust/C++ × JSON/MsgPack) and live 4-language `SafeSocket` + WireTap transport echo (`4/4` Go/Python/Rust/C++17) are validated via:
+Cross-language serialization compatibility (`32/32` Go/Python/Rust/C++ × JSON/MsgPack), 4-language YAML `${VAR:default}` expansion parity (`4/4`), and live 4-language `SafeSocket` + WireTap transport echo (`4/4` Go/Python/Rust/C++17) are validated via:
 ```bash
-./integration/run_tests.sh
-REQUIRE_SAFESOCKET=true ./integration/transport_echo_test.sh
+make build-lib
+make test-integration
+# Equivalent strict command executed automatically by centralized Fleet CI:
+CI=true STRICT_INTEGRATION=true REQUIRE_SAFESOCKET=true GOWORK=off bash ./integration/run_tests.sh
 ```
 
 ### CI/CD
-All pull requests and pushes to `main` or `develop` are automatically validated via GitHub Actions in `.github/workflows/ci.yml`. This includes:
-- Parallel Test & Linting for Go, Python, Rust, and C++ (delegated to centralized `master-ci.yml@develop`).
-- Execution of the cross-language integration suite.
+All pull requests and pushes to `main` or `develop` are automatically validated via GitHub Actions in `.github/workflows/ci.yml` delegating to centralized `master-ci.yml@develop`. This includes:
+- Dedicated `Verify Go Toolchain & Manifest Policy` preflight (separated from application tests).
+- Parallel unit & conformance test legs for Go, Python, Rust, and C++.
+- Mandatory `Polyglot Integration Matrix` job executing strict `integration/run_tests.sh` across all 4 languages.
 
 ## Security Best Practices
 Services using this toolbox should NOT publish internal ports in `docker-compose.yaml`. Inter-service discovery is handled via the internal `teleremote_network` using service names.

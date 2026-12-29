@@ -58,6 +58,18 @@ class ConnectionMode(enumIntEnum):
 # -----------------------------------------------------------------------------------------------
 
 
+class ReconnectMode(enumIntEnum):
+    """
+    Defines how operational I/O (write/receive) recovers when disconnected.
+    """
+
+    BACKGROUND = 0
+    BLOCKING = 1
+
+
+# -----------------------------------------------------------------------------------------------
+
+
 class NetworkManager:
     """
     NetworkManager handles reliable connection establishment with retries.
@@ -78,6 +90,7 @@ class NetworkManager:
         on_error: typeOptional[OnErrorHandler] = None,
         logger: typeOptional[Logger] = None,
         app_config: typeOptional[typeAny] = None,
+        reconnect_mode: typeOptional[ReconnectMode] = None,
     ):
         self.max_retries = max_retries
         self.base_delay = base_delay_ms / 1000.0
@@ -88,6 +101,22 @@ class NetworkManager:
         self.on_error = on_error
         self.logger = ensure_safe_logger(logger)
         self.app_config = app_config
+        self.reconnect_mode = reconnect_mode
+
+    # -----------------------------------------------------------------------------------------------
+
+    def with_reconnect_mode(self, mode: ReconnectMode) -> "NetworkManager":
+        """Explicitly sets operational write/receive recovery mode (BACKGROUND or BLOCKING)."""
+        self.reconnect_mode = mode
+        return self
+
+    # -----------------------------------------------------------------------------------------------
+
+    def effective_reconnect_mode(self) -> ReconnectMode:
+        """Returns configured reconnect_mode, defaulting max_retries == -1 to BACKGROUND and >= 0 to BLOCKING."""
+        if self.reconnect_mode is not None:
+            return self.reconnect_mode
+        return ReconnectMode.BACKGROUND if self.max_retries == -1 else ReconnectMode.BLOCKING
 
     # -----------------------------------------------------------------------------------------------
 
@@ -354,6 +383,7 @@ def new_network_manager(
     backoff: float = 2.0,
     jitter: float = 0.2,
     on_error: typeOptional[OnErrorHandler] = None,
+    reconnect_mode: typeOptional[ReconnectMode] = None,
 ) -> NetworkManager:
     """
     Creates a resilient NetworkManager combining AppConfig and Logger in one function with pointers.
@@ -372,6 +402,7 @@ def new_network_manager(
         on_error=on_error,
         logger=actual_logger,
         app_config=app_config,
+        reconnect_mode=reconnect_mode,
     )
 
 

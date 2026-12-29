@@ -16,7 +16,7 @@
 // -----------------------------------------------------------------------------
 
 use crate::conn_manager::errors::Error;
-use crate::conn_manager::manager::NetworkManager;
+use crate::conn_manager::manager::{NetworkManager, ReconnectMode};
 use crate::conn_manager::safesock_ffi::{
     SafeSocketClientHandle, WriteStatus, normalize_transport_profile,
 };
@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio::time::sleep;
 
 //-----------------------------------------------------------------------------------------------
@@ -119,6 +119,7 @@ pub struct RawTcpTransportConn {
     reader: Mutex<Option<OwnedReadHalf>>,
     writer: Mutex<Option<OwnedWriteHalf>>,
     closed: AtomicBool,
+    close_notify: Notify,
 }
 
 impl RawTcpTransportConn {
@@ -128,6 +129,7 @@ impl RawTcpTransportConn {
             reader: Mutex::new(Some(r)),
             writer: Mutex::new(Some(w)),
             closed: AtomicBool::new(false),
+            close_notify: Notify::new(),
         }
     }
 }
@@ -187,7 +189,20 @@ impl TransportConn for RawTcpTransportConn {
                 return Err(Error::NoConnection("Raw TCP stream is closed".to_string()));
             };
             let mut buf = vec![0u8; max_length];
-            let n = reader.read(&mut buf).await.map_err(Error::Io)?;
+            let n = tokio::select! {
+                biased;
+                _ = self.close_notify.notified() => {
+                    *guard = None;
+                    return Err(Error::NoConnection("Raw TCP stream closed".to_string()));
+                }
+                res = reader.read(&mut buf) => res.map_err(Error::Io)?,
+            };
+            if n == 0 {
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "peer closed TCP connection",
+                )));
+            }
             buf.truncate(n);
             Ok(buf)
         })
@@ -195,6 +210,7 @@ impl TransportConn for RawTcpTransportConn {
 
     fn close_conn(&self) {
         self.closed.store(true, Ordering::Release);
+        self.close_notify.notify_waiters();
         if let Ok(mut w) = self.writer.try_lock() {
             *w = None;
         }
@@ -253,6 +269,7 @@ pub struct ManagedConnection {
     pub capability: Option<String>,
     current_conn: Arc<RwLock<Option<Arc<dyn TransportConn>>>>,
     closed: Arc<AtomicBool>,
+    close_notify: Arc<Notify>,
     dial_mu: Arc<Mutex<()>>,
     reconnecting: Arc<Mutex<()>>,
     write_mu: Arc<Mutex<()>>,
@@ -275,6 +292,7 @@ impl ManagedConnection {
             capability: None,
             current_conn: Arc::new(RwLock::new(None)),
             closed: Arc::new(AtomicBool::new(false)),
+            close_notify: Arc::new(Notify::new()),
             dial_mu: Arc::new(Mutex::new(())),
             reconnecting: Arc::new(Mutex::new(())),
             write_mu: Arc::new(Mutex::new(())),
@@ -445,6 +463,13 @@ impl ManagedConnection {
         };
         if let Some(old) = removed {
             self.emit_disconnect_telemetry(&old);
+            if !self.closed.load(Ordering::Acquire) {
+                let ep = self.endpoint.read().unwrap().clone();
+                self.nm.logger.logout(&format!(
+                    "ManagedConnection: Session to {} lost",
+                    ep.address
+                ));
+            }
             old.close_conn();
         }
     }
@@ -497,8 +522,9 @@ impl ManagedConnection {
             .is_ok()
         {
             let mc_clone = self.clone();
+            let limit = self.nm.max_retries;
             tokio::spawn(async move {
-                let _ = mc_clone.reconnect_with_limit(-1).await;
+                let _ = mc_clone.reconnect_with_limit(limit).await;
                 mc_clone.reconnecting_bg.store(false, Ordering::Release);
             });
         }
@@ -508,7 +534,7 @@ impl ManagedConnection {
         if let Some(conn) = self.load_conn() {
             return Ok(conn);
         }
-        if self.nm.max_retries == -1 {
+        if self.nm.effective_reconnect_mode() == ReconnectMode::Background {
             if self.reconnecting_bg.load(Ordering::Acquire) {
                 return Err(Error::NoConnection(
                     "ManagedConnection: background reconnect in progress".to_string(),
@@ -566,7 +592,7 @@ impl ManagedConnection {
                 ));
                 self.invalidate_conn(&conn);
 
-                if self.nm.max_retries == -1 {
+                if self.nm.effective_reconnect_mode() == ReconnectMode::Background {
                     if let Err(dial_err) = self.dial_once().await {
                         self.trigger_background_reconnect();
                         return Err(Error::WriteFailed(format!(
@@ -713,7 +739,13 @@ impl ManagedConnection {
                     self.log_reconnect_failure(attempt, &ep.address, &e, delay);
                     last_error = Some(e);
 
-                    sleep(delay).await;
+                    tokio::select! {
+                        biased;
+                        _ = self.close_notify.notified() => {
+                            return Err(Error::NoConnection("ManagedConnection closed during retry sleep".to_string()));
+                        }
+                        _ = sleep(delay) => {}
+                    }
                     i += 1;
                 }
             }
@@ -732,6 +764,7 @@ impl ManagedConnection {
 
     pub async fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        self.close_notify.notify_waiters();
         let old = self.current_conn.write().unwrap().take();
         if let Some(c) = old {
             self.emit_disconnect_telemetry(&c);

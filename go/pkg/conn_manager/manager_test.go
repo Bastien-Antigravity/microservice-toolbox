@@ -689,3 +689,264 @@ func TestManagedConnection_InfiniteRetriesWriteDoesNotBlockCallerAndRecoversInBa
 		t.Fatalf("expected 'after-recovery' delivered cleanly, got %v", healthyConn.writes)
 	}
 }
+
+// -----------------------------------------------------------------------------
+
+type duplexMockConn struct {
+	id         int
+	recvFn     func() ([]byte, error)
+	writeFn    func([]byte) (int, error)
+	closed     atomic.Bool
+	closeCh    chan struct{}
+	closeOnce  sync.Once
+	recvCalls  atomic.Int32
+	writeCalls atomic.Int32
+}
+
+func newDuplexMockConn(id int, recvFn func() ([]byte, error), writeFn func([]byte) (int, error)) *duplexMockConn {
+	return &duplexMockConn{
+		id:      id,
+		recvFn:  recvFn,
+		writeFn: writeFn,
+		closeCh: make(chan struct{}),
+	}
+}
+
+func (d *duplexMockConn) Receive() ([]byte, error) {
+	d.recvCalls.Add(1)
+	if d.closed.Load() {
+		return nil, io.ErrClosedPipe
+	}
+	if d.recvFn != nil {
+		return d.recvFn()
+	}
+	return []byte("ok"), nil
+}
+
+func (d *duplexMockConn) Write(p []byte) (int, error) {
+	d.writeCalls.Add(1)
+	if d.closed.Load() {
+		return 0, io.ErrClosedPipe
+	}
+	if d.writeFn != nil {
+		return d.writeFn(p)
+	}
+	return len(p), nil
+}
+
+func (d *duplexMockConn) Close() error {
+	d.closed.Store(true)
+	d.closeOnce.Do(func() { close(d.closeCh) })
+	return nil
+}
+
+func TestManagedConnection_ReceiveFailureInvalidatesAndReconnectsWithoutStaleReuse(t *testing.T) {
+	nm := NewNetworkManagerWithPolicy(3, 5, 20, 50, 1.0, 0.0)
+
+	var dialCount atomic.Int32
+	var conn1, conn2 *duplexMockConn
+
+	conn1 = newDuplexMockConn(1, func() ([]byte, error) {
+		return nil, io.EOF
+	}, nil)
+	conn2 = newDuplexMockConn(2, func() ([]byte, error) {
+		return []byte("recovered-frame"), nil
+	}, nil)
+
+	nm.Dialer = func(ep *Endpoint) (io.WriteCloser, error) {
+		if dialCount.Add(1) == 1 {
+			return conn1, nil
+		}
+		return conn2, nil
+	}
+
+	ep := NewEndpoint("127.0.0.1", "9100", "", "tcp")
+	mc, err := nm.ConnectWithRetryEndpoint(ep)
+	if err != nil {
+		t.Fatalf("initial connect failed: %v", err)
+	}
+	defer func() { _ = mc.Close() }()
+
+	// First Receive fails with remote EOF: must return original error (no silent retry),
+	// close conn1, and clear currentConn so conn1 is never reused.
+	if _, rErr := mc.Receive(); !errors.Is(rErr, io.EOF) {
+		t.Fatalf("expected original io.EOF error from Receive, got %v", rErr)
+	}
+	if !conn1.closed.Load() {
+		t.Fatal("expected failed socket conn1 to be closed on Receive error")
+	}
+	if mc.currentConn.Load() != nil {
+		t.Fatal("expected currentConn to be invalidated to nil after Receive error")
+	}
+	if dialCount.Load() != 1 {
+		t.Fatalf("expected Receive failure NOT to silently reconnect inline, got %d dials", dialCount.Load())
+	}
+
+	// Next Receive reconnects onto conn2 and reads cleanly without touching conn1 again.
+	data, rErr2 := mc.Receive()
+	if rErr2 != nil {
+		t.Fatalf("expected subsequent Receive to reconnect cleanly, got %v", rErr2)
+	}
+	if string(data) != "recovered-frame" {
+		t.Fatalf("expected 'recovered-frame', got %q", string(data))
+	}
+	if dialCount.Load() != 2 {
+		t.Fatalf("expected exactly 2 dials total, got %d", dialCount.Load())
+	}
+	if conn1.recvCalls.Load() != 1 {
+		t.Fatalf("stale socket conn1 must not be reused, got %d recv calls", conn1.recvCalls.Load())
+	}
+}
+
+func TestManagedConnection_ConcurrentReceiveWriteAndCloseInterruptsBlockedReceive(t *testing.T) {
+	nm := NewNetworkManagerWithPolicy(2, 5, 20, 50, 1.0, 0.0)
+
+	recvEntered := make(chan struct{})
+	var conn *duplexMockConn
+	conn = newDuplexMockConn(1, func() ([]byte, error) {
+		select {
+		case <-recvEntered:
+		default:
+			close(recvEntered)
+		}
+		<-conn.closeCh
+		return nil, io.ErrClosedPipe
+	}, func(p []byte) (int, error) {
+		return len(p), nil
+	})
+
+	nm.Dialer = func(ep *Endpoint) (io.WriteCloser, error) {
+		return conn, nil
+	}
+
+	ep := NewEndpoint("127.0.0.1", "9101", "", "tcp")
+	mc, err := nm.ConnectWithRetryEndpoint(ep)
+	if err != nil {
+		t.Fatalf("initial connect failed: %v", err)
+	}
+
+	recvDone := make(chan error, 1)
+	go func() {
+		_, rErr := mc.Receive()
+		recvDone <- rErr
+	}()
+
+	// Wait until Receive is blocked inside underlying transport
+	<-recvEntered
+
+	// Concurrent Write must proceed without being blocked by Receive
+	if n, wErr := mc.Write([]byte("concurrent-write")); wErr != nil || n != len("concurrent-write") {
+		t.Fatalf("concurrent Write during blocked Receive failed: n=%d err=%v", n, wErr)
+	}
+
+	// Close() must immediately interrupt the blocked Receive()
+	start := time.Now()
+	if cErr := mc.Close(); cErr != nil {
+		t.Fatalf("Close failed: %v", cErr)
+	}
+
+	select {
+	case rErr := <-recvDone:
+		if !errors.Is(rErr, ErrNoConnection) {
+			t.Fatalf("expected ErrNoConnection after Close during blocked Receive, got %v", rErr)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Close() did not interrupt blocked Receive() within 500ms")
+	}
+	if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+		t.Fatalf("Close() during blocked Receive took too long: %v", elapsed)
+	}
+	if !conn.closed.Load() || mc.currentConn.Load() != nil {
+		t.Fatal("expected underlying socket closed and currentConn nil after Close()")
+	}
+}
+
+func TestManagedConnection_ReconnectModeBlockingVsBackgroundAndCloseCancellation(t *testing.T) {
+	// 1. Explicit ReconnectBlocking with MaxRetries == -1 blocks until peer comes online
+	nmBlocking := NewNetworkManager(nil, nil).WithReconnectMode(ReconnectBlocking)
+	nmBlocking.MaxRetries = -1
+	nmBlocking.BaseDelay = 10 * time.Millisecond
+	nmBlocking.MaxDelay = 20 * time.Millisecond
+	nmBlocking.Jitter = 0.0
+
+	if nmBlocking.EffectiveReconnectMode() != ReconnectBlocking {
+		t.Fatalf("expected ReconnectBlocking, got %v", nmBlocking.EffectiveReconnectMode())
+	}
+
+	var attempts atomic.Int32
+	recovered := &syncRecordingWriteCloser{}
+	nmBlocking.Dialer = func(ep *Endpoint) (io.WriteCloser, error) {
+		if attempts.Add(1) < 3 {
+			return nil, errors.New("still starting")
+		}
+		return recovered, nil
+	}
+
+	mc := NewManagedConnection(nmBlocking, NewEndpoint("127.0.0.1", "9102", "", "tcp"))
+	defer func() { _ = mc.Close() }()
+
+	if n, err := mc.Write([]byte("after-blocking-wait")); err != nil || n != len("after-blocking-wait") {
+		t.Fatalf("expected blocking Write to succeed after 3 attempts, got n=%d err=%v", n, err)
+	}
+	if attempts.Load() != 3 {
+		t.Fatalf("expected exactly 3 dial attempts under ReconnectBlocking, got %d", attempts.Load())
+	}
+
+	// 2. Explicit ReconnectBlocking with MaxRetries == -1 respects Close() cancellation during retry sleep
+	nmCancel := NewNetworkManager(nil, nil).WithReconnectMode(ReconnectBlocking)
+	nmCancel.MaxRetries = -1
+	nmCancel.BaseDelay = 2 * time.Second
+	nmCancel.MaxDelay = 2 * time.Second
+	nmCancel.Jitter = 0.0
+	firstDialDone := make(chan struct{})
+	nmCancel.Dialer = func(ep *Endpoint) (io.WriteCloser, error) {
+		select {
+		case <-firstDialDone:
+		default:
+			close(firstDialDone)
+		}
+		return nil, errors.New("offline")
+	}
+
+	mcCancel := NewManagedConnection(nmCancel, NewEndpoint("127.0.0.1", "9103", "", "tcp"))
+	writeDone := make(chan error, 1)
+	go func() {
+		_, wErr := mcCancel.Write([]byte("cancel-me"))
+		writeDone <- wErr
+	}()
+	<-firstDialDone
+	time.Sleep(15 * time.Millisecond)
+
+	cancelStart := time.Now()
+	_ = mcCancel.Close()
+	select {
+	case wErr := <-writeDone:
+		if wErr == nil {
+			t.Fatal("expected Write to fail when cancelled by Close()")
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("ReconnectBlocking Write did not abort promptly on Close()")
+	}
+	if time.Since(cancelStart) > 300*time.Millisecond {
+		t.Fatalf("Close() cancellation took too long: %v", time.Since(cancelStart))
+	}
+
+	// 3. Explicit ReconnectBackground with finite MaxRetries bounds background retries
+	nmBgFinite := NewNetworkManagerWithPolicy(2, 10, 20, 50, 1.0, 0.0).WithReconnectMode(ReconnectBackground)
+	var bgDials atomic.Int32
+	nmBgFinite.Dialer = func(ep *Endpoint) (io.WriteCloser, error) {
+		bgDials.Add(1)
+		return nil, errors.New("offline")
+	}
+	mcBg := NewManagedConnection(nmBgFinite, NewEndpoint("127.0.0.1", "9104", "", "tcp"))
+	defer func() { _ = mcBg.Close() }()
+
+	if _, err := mcBg.Write([]byte("bg-fast-fail")); !errors.Is(err, ErrNoConnection) {
+		t.Fatalf("expected ErrNoConnection under ReconnectBackground, got %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	// 1 fast dialOnce + 2 background retries == 3 total dials
+	if got := bgDials.Load(); got != 3 {
+		t.Fatalf("expected 1 fast dial + 2 finite background retries = 3 dials, got %d", got)
+	}
+}

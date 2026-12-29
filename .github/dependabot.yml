@@ -1,5 +1,5 @@
 # [FLEET-ARCHITECT] Standardized Polyglot Dependabot
-# Sync-ID: 2026-12-24-GLOBAL-002
+# Sync-ID: 2026-12-29-TOOLBOX-003
 version: 2
 updates:
   - package-ecosystem: "gomod"
@@ -10,6 +10,11 @@ updates:
       - dependency-name: "go"
       - dependency-name: "toolchain"
       - dependency-name: "github.com/Bastien-Antigravity/*"
+      # Upstream minor releases below require go >= 1.26.0, conflicting with the centralized 1.25.8 fleet toolchain baseline
+      - dependency-name: "google.golang.org/grpc"
+        versions: [">= 1.82.0"]
+      - dependency-name: "github.com/nats-io/nats.go"
+        versions: [">= 1.53.0"]
 
   - package-ecosystem: "pip"
     directory: "/python"

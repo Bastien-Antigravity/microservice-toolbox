@@ -30,8 +30,8 @@ make test
 GOWORK=off go vet ./go/...
 GOWORK=off go test -race -count=1 ./go/...
 
-# Reproducible hot-path benchmarks
-GOWORK=off go test -bench=. -benchmem -run=^$ ./go/pkg/wiretap ./go/pkg/conn_manager
+# Reproducible hot-path benchmarks (serialization, conn_manager, wiretap)
+GOWORK=off go test -bench=. -benchmem -run=^$ ./go/pkg/serializers ./go/pkg/conn_manager ./go/pkg/wiretap
 ```
 
 ### Python (`pytest` + `ruff`)
@@ -74,14 +74,19 @@ Executes all 7 targets:
 
 ## 2. Polyglot Integration Matrices (`integration/`)
 
-Requires staged native FFI libraries in `~/.bastien/lib` (`make build-lib`):
+Requires pinned native FFI libraries in `~/.bastien/lib` verified by `.stamp` (`make build-lib`, aligned with `fleet-ffi.lock` and Go toolchain version):
 ```bash
-# 32/32 Go <-> Python <-> Rust <-> C++ JSON & MessagePack roundtrip + YAML expansion parity
-bash integration/run_tests.sh
+# Runs all 3 phases strictly across Go, Python, Rust, and C++17 (also enforced in centralized Fleet CI):
+#   Phase 1: 32/32 JSON & MessagePack serialization matrix
+#   Phase 2: 4/4 YAML ${VAR:default} expansion parity (integration/run_expansion_test.sh)
+#   Phase 3: 4/4 live SafeSocket framed TCP echo + WireTap telemetry (integration/transport_echo_test.sh)
+make test-integration
 
-# 4/4 live SafeSocket framed TCP echo + WireTap SAFESOCKET telemetry across Go, Python, Rust, C++17
-REQUIRE_SAFESOCKET=true bash integration/transport_echo_test.sh
+# Equivalent direct invocation:
+CI=true STRICT_INTEGRATION=true REQUIRE_SAFESOCKET=true GOWORK=off bash ./integration/run_tests.sh
 ```
+
+> **Platform Validation Boundary**: Full polyglot + native FFI verification runs on Linux (`ubuntu-latest`) and macOS (`macos-latest`). Windows (`windows-latest`) release verification is **partial** (Go SDK without `-race` + pure-Python core tests; native POSIX CGO bridges are not verified on Windows).
 
 ---
 

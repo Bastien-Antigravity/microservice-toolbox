@@ -24,12 +24,13 @@ The suite validates cross-language parity across three layers:
 - **Signal**: Strategy generated signals.
 
 ## Running the Matrix
-Ensure all language environments are set up and the Go shared libraries (`libdistconf`, `libsafesocket`) are compiled:
+Ensure all 4 language toolchains are available and stage pinned CGO shared libraries (`libdistconf`, `libunilog`, `libsafesocket`) with `.stamp` verification:
 
 ```bash
-chmod +x run_tests.sh transport_echo_test.sh
-./run_tests.sh
-REQUIRE_SAFESOCKET=true ./transport_echo_test.sh
+make build-lib
+make test-integration
+# Or run directly in strict mode (zero skipped languages permitted):
+CI=true STRICT_INTEGRATION=true REQUIRE_SAFESOCKET=true GOWORK=off bash ./integration/run_tests.sh
 ```
 
-Success is mandatory for all Pull Requests. The matrix verifies the **Mirroring Mandate** at the wire-protocol level.
+Success is mandatory in centralized `Fleet CI` (`Polyglot Integration Matrix` job) for Core 4-language parity across Go, Python, Rust, and C++17.

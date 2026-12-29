@@ -398,6 +398,159 @@ def test_managed_connection_partial_write_does_not_replay():
     assert mc.current_conn is None
 
 
+def test_managed_connection_receive_failure_invalidates_and_reconnects():
+    nm = new_network_manager(max_retries=3, base_delay_ms=5)
+    conn1 = MagicMock()
+    conn1.receive.side_effect = ConnectionResetError("peer reset")
+    conn2 = MagicMock()
+    conn2.receive.return_value = b"recovered-payload"
+    nm.establish_connection = MagicMock(side_effect=[conn1, conn2])
+
+    mc = nm.connect_blocking("127.0.0.1", "9100", "", "auto")
+    with pytest.raises(ConnectionResetError, match="peer reset"):
+        mc.receive()
+
+    assert conn1.close.called
+    assert mc.current_conn is None
+    assert nm.establish_connection.call_count == 1
+
+    # Subsequent receive reconnects onto conn2 without reusing stale conn1
+    assert mc.receive() == b"recovered-payload"
+    assert nm.establish_connection.call_count == 2
+    assert conn1.receive.call_count == 1
+    mc.close()
+
+
+def test_managed_connection_concurrent_receive_write_and_close_interrupts_receive():
+    import threading
+    from microservice_toolbox.conn_manager.errors import NoConnectionError
+
+    recv_entered = threading.Event()
+    unblock_recv = threading.Event()
+
+    class BlockingDuplexSocket:
+        def __init__(self):
+            self.closed = False
+            self.writes = []
+
+        def receive(self, _max_length):
+            recv_entered.set()
+            unblock_recv.wait(timeout=2.0)
+            raise OSError("socket closed")
+
+        def send(self, data):
+            self.writes.append(data)
+            return len(data)
+
+        def close(self):
+            self.closed = True
+            unblock_recv.set()
+
+    sock = BlockingDuplexSocket()
+    nm = new_network_manager(max_retries=2, base_delay_ms=5)
+    nm.establish_connection = MagicMock(return_value=sock)
+    mc = nm.connect_blocking("127.0.0.1", "9101", "", "auto")
+
+    recv_errors = []
+
+    def reader():
+        try:
+            mc.receive()
+        except Exception as exc:
+            recv_errors.append(exc)
+
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+    assert recv_entered.wait(timeout=1.0)
+
+    # Concurrent write must not be blocked by receive
+    assert mc.write(b"ping") == 4
+    assert sock.writes == [b"ping"]
+
+    start = time.monotonic()
+    mc.close()
+    t.join(timeout=1.0)
+    assert not t.is_alive()
+    assert (time.monotonic() - start) < 0.3
+    assert sock.closed
+    assert mc.current_conn is None
+    assert len(recv_errors) == 1 and isinstance(recv_errors[0], NoConnectionError)
+
+
+def test_managed_connection_reconnect_mode_blocking_vs_background_and_close_cancel():
+    import threading
+    from microservice_toolbox.conn_manager.errors import NoConnectionError
+    from microservice_toolbox.conn_manager.manager import ReconnectMode
+
+    # 1. Explicit BLOCKING with max_retries == -1 blocks until peer recovers
+    nm_block = new_network_manager(
+        max_retries=-1, base_delay_ms=10, max_delay_ms=20, jitter=0.0, reconnect_mode=ReconnectMode.BLOCKING
+    )
+    assert nm_block.effective_reconnect_mode() == ReconnectMode.BLOCKING
+    attempts = 0
+    healthy = MagicMock()
+    healthy.send.return_value = 7
+
+    def dial_recover(*_args, **_kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise ConnectionRefusedError("starting")
+        return healthy
+
+    nm_block.establish_connection = MagicMock(side_effect=dial_recover)
+    mc = nm_block.connect_blocking("127.0.0.1", "9102", "", "auto")
+    assert mc.write(b"payload") == 7
+    assert attempts == 3
+    mc.close()
+
+    # 2. Explicit BLOCKING cancels immediately on close() during long backoff sleep
+    nm_cancel = new_network_manager(
+        max_retries=-1, base_delay_ms=2000, max_delay_ms=2000, jitter=0.0, reconnect_mode=ReconnectMode.BLOCKING
+    )
+    first_dial = threading.Event()
+
+    def dial_offline(*_args, **_kwargs):
+        first_dial.set()
+        raise ConnectionRefusedError("offline")
+
+    nm_cancel.establish_connection = MagicMock(side_effect=dial_offline)
+    mc_cancel = nm_cancel.connect_non_blocking("127.0.0.1", "9103", "", "auto")
+    assert first_dial.wait(timeout=1.0)
+    time.sleep(0.02)
+
+    errs = []
+    writer = threading.Thread(target=lambda: errs.append(_capture_exc(lambda: mc_cancel.write(b"x"))), daemon=True)
+    writer.start()
+    time.sleep(0.02)
+
+    cancel_start = time.monotonic()
+    mc_cancel.close()
+    writer.join(timeout=1.0)
+    assert not writer.is_alive()
+    assert (time.monotonic() - cancel_start) < 0.3
+    assert len(errs) == 1 and isinstance(errs[0], NoConnectionError)
+
+    # 3. BACKGROUND with max_retries == -1 also fast-fails receive() instead of blocking
+    nm_bg = new_network_manager(max_retries=-1, base_delay_ms=10, max_delay_ms=20, jitter=0.0)
+    assert nm_bg.effective_reconnect_mode() == ReconnectMode.BACKGROUND
+    nm_bg.establish_connection = MagicMock(side_effect=ConnectionRefusedError("offline"))
+    mc_bg = nm_bg.connect_non_blocking("127.0.0.1", "9104", "", "auto")
+    start = time.monotonic()
+    with pytest.raises(NoConnectionError):
+        mc_bg.receive()
+    assert (time.monotonic() - start) < 0.2
+    mc_bg.close()
+
+
+def _capture_exc(fn):
+    try:
+        fn()
+        return None
+    except Exception as exc:
+        return exc
+
+
 
 
 
