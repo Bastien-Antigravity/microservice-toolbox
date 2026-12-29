@@ -282,7 +282,7 @@ mod tests {
 
         let recs = capture.records.lock().unwrap();
         assert_eq!(recs.len(), 1);
-        assert!(recs[0].0.ends_with("utils/logger.rs"));
+        assert!(recs[0].0.replace('\\', "/").ends_with("utils/logger.rs"));
         assert_eq!(recs[0].1, expected_line);
         assert_eq!(recs[0].2, "utils::logger");
         assert_eq!(recs[0].3, "INFO:hello-caller-site");
