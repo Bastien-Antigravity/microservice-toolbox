@@ -15,7 +15,7 @@ dependencies = [
 
 [project.optional-dependencies]
 ecosystem = [
-    "unilog @ git+https://github.com/Bastien-Antigravity/universal-logger.git@6675d86c0089712111a75f798e8f7e7f70c5ea08#subdirectory=unilog/python",
+    "unilog @ git+https://github.com/Bastien-Antigravity/universal-logger.git@d3b350ab5d46981375a477f46630bc46baec6cd3#subdirectory=unilog/python",
     "distconf @ git+https://github.com/Bastien-Antigravity/distributed-config.git@6b8a44b53b766ff8cc23911f710f94b5ad0d9f1a#subdirectory=distconf/python",
     "safe-socket @ git+https://github.com/Bastien-Antigravity/safe-socket.git@9128ccc48bf376df1e8f381636370375fb0d265a#subdirectory=safesock/python",
 ]
