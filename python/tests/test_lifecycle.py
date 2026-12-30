@@ -51,3 +51,35 @@ def test_lifecycle_pre_wait_request_shutdown():
     lm.wait()
     assert done == [True]
 
+
+def test_lifecycle_concurrent_execute_cleanups_waits_for_completion():
+    import threading
+    import time
+
+    lm = new_manager(hook_timeout=1.0)
+    started = threading.Event()
+    finished = threading.Event()
+
+    def slow_hook():
+        started.set()
+        time.sleep(0.06)
+        finished.set()
+
+    lm.register("slow", slow_hook)
+
+    t1 = threading.Thread(target=lm.execute_cleanups, daemon=True)
+    t1.start()
+    assert started.wait(timeout=1.0)
+
+    returned_early = []
+
+    def second_caller():
+        lm.execute_cleanups()
+        returned_early.append(not finished.is_set())
+
+    t2 = threading.Thread(target=second_caller, daemon=True)
+    t2.start()
+    t1.join(timeout=1.0)
+    t2.join(timeout=1.0)
+    assert returned_early == [False]
+

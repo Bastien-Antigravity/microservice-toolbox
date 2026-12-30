@@ -25,6 +25,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -83,17 +84,30 @@ var (
 	// portServiceMap maps "port" -> canonical capability name for peer identification.
 	portServiceMap sync.Map
 
-	// reporterMu coordinates deterministic reporterLoop startup and Shutdown().
+	// reporterMu coordinates deterministic reporterLoop startup, wakeup, and Shutdown().
 	reporterMu      sync.Mutex
 	reporterStopCh  chan struct{}
 	reporterDoneCh  chan struct{}
+	reporterWakeCh  chan struct{}
 	reporterRunning bool
+
+	// toggleMu serializes cold-path startup-window deadline and SetEnabled transitions.
+	// Hot-path IsEnabled() and RecordEvent* remain strictly lock-free atomic loads.
+	toggleMu          sync.Mutex
+	startupDeadlineMs int64
+	configuredEnabled bool
+
+	// bootMono anchors monotonic millisecond timestamps for startup-window deadlines.
+	bootMono = time.Now()
 
 	// reporterLogger stores an optional injected logger for 60s-throttled push failure warnings.
 	reporterLogger atomic.Pointer[logger.Logger]
 
 	// sampleCounter provides lock-free power-of-two sampling state.
 	sampleCounter atomic.Uint32
+
+	// outgoingSeq increments monotonically for each reported IngestPayload.
+	outgoingSeq atomic.Uint64
 )
 
 func init() {
@@ -175,12 +189,23 @@ func GetWebHubURL() string {
 // Lock-Free Atomic Switch API
 // -----------------------------------------------------------------------------
 
-// SetEnabled atomically switches real-time connection tracking ON or OFF
-// across both microservice-toolbox and the underlying safe-socket root library.
-// Zero mutexes are used.
-func SetEnabled(on bool) {
+func nowMonoMs() int64 {
+	return time.Since(bootMono).Milliseconds() + 1
+}
+
+func applyEnabledLocked(on bool) {
 	enabled.Store(on)
 	safesocket.SetTelemetryEnabled(on)
+}
+
+// SetEnabled atomically switches real-time connection tracking ON or OFF
+// across both microservice-toolbox and the underlying safe-socket root library.
+// Manual toggles cancel any pending startup discovery window expiry.
+func SetEnabled(on bool) {
+	toggleMu.Lock()
+	startupDeadlineMs = 0
+	applyEnabledLocked(on)
+	toggleMu.Unlock()
 }
 
 // IsEnabled atomically returns whether real-time connection tracking is active.
@@ -233,6 +258,7 @@ func Shutdown() {
 	reporterRunning = false
 	reporterStopCh = nil
 	reporterDoneCh = nil
+	reporterWakeCh = nil
 	reporterMu.Unlock()
 
 	if stopCh != nil {
@@ -247,16 +273,24 @@ func startReporterIfNeeded() {
 	reporterMu.Lock()
 	defer reporterMu.Unlock()
 	if reporterRunning {
+		if reporterWakeCh != nil {
+			select {
+			case reporterWakeCh <- struct{}{}:
+			default:
+			}
+		}
 		return
 	}
 	stopCh := make(chan struct{})
 	doneCh := make(chan struct{})
+	wakeCh := make(chan struct{}, 1)
 	reporterStopCh = stopCh
 	reporterDoneCh = doneCh
+	reporterWakeCh = wakeCh
 	reporterRunning = true
 	go func() {
 		defer close(doneCh)
-		reporterLoop(stopCh)
+		reporterLoop(stopCh, wakeCh)
 	}()
 }
 
@@ -281,7 +315,16 @@ func ConfigureFromConfigWithLogger(serviceName string, appConfig *config.AppConf
 	if rawEnabled == "" {
 		rawEnabled = appConfig.Get("common", "wiretap_enabled")
 	}
-	initialEnabled := rawEnabled == "" || strings.EqualFold(rawEnabled, "true")
+	targetEnabled := strings.EqualFold(strings.TrimSpace(rawEnabled), "true")
+
+	effectiveWindowMs := DefaultStartupWindow.Milliseconds()
+	if rawWin := strings.TrimSpace(appConfig.GetLocalString("wiretap_startup_window_ms")); rawWin != "" {
+		if parsed, err := strconv.ParseInt(rawWin, 10, 64); err == nil && parsed >= 0 {
+			effectiveWindowMs = parsed
+		} else if lp := reporterLogger.Load(); lp != nil && *lp != nil {
+			(*lp).Warning("WireTap: invalid local.wiretap_startup_window_ms %q; keeping default %dms", rawWin, effectiveWindowMs)
+		}
+	}
 
 	for _, capName := range appConfig.Config.CapabilityNames() {
 		normCap := NormalizeServiceID(capName)
@@ -325,9 +368,27 @@ func ConfigureFromConfigWithLogger(serviceName string, appConfig *config.AppConf
 	}
 
 	safesocket.SetTelemetryHook(handleSafeSocketEvent)
-	SetEnabled(initialEnabled)
 
-	if GetLocalService() != "web_interface" {
+	if GetLocalService() == "web_interface" {
+		toggleMu.Lock()
+		configuredEnabled = targetEnabled
+		startupDeadlineMs = 0
+		applyEnabledLocked(targetEnabled)
+		toggleMu.Unlock()
+	} else {
+		toggleMu.Lock()
+		configuredEnabled = targetEnabled
+		if targetEnabled {
+			startupDeadlineMs = 0
+			applyEnabledLocked(true)
+		} else if effectiveWindowMs > 0 {
+			startupDeadlineMs = nowMonoMs() + effectiveWindowMs
+			applyEnabledLocked(true)
+		} else {
+			startupDeadlineMs = 0
+			applyEnabledLocked(false)
+		}
+		toggleMu.Unlock()
 		startReporterIfNeeded()
 	}
 }

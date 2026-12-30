@@ -652,6 +652,83 @@ void test_conn_manager_receive_invalidation_and_reconnect_modes() {
     std::cout << "  Passed (Receive invalidation, concurrent I/O, Close & ReconnectMode verified)." << std::endl;
 }
 
+void test_dropin_logger_zero_mixed_concerns() {
+    std::cout << "Testing Drop-In Custom Logger Zero-Mixed-Concerns & SourceLocation..." << std::endl;
+
+    struct CapturedLog {
+        std::string level;
+        std::string msg;
+        std::string file;
+        int line;
+    };
+
+    class DropInCapturingLogger : public utils::Logger {
+    public:
+        std::mutex mu;
+        std::vector<CapturedLog> entries;
+
+        void record(const char* lvl, const std::string& msg, const utils::SourceLocation& loc) {
+            std::lock_guard<std::mutex> lk(mu);
+            entries.push_back({lvl, msg, loc.file ? loc.file : "", loc.line});
+        }
+
+        void Debug(const std::string& m, utils::SourceLocation l = utils::SourceLocation()) override { record("DEBUG", m, l); }
+        void Stream(const std::string& m, utils::SourceLocation l = utils::SourceLocation()) override { record("STREAM", m, l); }
+        void Info(const std::string& m, utils::SourceLocation l = utils::SourceLocation()) override { record("INFO", m, l); }
+        void Logon(const std::string& m, utils::SourceLocation l = utils::SourceLocation()) override { record("LOGON", m, l); }
+        void Logout(const std::string& m, utils::SourceLocation l = utils::SourceLocation()) override { record("LOGOUT", m, l); }
+        void Trade(const std::string& m, utils::SourceLocation l = utils::SourceLocation()) override { record("TRADE", m, l); }
+        void Schedule(const std::string& m, utils::SourceLocation l = utils::SourceLocation()) override { record("SCHEDULE", m, l); }
+        void Report(const std::string& m, utils::SourceLocation l = utils::SourceLocation()) override { record("REPORT", m, l); }
+        void Warning(const std::string& m, utils::SourceLocation l = utils::SourceLocation()) override { record("WARNING", m, l); }
+        void Error(const std::string& m, utils::SourceLocation l = utils::SourceLocation()) override { record("ERROR", m, l); }
+        void Critical(const std::string& m, utils::SourceLocation l = utils::SourceLocation()) override { record("CRITICAL", m, l); }
+    };
+
+    auto custom = std::make_shared<DropInCapturingLogger>();
+
+    // LifecycleManager + ManagedConnection + WireTap all share caller-owned custom logger
+    {
+        auto lm = std::make_shared<lifecycle::LifecycleManager>(custom);
+        lm->Register("cpp-dropin-hook", []() {});
+        lm->ExecuteCleanups();
+
+        auto nm = std::make_shared<conn_manager::NetworkManager>(1, 5, 10, 50, 1.0, 0.0, custom);
+        nm->WithDialer([](const conn_manager::Endpoint&) -> std::shared_ptr<conn_manager::ITransportSocket> {
+            throw std::runtime_error("simulated offline peer");
+        });
+        auto mc = nm->ConnectBlocking("127.0.0.1", "19454", "", "tcp");
+        mc->Close();
+
+        wiretap::SetLogger(custom);
+        wiretap::ShutdownReporter();
+        wiretap::SetLogger(nullptr);
+    }
+
+    // Caller-owned logger stays alive and usable after all toolbox modules are destroyed
+    custom->Info("post-teardown-cpp-logger-alive");
+
+    bool saw_lifecycle = false;
+    bool saw_conn_err = false;
+    bool saw_post_alive = false;
+    {
+        std::lock_guard<std::mutex> lk(custom->mu);
+        assert(!custom->entries.empty());
+        for (const auto& e : custom->entries) {
+            assert(!e.file.empty());
+            assert(e.line > 0);
+            assert(e.file.find("Logger.hpp") == std::string::npos);
+            if (e.level == "INFO" && e.msg.find("cpp-dropin-hook") != std::string::npos) saw_lifecycle = true;
+            if (e.level == "ERROR" && e.msg.find("19454") != std::string::npos) saw_conn_err = true;
+            if (e.level == "INFO" && e.msg.find("post-teardown-cpp-logger-alive") != std::string::npos) saw_post_alive = true;
+        }
+    }
+    assert(saw_lifecycle);
+    assert(saw_conn_err);
+    assert(saw_post_alive);
+    std::cout << "  Passed." << std::endl;
+}
+
 int main() {
     try {
         test_connectivity_resolver();
@@ -665,6 +742,7 @@ int main() {
         test_conn_manager_reload();
         test_conn_manager_app_config_binding();
         test_conn_manager_receive_invalidation_and_reconnect_modes();
+        test_dropin_logger_zero_mixed_concerns();
 
         std::cout << "\n=======================================" << std::endl;
         std::cout << "  All C++ Modules Tests Passed!" << std::endl;

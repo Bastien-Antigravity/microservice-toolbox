@@ -127,14 +127,35 @@ public:
         std::vector<CleanupEntry> hooks;
         std::chrono::milliseconds timeout;
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::unique_lock<std::mutex> lock(mutex_);
             if (shutting_down_) {
+                done_cv_.wait(lock, [this]() { return cleanup_complete_; });
                 return;
             }
             shutting_down_ = true;
             hooks.swap(cleanups_);
             timeout = hook_timeout_;
         }
+
+        // Exception-safe completion wakeup: ensures concurrent ExecuteCleanups() waiters never deadlock.
+        struct ScopeDone {
+            LifecycleManager* self;
+            bool signaled{false};
+            void Signal() noexcept {
+                if (signaled) return;
+                signaled = true;
+                {
+                    std::lock_guard<std::mutex> lock(self->mutex_);
+                    self->cleanup_complete_ = true;
+                }
+                self->done_cv_.notify_all();
+            }
+            ~ScopeDone() { Signal(); }
+        } done_guard{this};
+
+        size_t failed_count = 0;
+        size_t timed_out_count = 0;
+
         // Execute cleanups in reverse order (LIFO) with cooperative cancellation tokens
         for (auto it = hooks.rbegin(); it != hooks.rend(); ++it) {
             logger_->Info("Lifecycle: Running cleanup '" + it->name + "'...");
@@ -147,7 +168,8 @@ public:
                     std::exception_ptr err;
                 };
                 auto state = std::make_shared<HookState>();
-                std::thread worker([fn = it->func, token, state]() {
+                CancelShutdownFunc fn_copy = it->func;
+                std::thread worker([fn = std::move(fn_copy), token, state]() {
                     std::exception_ptr captured;
                     try {
                         fn(token);
@@ -173,6 +195,7 @@ public:
                 if (!finished) {
                     token->store(true, std::memory_order_release);
                     worker.detach();
+                    timed_out_count++;
                     logger_->Error(
                         "Lifecycle: Cleanup '" + it->name + "' timed out after " +
                         std::to_string(timeout.count()) + "ms; cancellation signaled, advancing to remaining hooks"
@@ -180,6 +203,7 @@ public:
                 } else {
                     worker.join();
                     if (hook_err) {
+                        failed_count++;
                         try {
                             std::rethrow_exception(hook_err);
                         } catch (const std::exception& e) {
@@ -193,13 +217,26 @@ public:
                 try {
                     it->func(token);
                 } catch (const std::exception& e) {
+                    failed_count++;
                     logger_->Error("Lifecycle: Cleanup '" + it->name + "' failed: " + e.what());
                 } catch (...) {
+                    failed_count++;
                     logger_->Error("Lifecycle: Cleanup '" + it->name + "' failed with unknown error");
                 }
             }
         }
-        logger_->Info("Lifecycle: Clean shutdown completed.");
+
+        done_guard.Signal();
+
+        if (failed_count > 0 || timed_out_count > 0) {
+            logger_->Warning(
+                "Lifecycle: Shutdown completed with " + std::to_string(failed_count) +
+                " failed and " + std::to_string(timed_out_count) +
+                " timed-out hook(s); timed-out workers may still be running."
+            );
+        } else {
+            logger_->Info("Lifecycle: Clean shutdown completed.");
+        }
     }
 
     void execute_cleanups() { ExecuteCleanups(); }
@@ -221,9 +258,11 @@ private:
     std::shared_ptr<utils::Logger> logger_;
     std::vector<CleanupEntry> cleanups_;
     bool shutting_down_{false};
+    bool cleanup_complete_{false};
     std::atomic<bool> shutdown_requested_;
     std::chrono::milliseconds hook_timeout_;
     std::mutex mutex_;
+    std::condition_variable done_cv_;
     std::mutex cv_mutex_;
     std::condition_variable cv_;
 };

@@ -288,11 +288,16 @@ func (nm *NetworkManager) ConnectWithRetryEndpoint(ep *Endpoint) (*ManagedConnec
 			mc.syncAppConfig()
 		}
 
-		delay := nm.GetNextDelay(i)
-		mc.logTransientConnectFailure(currentEP.Address, attempt, err, delay)
 		if nm.OnError != nil {
 			nm.OnError(attempt, err, "NetworkManager", fmt.Sprintf("Initial connection failure to %s", currentEP.Address))
 		}
+
+		if nm.MaxRetries != -1 && i+1 >= nm.MaxRetries {
+			break
+		}
+
+		delay := nm.GetNextDelay(i)
+		mc.logTransientConnectFailure(currentEP.Address, attempt, err, delay)
 
 		select {
 		case <-mc.closing:

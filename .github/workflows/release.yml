@@ -141,9 +141,10 @@ jobs:
         shell: bash
         run: |
           echo "--- Packaging Python SDK v${VERSION} in python/ ---"
-          cd python
-          python -m pip install --upgrade pip build setuptools wheel
-          python -m build --wheel
+          python3 -m venv .venv-build
+          ./.venv-build/bin/python -m pip install --upgrade pip build setuptools wheel
+          (cd python && ../.venv-build/bin/python -m build --wheel)
+          rm -rf .venv-build
 
       - name: Verify Release Suite (Full 4-Language Polyglot on Linux, macOS & Windows)
         shell: bash
@@ -156,10 +157,11 @@ jobs:
             export PATH="/c/ProgramData/chocolatey/bin:${PATH}"
             protoc --version
             GOWORK=off go test -count=1 ./go/...
-            python -m pip install --upgrade pip pytest ruff
-            python -m pip install -e "./python[all,ecosystem]"
-            ruff check --select F811,F821 python/
-            python -m pytest -v python/tests
+            python -m venv .venv
+            ./.venv/Scripts/python.exe -m pip install --upgrade pip pytest ruff
+            ./.venv/Scripts/python.exe -m pip install -e "./python[all,ecosystem]"
+            ./.venv/Scripts/ruff.exe check --select F811,F821 python/
+            ./.venv/Scripts/python.exe -m pytest -v python/tests
             cargo check --manifest-path rust/Cargo.toml --all-targets --locked
             cargo test --manifest-path rust/Cargo.toml --locked
             cargo check --manifest-path rust/Cargo.toml --all-targets --features full --locked
@@ -169,24 +171,25 @@ jobs:
             else
               CMAKE_GEN="MSYS Makefiles"
             fi
-            cmake -S cpp -B cpp/build -G "${CMAKE_GEN}" -DCMAKE_C_COMPILER="${MINGW_BIN}/gcc.exe" -DCMAKE_CXX_COMPILER="${MINGW_BIN}/g++.exe" -DCMAKE_BUILD_TYPE=Release
+            cmake -S cpp -B cpp/build -G "${CMAKE_GEN}" -DCMAKE_C_COMPILER="${MINGW_BIN}/gcc.exe" -DCMAKE_CXX_COMPILER="${MINGW_BIN}/g++.exe" -DCMAKE_BUILD_TYPE=Release -DMICROSERVICE_TOOLBOX_REQUIRE_DISTCONF=ON
             cmake --build cpp/build --parallel
             ctest --test-dir cpp/build -V --timeout 60 || { cat cpp/build/Testing/Temporary/LastTest.log || true; exit 1; }
           fi
           if [ "${{ matrix.os }}" = "ubuntu-latest" ]; then
             sudo apt-get update && sudo apt-get install -y protobuf-compiler libprotobuf-dev
-            python -m pip install pytest ruff
-            python -m pip install --force-reinstall python/dist/*.whl
-            python -c "import microservice_toolbox; from microservice_toolbox.serializers import JSONSerializer; print('minimal wheel core import smoke OK')"
-            python -m pip install --force-reinstall "$(ls python/dist/*.whl)[all,ecosystem]"
-            ruff check --select F811,F821 python/
-            python -m pytest -v python/tests
+            python3 -m venv .venv
+            ./.venv/bin/python -m pip install --upgrade pip pytest ruff
+            ./.venv/bin/python -m pip install --force-reinstall python/dist/*.whl
+            ./.venv/bin/python -c "import microservice_toolbox; from microservice_toolbox.serializers import JSONSerializer; print('minimal wheel core import smoke OK')"
+            ./.venv/bin/python -m pip install --force-reinstall "$(ls python/dist/*.whl)[all,ecosystem]"
+            ./.venv/bin/ruff check --select F811,F821 python/
+            ./.venv/bin/python -m pytest -v python/tests
             cargo check --manifest-path rust/Cargo.toml --all-targets --locked
             cargo test --manifest-path rust/Cargo.toml --locked
             cargo check --manifest-path rust/Cargo.toml --all-targets --features full --locked
             cargo test --manifest-path rust/Cargo.toml --features full --locked
             RUSTFLAGS="-L $HOME/.bastien/lib" cargo check --manifest-path rust/Cargo.toml --all-targets --features full,unilog --locked
-            cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release
+            cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release -DMICROSERVICE_TOOLBOX_REQUIRE_DISTCONF=ON
             cmake --build cpp/build --parallel
             ctest --test-dir cpp/build -V --timeout 60 || { cat cpp/build/Testing/Temporary/LastTest.log || true; exit 1; }
             CI=true STRICT_INTEGRATION=true REQUIRE_SAFESOCKET=true GOWORK=off bash ./integration/run_tests.sh
@@ -194,10 +197,15 @@ jobs:
             if ! command -v protoc >/dev/null 2>&1; then
               HOMEBREW_NO_AUTO_UPDATE=1 brew install protobuf
             fi
+            python3 -m venv .venv
+            ./.venv/bin/python -m pip install --upgrade pip pytest ruff
+            ./.venv/bin/python -m pip install -e "./python[all,ecosystem]"
+            ./.venv/bin/ruff check --select F811,F821 python/
+            ./.venv/bin/python -m pytest -v python/tests
             cargo test --manifest-path rust/Cargo.toml --locked
             cargo test --manifest-path rust/Cargo.toml --features full --locked
             RUSTFLAGS="-L $HOME/.bastien/lib" cargo check --manifest-path rust/Cargo.toml --all-targets --features full,unilog --locked
-            cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release
+            cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release -DMICROSERVICE_TOOLBOX_REQUIRE_DISTCONF=ON
             cmake --build cpp/build --parallel
             ctest --test-dir cpp/build -V --timeout 60 || { cat cpp/build/Testing/Temporary/LastTest.log || true; exit 1; }
           fi

@@ -950,3 +950,36 @@ func TestManagedConnection_ReconnectModeBlockingVsBackgroundAndCloseCancellation
 		t.Fatalf("expected 1 fast dial + 2 finite background retries = 3 dials, got %d", got)
 	}
 }
+
+func TestManagedConnection_RetryWritePartial_ReturnsDeliveryUnknownAndInvalidates(t *testing.T) {
+	nm := NewNetworkManagerWithPolicy(3, 1, 5, 50, 1.0, 0.0)
+
+	initialFail := &partialFailWriteCloser{partialBytes: 0}
+	retryPartial := &partialFailWriteCloser{partialBytes: 5}
+	nm.Dialer = func(ep *Endpoint) (io.WriteCloser, error) {
+		return retryPartial, nil
+	}
+
+	mc := NewManagedConnection(nm, NewEndpoint("127.0.0.1", "9105", "", "tcp"))
+	defer func() { _ = mc.Close() }()
+
+	var wc io.WriteCloser = initialFail
+	mc.currentConn.Store(&wc)
+
+	n, err := mc.Write([]byte("order-retry-partial"))
+	if !errors.Is(err, ErrDeliveryUnknown) {
+		t.Fatalf("expected ErrDeliveryUnknown on partial retry write, got %v", err)
+	}
+	if n != 5 {
+		t.Fatalf("expected partial byte count 5, got %d", n)
+	}
+	if !initialFail.closed.Load() {
+		t.Fatal("expected initial broken socket closed")
+	}
+	if !retryPartial.closed.Load() {
+		t.Fatal("expected retry partially-written socket closed")
+	}
+	if mc.currentConn.Load() != nil {
+		t.Fatal("expected currentConn invalidated to nil after partial retry write")
+	}
+}

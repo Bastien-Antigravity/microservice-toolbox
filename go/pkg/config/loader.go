@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/connectivity"
@@ -90,15 +91,35 @@ type AppConfig struct {
 	Logger   logger.Logger
 	Args     *CLIArgs
 	Version  string
-	status   ConfigStatus
+	status   atomic.Pointer[ConfigStatus]
 }
 
-// Status returns the current observable configuration mode and remote synchronization state.
+// Status returns the current observable configuration mode and remote synchronization state lock-free.
 func (ac *AppConfig) Status() ConfigStatus {
 	if ac == nil {
 		return ConfigStatus{}
 	}
-	return ac.status
+	if st := ac.status.Load(); st != nil {
+		return *st
+	}
+	return ConfigStatus{}
+}
+
+func (ac *AppConfig) markRemoteSynced() {
+	if ac == nil {
+		return
+	}
+	cur := ac.Status()
+	if cur.Mode != ConfigModeLocalOnly {
+		next := ConfigStatus{
+			Ready:      true,
+			Mode:       cur.Mode,
+			RemoteSync: RemoteSyncConnected,
+			LastSync:   time.Now().UTC(),
+			Source:     "distributed_config_remote",
+		}
+		ac.status.Store(&next)
+	}
 }
 
 // -----------------------------------------------------------------------------
@@ -244,8 +265,6 @@ func LoadConfigWithLogger(profile string, l logger.Logger, specificFlags []strin
 				return nil, modeErr
 			}
 			resolvedMode = parsedMode
-		} else if strings.EqualFold(strings.TrimSpace(os.Getenv("BASTIEN_ALLOW_NATIVE_CONFIG_FALLBACK")), "true") {
-			resolvedMode = ConfigModeRemoteOptional
 		} else if isLocalOnlyProfile(actualProfile) {
 			resolvedMode = ConfigModeLocalOnly
 		} else {
@@ -255,36 +274,36 @@ func LoadConfigWithLogger(profile string, l logger.Logger, specificFlags []strin
 
 	switch resolvedMode {
 	case ConfigModeLocalOnly:
-		ac.status = ConfigStatus{
+		ac.status.Store(&ConfigStatus{
 			Ready:      true,
 			Mode:       ConfigModeLocalOnly,
 			RemoteSync: RemoteSyncDisabled,
 			Source:     "local_yaml",
-		}
+		})
 	case ConfigModeRemoteOptional:
 		if isLocalOnlyProfile(engineProfile) {
-			ac.status = ConfigStatus{
+			ac.status.Store(&ConfigStatus{
 				Ready:      true,
 				Mode:       ConfigModeRemoteOptional,
 				RemoteSync: RemoteSyncDegraded,
 				Source:     "local_yaml_degraded",
-			}
+			})
 		} else if syncErr := ac.Config.Sync(); syncErr == nil {
-			ac.status = ConfigStatus{
+			ac.status.Store(&ConfigStatus{
 				Ready:      true,
 				Mode:       ConfigModeRemoteOptional,
 				RemoteSync: RemoteSyncConnected,
 				LastSync:   time.Now().UTC(),
 				Source:     "distributed_config_remote",
-			}
+			})
 		} else {
 			ac.Logger.Warning("AppConfig: Remote config-server sync unavailable in REMOTE_OPTIONAL mode (%v); operating on local YAML", syncErr)
-			ac.status = ConfigStatus{
+			ac.status.Store(&ConfigStatus{
 				Ready:      true,
 				Mode:       ConfigModeRemoteOptional,
 				RemoteSync: RemoteSyncDegraded,
 				Source:     "local_yaml_degraded",
-			}
+			})
 		}
 	case ConfigModeRemoteRequired:
 		if isLocalOnlyProfile(engineProfile) {
@@ -293,13 +312,13 @@ func LoadConfigWithLogger(profile string, l logger.Logger, specificFlags []strin
 		if syncErr := ac.Config.Sync(); syncErr != nil {
 			return nil, fmt.Errorf("CONFIG_MODE=REMOTE_REQUIRED failed remote config-server synchronization for profile %q: %w", actualProfile, syncErr)
 		}
-		ac.status = ConfigStatus{
+		ac.status.Store(&ConfigStatus{
 			Ready:      true,
 			Mode:       ConfigModeRemoteRequired,
 			RemoteSync: RemoteSyncConnected,
 			LastSync:   time.Now().UTC(),
 			Source:     "distributed_config_remote",
-		}
+		})
 	}
 
 	return ac, nil

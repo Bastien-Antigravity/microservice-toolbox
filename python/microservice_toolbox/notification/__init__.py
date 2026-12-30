@@ -15,12 +15,10 @@ from .client import (
     DEFAULT_TIMEOUT,
     NotificationClient,
     new_client,
-    new_client_with_target,
 )
 
 __all__ = [
     "NotificationClient",
     "new_client",
-    "new_client_with_target",
     "DEFAULT_TIMEOUT",
 ]

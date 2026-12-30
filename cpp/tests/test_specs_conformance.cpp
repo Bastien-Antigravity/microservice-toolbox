@@ -24,6 +24,7 @@
 
 #include "microservice_toolbox/config/AppConfig.hpp"
 #include "microservice_toolbox/config/json.hpp"
+#include "microservice_toolbox/conn_manager/ManagedConnection.hpp"
 #include "microservice_toolbox/conn_manager/NetworkManager.hpp"
 #include "microservice_toolbox/lifecycle/LifecycleManager.hpp"
 #include "microservice_toolbox/wiretap/WireTap.hpp"
@@ -76,6 +77,90 @@ static void TestTransportBackoffCeiling() {
         auto d = nm->GetNextDelay(attempt);
         assert(d <= nm->max_delay);
     }
+
+    struct MockSock : public conn_manager::ITransportSocket {
+        std::function<void(const std::vector<uint8_t>&)> on_send;
+        std::atomic<bool> closed{false};
+        void send(const std::vector<uint8_t>& data) override {
+            if (on_send) on_send(data);
+        }
+        std::vector<uint8_t> receive(int) override { return {}; }
+        void close() override { closed.store(true); }
+    };
+
+    // retry_attempt_cases vector parity
+    for (const auto& tc : vec["retry_attempt_cases"]) {
+        int max_attempts = tc["max_attempts"].get<int>();
+        int fail_count = tc["fail_count"].get<int>();
+        int expected_attempts = tc["expected_attempts"].get<int>();
+        bool expect_success = tc["expect_success"].get<bool>();
+
+        auto attempts = std::make_shared<std::atomic<int>>(0);
+        auto nm_tc = std::make_shared<conn_manager::NetworkManager>(max_attempts, 1, 2, 1000, 1.0, 0.0);
+        nm_tc->WithDialer([attempts, fail_count](const conn_manager::Endpoint&) -> std::shared_ptr<conn_manager::ITransportSocket> {
+            int n = attempts->fetch_add(1) + 1;
+            if (n <= fail_count) {
+                throw std::runtime_error("simulated dial failure");
+            }
+            return std::make_shared<MockSock>();
+        });
+        auto ep = std::make_shared<const conn_manager::Endpoint>("127.0.0.1", "1", "", "auto");
+        auto mc = std::make_shared<conn_manager::ManagedConnection>(ep, nm_tc);
+        bool ok = true;
+        try {
+            mc->Reconnect();
+        } catch (const std::exception&) {
+            ok = false;
+        }
+        assert(ok == expect_success);
+        assert(attempts->load() == expected_attempts);
+        mc->Close();
+    }
+
+    // Retry-write partial failure throws DeliveryUnknownError & invalidates socket
+    {
+        auto s1 = std::make_shared<MockSock>();
+        s1->on_send = [](const std::vector<uint8_t>&) {
+            throw std::runtime_error("initial 0-byte disconnect");
+        };
+        auto s2 = std::make_shared<MockSock>();
+        s2->on_send = [](const std::vector<uint8_t>&) {
+            throw conn_manager::DeliveryUnknownError("retry partial write", 5);
+        };
+        auto dial_n = std::make_shared<std::atomic<int>>(0);
+        auto nm_du = std::make_shared<conn_manager::NetworkManager>(3, 1, 2, 1000, 1.0, 0.0);
+        nm_du->WithDialer([dial_n, s1, s2](const conn_manager::Endpoint&) -> std::shared_ptr<conn_manager::ITransportSocket> {
+            return dial_n->fetch_add(1) == 0 ? s1 : s2;
+        });
+        auto mc = nm_du->ConnectBlocking("127.0.0.1", "1", "", "auto");
+        bool caught_du = false;
+        try {
+            mc->Send({1, 2, 3, 4, 5, 6});
+        } catch (const conn_manager::DeliveryUnknownError& e) {
+            caught_du = (e.bytes_written() == 5);
+        }
+        assert(caught_du);
+        assert(s1->closed.load());
+        assert(s2->closed.load());
+        assert(!mc->IsConnected());
+        mc->Close();
+    }
+
+    // ConnectNonBlocking MUST NOT block caller on slow initial dial (CD-6)
+    {
+        auto nm_nb = std::make_shared<conn_manager::NetworkManager>(1, 1, 2, 1000, 1.0, 0.0);
+        nm_nb->WithDialer([](const conn_manager::Endpoint&) -> std::shared_ptr<conn_manager::ITransportSocket> {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            throw std::runtime_error("slow blackhole");
+        });
+        auto start = std::chrono::steady_clock::now();
+        auto mc_nb = nm_nb->ConnectNonBlocking("127.0.0.1", "1", "", "auto");
+        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        assert(elapsed_ms < 100);
+        mc_nb->Close();
+    }
+
     std::cout << "[PASS] C++ specs/test-vectors/transport_retry.json validated" << std::endl;
 }
 
@@ -207,6 +292,69 @@ static void TestWireTapVectors() {
         wiretap::MergeRemotePayload(p);
     }
     assert(wiretap::Snapshot().size() <= max_retained);
+
+    // JSON quoted key redaction & out-of-order seq protection
+    std::string json_redacted = wiretap::SanitizePayloadSummary(R"({"password":"topsecret","api_key":"sk_999","user":"alice"})");
+    assert(json_redacted.find("topsecret") == std::string::npos);
+    assert(json_redacted.find("sk_999") == std::string::npos);
+    assert(json_redacted.find("\"user\":\"alice\"") != std::string::npos);
+
+    wiretap::Reset();
+    wiretap::IngestPayload p_new;
+    p_new.reporter = "worker_ord";
+    p_new.service_id = "worker_ord";
+    p_new.instance_id = "worker_ord@host:1:aaa";
+    p_new.seq = 10;
+    p_new.timestamp = "2026-12-30T12:00:10Z";
+    p_new.enabled = true;
+    wiretap::EdgeReport e_new;
+    e_new.source = "worker_ord";
+    e_new.target = "db";
+    e_new.protocol = "TCP";
+    e_new.active_conns = 2;
+    e_new.total_frames = 100;
+    p_new.edges.push_back(e_new);
+    wiretap::MergeRemotePayload(p_new);
+
+    wiretap::IngestPayload p_old = p_new;
+    p_old.seq = 5;
+    p_old.timestamp = "2026-12-30T12:00:05Z";
+    p_old.edges[0].active_conns = 99;
+    p_old.edges[0].total_frames = 1;
+    wiretap::MergeRemotePayload(p_old);
+
+    auto ord_snap = wiretap::Snapshot();
+    assert(ord_snap.size() == 1);
+    assert(ord_snap[0].total_frames == 100);
+    assert(ord_snap[0].active_conns == 2);
+
+    // Bounded startup discovery window auto-closes to configuredEnabled=false
+    wiretap::ShutdownReporter();
+    wiretap::SetWebHubURL("");
+    std::string tmp_wt = (std::filesystem::temp_directory_path() / ("toolbox_cpp_wt_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".yaml")).string();
+    {
+        std::ofstream out(tmp_wt);
+        out << "common:\n  name: demo_svc\n"
+            << "capabilities:\n  demo_svc:\n    ip: \"127.0.0.1\"\n    port: \"19918\"\n"
+            << "local:\n  wiretap_enabled: \"false\"\n  wiretap_startup_window_ms: \"80\"\n";
+    }
+    SetEnvVar("CONFIG_PATH", tmp_wt.c_str());
+    auto wt_ac = config::LoadConfig("standalone");
+    SetEnvVar("CONFIG_PATH", nullptr);
+    std::remove(tmp_wt.c_str());
+
+    wiretap::ConfigureFromConfig("web_interface", *wt_ac);
+    assert(!wiretap::IsEnabled());
+
+    wiretap::ConfigureFromConfig("demo_svc", *wt_ac);
+    assert(wiretap::IsEnabled());
+    auto wt_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (std::chrono::steady_clock::now() < wt_deadline && wiretap::IsEnabled()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    assert(!wiretap::IsEnabled());
+    wiretap::ShutdownReporter();
+    wiretap::SetEnabled(false);
     wiretap::Reset();
     std::cout << "[PASS] C++ specs/test-vectors/wiretap_aggregation.json validated" << std::endl;
 }
@@ -248,6 +396,25 @@ static void TestLifecycleVectors() {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     assert(cancel_seen.load() == tc["expect_cancel_signaled"].get<bool>());
     assert(next_ran.load() == tc["expect_subsequent_hook_executed"].get<bool>());
+
+    // Concurrent ExecuteCleanups barrier: second caller waits until leader finishes hooks
+    auto lm_conc = lifecycle::NewManager();
+    lm_conc->SetHookTimeoutMs(500);
+    std::atomic<bool> slow_started{false};
+    std::atomic<bool> slow_finished{false};
+    lm_conc->Register("slow", [&slow_started, &slow_finished]() {
+        slow_started.store(true, std::memory_order_release);
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        slow_finished.store(true, std::memory_order_release);
+    });
+    std::thread t1([&lm_conc]() { lm_conc->ExecuteCleanups(); });
+    while (!slow_started.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    lm_conc->ExecuteCleanups();
+    assert(slow_finished.load(std::memory_order_acquire));
+    t1.join();
+
     std::cout << "[PASS] C++ specs/test-vectors/lifecycle_shutdown.json validated" << std::endl;
 }
 

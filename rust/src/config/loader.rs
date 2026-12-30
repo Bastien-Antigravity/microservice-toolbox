@@ -31,13 +31,13 @@ use unilog_rs::LogLevel;
 // One AppConfig per process is the standard microservice pattern.
 type CbBox = Box<dyn Fn(serde_json::Value) + Send + Sync>;
 static LIVE_CB: OnceLock<Mutex<Vec<(usize, CbBox)>>> = OnceLock::new();
-static REG_CB: OnceLock<Mutex<Option<CbBox>>> = OnceLock::new();
+static REG_CB: OnceLock<Mutex<Vec<(usize, CbBox)>>> = OnceLock::new();
 
 fn get_live_cb() -> &'static Mutex<Vec<(usize, CbBox)>> {
     LIVE_CB.get_or_init(|| Mutex::new(Vec::new()))
 }
-fn get_reg_cb() -> &'static Mutex<Option<CbBox>> {
-    REG_CB.get_or_init(|| Mutex::new(None))
+fn get_reg_cb() -> &'static Mutex<Vec<(usize, CbBox)>> {
+    REG_CB.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +120,8 @@ pub struct AppConfig {
     pub cli_args: ToolboxArgs,
     pub logger: Arc<dyn Logger>,
     status: ConfigStatus,
+    cli_override_target: Option<String>,
+    cli_cap_overrides: std::collections::HashMap<String, String>,
     _handle: Option<usize>,
     _live_cb: Option<Box<dyn Fn(serde_json::Value) + Send + Sync>>,
     _reg_cb: Option<Box<dyn Fn(serde_json::Value) + Send + Sync>>,
@@ -154,6 +156,8 @@ impl Default for AppConfig {
             cli_args: ToolboxArgs::default(),
             logger: ensure_safe_logger(None),
             status: ConfigStatus::default(),
+            cli_override_target: None,
+            cli_cap_overrides: std::collections::HashMap::new(),
             _handle: None,
             _live_cb: None,
             _reg_cb: None,
@@ -175,6 +179,8 @@ impl AppConfig {
             cli_args: ToolboxArgs::default(),
             logger: ensure_safe_logger(None),
             status: ConfigStatus::default(),
+            cli_override_target: None,
+            cli_cap_overrides: std::collections::HashMap::new(),
             _handle: None,
             _live_cb: None,
             _reg_cb: None,
@@ -211,9 +217,7 @@ impl AppConfig {
                     ) {
                         Ok(unilog) => Arc::new(UniLogger::new(unilog)),
                         Err(e) => {
-                            let fallback = ensure_safe_logger(None);
-                            fallback.warning(&format!("Failed to bootstrap UniLogger: {}. Falling back to NoOpLogger.", e));
-                            fallback
+                            return Err(format!("Failed to bootstrap UniLogger: {}", e).into());
                         }
                     }
                 }
@@ -230,6 +234,8 @@ impl AppConfig {
             cli_args,
             logger: final_logger,
             status: ConfigStatus::default(),
+            cli_override_target: None,
+            cli_cap_overrides: std::collections::HashMap::new(),
             _handle: None,
             _live_cb: None,
             _reg_cb: None,
@@ -321,10 +327,7 @@ impl AppConfig {
         // Phase 1/2: Initialize Bridge Layer first; fall back to native file load only when allowed
         let explicit_ffi_configured = std::env::var("LIBDISTCONF_PATH")
             .map(|v| !v.trim().is_empty())
-            .unwrap_or(false)
-            || std::env::var("BASTIEN_REQUIRE_FFI_CONFIG")
-                .map(|v| v.trim().eq_ignore_ascii_case("true"))
-                .unwrap_or(false);
+            .unwrap_or(false);
         let ffi_lib = if explicit_mode == Some(ConfigMode::LocalOnly) {
             None
         } else {
@@ -366,9 +369,7 @@ impl AppConfig {
             let allow_native = matches!(
                 explicit_mode,
                 Some(ConfigMode::LocalOnly) | Some(ConfigMode::RemoteOptional)
-            ) || std::env::var("BASTIEN_ALLOW_NATIVE_CONFIG_FALLBACK")
-                .map(|v| v.trim().eq_ignore_ascii_case("true"))
-                .unwrap_or(false);
+            );
             if should_fail_missing_ffi_bridge(
                 &actual_profile,
                 explicit_ffi_configured,
@@ -381,7 +382,7 @@ impl AppConfig {
                     format!(": {}", ffi_init_err)
                 };
                 return Err(format!(
-                    "libdistconf FFI bridge initialization failed for profile '{}'{} (set BASTIEN_ALLOW_NATIVE_CONFIG_FALLBACK=true only for explicit offline diagnostics)",
+                    "libdistconf FFI bridge initialization failed for profile '{}'{} (set CONFIG_MODE=REMOTE_OPTIONAL or CONFIG_MODE=LOCAL_ONLY for explicit offline diagnostics)",
                     actual_profile, detail_suffix
                 )
                 .into());
@@ -438,11 +439,6 @@ impl AppConfig {
                     .unwrap_or("");
                 if !local_mode.trim().is_empty() {
                     ConfigMode::parse(local_mode.trim())?
-                } else if std::env::var("BASTIEN_ALLOW_NATIVE_CONFIG_FALLBACK")
-                    .map(|v| v.trim().eq_ignore_ascii_case("true"))
-                    .unwrap_or(false)
-                {
-                    ConfigMode::RemoteOptional
                 } else if is_local_only_profile(&actual_profile) {
                     ConfigMode::LocalOnly
                 } else {
@@ -689,6 +685,17 @@ impl AppConfig {
         Ok(Some(parsed))
     }
 
+    fn reapply_cli_mirror_overrides(&mut self) {
+        if let Some(name) = self.cli_args.name.clone() {
+            let _ = self.set_value("common.name", Value::String(name));
+        }
+        if let Some(target) = self.cli_override_target.clone() {
+            for (field, val) in self.cli_cap_overrides.clone() {
+                let _ = self.set_value(&format!("capabilities.{}.{}", target, field), Value::String(val));
+            }
+        }
+    }
+
     fn apply_cli_overrides(&mut self) -> Result<(), String> {
         if let Some(name) = self.cli_args.name.clone() {
             let _ = self.set_value("common.name", Value::String(name));
@@ -720,63 +727,42 @@ impl AppConfig {
                 "CLI network overrides (--host/--port/--grpc_host/--grpc_port) require an explicit service name (--name or common.name)".to_string()
             })?;
 
-        if self.cli_args.host.is_some() || self.cli_args.port.is_some() {
-            if let Some(host) = &self.cli_args.host {
-                let _ = self.set_value(&format!("capabilities.{}.ip", target), Value::String(host.clone()));
-            }
-            if let Some(p) = self.cli_args.port {
-                let _ = self.set_value(&format!("capabilities.{}.port", target), Value::String(p.to_string()));
-            }
+        let mut updates = std::collections::HashMap::new();
+        if let Some(host) = &self.cli_args.host {
+            updates.insert("ip".to_string(), host.clone());
+        }
+        if let Some(p) = self.cli_args.port {
+            updates.insert("port".to_string(), p.to_string());
+        }
+        if let Some(gh) = &self.cli_args.grpc_host {
+            updates.insert("grpc_ip".to_string(), gh.clone());
+        }
+        if let Some(gp) = self.cli_args.grpc_port {
+            updates.insert("grpc_port".to_string(), gp.to_string());
         }
 
-        if self.cli_args.grpc_host.is_some() || self.cli_args.grpc_port.is_some() {
-            if let Some(gh) = &self.cli_args.grpc_host {
-                let _ = self.set_value(&format!("capabilities.{}.grpc_ip", target), Value::String(gh.clone()));
-            }
-            if let Some(gp) = self.cli_args.grpc_port {
-                let _ = self.set_value(&format!("capabilities.{}.grpc_port", target), Value::String(gp.to_string()));
-            }
-        }
+        self.cli_override_target = Some(target.clone());
+        self.cli_cap_overrides = updates.clone();
+        self.reapply_cli_mirror_overrides();
 
         if let Some(handle) = self._handle
             && let Some(lib) = crate::config::ffi::get_lib()
         {
-            let sec_cap = format!("capabilities.{}", target);
-            if let Some(host) = &self.cli_args.host
-                && let (Ok(sec_c), Ok(k_c), Ok(v_c)) = (
-                    CString::new(sec_cap.as_str()),
-                    CString::new("ip"),
-                    CString::new(host.as_str()),
-                )
-            {
-                (lib.dist_conf_set)(handle, sec_c.as_ptr(), k_c.as_ptr(), v_c.as_ptr());
-            }
-            if let Some(p) = self.cli_args.port
-                && let (Ok(sec_c), Ok(k_c), Ok(v_c)) = (
-                    CString::new(sec_cap.as_str()),
-                    CString::new("port"),
-                    CString::new(p.to_string()),
-                )
-            {
-                (lib.dist_conf_set)(handle, sec_c.as_ptr(), k_c.as_ptr(), v_c.as_ptr());
-            }
-            if let Some(gh) = &self.cli_args.grpc_host
-                && let (Ok(sec_c), Ok(k_c), Ok(v_c)) = (
-                    CString::new(sec_cap.as_str()),
-                    CString::new("grpc_ip"),
-                    CString::new(gh.as_str()),
-                )
-            {
-                (lib.dist_conf_set)(handle, sec_c.as_ptr(), k_c.as_ptr(), v_c.as_ptr());
-            }
-            if let Some(gp) = self.cli_args.grpc_port
-                && let (Ok(sec_c), Ok(k_c), Ok(v_c)) = (
-                    CString::new(sec_cap.as_str()),
-                    CString::new("grpc_port"),
-                    CString::new(gp.to_string()),
-                )
-            {
-                (lib.dist_conf_set)(handle, sec_c.as_ptr(), k_c.as_ptr(), v_c.as_ptr());
+            for (field, val) in &updates {
+                if let (Ok(caps_c), Ok(k_c), Ok(v_c)) = (
+                    CString::new("capabilities"),
+                    CString::new(format!("{}.{}", target, field)),
+                    CString::new(val.as_str()),
+                ) {
+                    (lib.dist_conf_set)(handle, caps_c.as_ptr(), k_c.as_ptr(), v_c.as_ptr());
+                }
+                if let (Ok(tgt_c), Ok(f_c), Ok(v_c)) = (
+                    CString::new(target.as_str()),
+                    CString::new(field.as_str()),
+                    CString::new(val.as_str()),
+                ) {
+                    (lib.dist_conf_set)(handle, tgt_c.as_ptr(), f_c.as_ptr(), v_c.as_ptr());
+                }
             }
         }
         Ok(())
@@ -926,7 +912,21 @@ impl AppConfig {
         default_msg.to_string()
     }
 
+    fn resolve_cli_override_addr(&self, capability: &str, host_key: &str, port_key: &str) -> Option<Result<String, String>> {
+        let target = self.cli_override_target.as_deref()?;
+        if capability != target {
+            return None;
+        }
+        if !self.cli_cap_overrides.contains_key(host_key) && !self.cli_cap_overrides.contains_key(port_key) {
+            return None;
+        }
+        Some(self.get_addr(capability, host_key, port_key))
+    }
+
     pub fn get_listen_addr(&self, capability: &str) -> Result<String, String> {
+        if let Some(res) = self.resolve_cli_override_addr(capability, "ip", "port") {
+            return res;
+        }
         if let Some(handle) = self._handle
             && let Some(lib) = crate::config::ffi::get_lib() {
                 let cap_c = CString::new(capability).map_err(|e| e.to_string())?;
@@ -938,6 +938,9 @@ impl AppConfig {
     }
 
     pub fn get_grpc_listen_addr(&self, capability: &str) -> Result<String, String> {
+        if let Some(res) = self.resolve_cli_override_addr(capability, "grpc_ip", "grpc_port") {
+            return res;
+        }
         if let Some(handle) = self._handle
             && let Some(lib) = crate::config::ffi::get_lib() {
                 let cap_c = CString::new(capability).map_err(|e| e.to_string())?;
@@ -1089,6 +1092,7 @@ impl AppConfig {
                     }
                 }
                 self.data = yml_val;
+                self.reapply_cli_mirror_overrides();
             }
         }
     }
@@ -1175,25 +1179,35 @@ impl AppConfig {
         }
     }
 
-    pub fn on_registry_update<F>(&mut self, cb: F) 
+    pub fn on_registry_update<F>(&mut self, cb: F)
     where F: Fn(serde_json::Value) + Send + Sync + 'static {
         if let Some(handle) = self._handle
             && let Some(lib) = crate::config::ffi::get_lib() {
-                
-                *get_reg_cb().lock().unwrap() = Some(Box::new(cb));
-                
-                extern "C" fn internal_reg_cb(_handle: usize, json_ptr: *const std::os::raw::c_char) {
+                extern "C" fn internal_reg_cb(cb_handle: usize, json_ptr: *const std::os::raw::c_char) {
                     if !json_ptr.is_null() {
                         let json_str = unsafe { std::ffi::CStr::from_ptr(json_ptr).to_string_lossy() };
                         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&json_str)
                             && let Ok(guard) = get_reg_cb().lock()
-                            && let Some(cb) = guard.as_ref() {
-                                cb(val);
+                        {
+                            for (registered_handle, cb) in guard.iter() {
+                                if *registered_handle == cb_handle {
+                                    cb(val.clone());
+                                }
+                            }
                         }
                     }
                 }
 
-                (lib.dist_conf_on_registry_update)(handle, internal_reg_cb);
+                let should_register = {
+                    let mut guard = get_reg_cb().lock().unwrap();
+                    let already_registered = guard.iter().any(|(h, _)| *h == handle);
+                    guard.push((handle, Box::new(cb)));
+                    !already_registered
+                };
+
+                if should_register {
+                    (lib.dist_conf_on_registry_update)(handle, internal_reg_cb);
+                }
         }
     }
 
@@ -1215,6 +1229,9 @@ impl Drop for AppConfig {
     fn drop(&mut self) {
         if let Some(handle) = self._handle {
             if let Ok(mut guard) = get_live_cb().lock() {
+                guard.retain(|(h, _)| *h != handle);
+            }
+            if let Ok(mut guard) = get_reg_cb().lock() {
                 guard.retain(|(h, _)| *h != handle);
             }
             if let Some(lib) = crate::config::ffi::get_lib() {
@@ -1251,6 +1268,8 @@ mod tests {
             cli_args: ToolboxArgs::default(),
             logger: ensure_safe_logger(None),
             status: ConfigStatus::default(),
+            cli_override_target: None,
+            cli_cap_overrides: std::collections::HashMap::new(),
             _handle: None,
             _live_cb: None,
             _reg_cb: None,
@@ -1272,6 +1291,8 @@ mod tests {
             cli_args: ToolboxArgs::default(),
             logger: ensure_safe_logger(None),
             status: ConfigStatus::default(),
+            cli_override_target: None,
+            cli_cap_overrides: std::collections::HashMap::new(),
             _handle: None,
             _live_cb: None,
             _reg_cb: None,
@@ -1293,6 +1314,8 @@ mod tests {
             cli_args: ToolboxArgs::default(),
             logger: ensure_safe_logger(None),
             status: ConfigStatus::default(),
+            cli_override_target: None,
+            cli_cap_overrides: std::collections::HashMap::new(),
             _handle: None,
             _live_cb: None,
             _reg_cb: None,
@@ -1346,6 +1369,8 @@ mod tests {
             cli_args: ToolboxArgs::default(),
             logger: ensure_safe_logger(None),
             status: ConfigStatus::default(),
+            cli_override_target: None,
+            cli_cap_overrides: std::collections::HashMap::new(),
             _handle: None,
             _live_cb: None,
             _reg_cb: None,
@@ -1365,6 +1390,8 @@ mod tests {
             cli_args: ToolboxArgs::default(),
             logger: ensure_safe_logger(None),
             status: ConfigStatus::default(),
+            cli_override_target: None,
+            cli_cap_overrides: std::collections::HashMap::new(),
             _handle: None,
             _live_cb: None,
             _reg_cb: None,
@@ -1391,6 +1418,8 @@ mod tests {
             cli_args: ToolboxArgs::default(),
             logger: ensure_safe_logger(None),
             status: ConfigStatus::default(),
+            cli_override_target: None,
+            cli_cap_overrides: std::collections::HashMap::new(),
             _handle: None,
             _live_cb: None,
             _reg_cb: None,
@@ -1408,6 +1437,8 @@ mod tests {
             cli_args: ToolboxArgs::default(),
             logger: ensure_safe_logger(None),
             status: ConfigStatus::default(),
+            cli_override_target: None,
+            cli_cap_overrides: std::collections::HashMap::new(),
             _handle: None,
             _live_cb: None,
             _reg_cb: None,
@@ -1434,6 +1465,8 @@ mod tests {
             },
             logger: ensure_safe_logger(None),
             status: ConfigStatus::default(),
+            cli_override_target: None,
+            cli_cap_overrides: std::collections::HashMap::new(),
             _handle: None,
             _live_cb: None,
             _reg_cb: None,

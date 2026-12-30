@@ -29,9 +29,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub mod models;
 pub use models::{
-    AtomicChannelEntry, AtomicEdgeEntry, ChannelMetric, DEFAULT_REPORTER_TTL_MS, EdgeReport,
-    IngestPayload, IngestResponse, MAX_CHANNELS_PER_EDGE, MAX_EDGES, MAX_PAYLOAD_SUMMARY_BYTES,
-    MAX_REPORTERS, OVERFLOW_CHANNEL_NAME, ReporterHealth, sanitize_payload_summary,
+    AtomicChannelEntry, AtomicEdgeEntry, ChannelMetric, DEFAULT_REPORTER_TTL_MS,
+    DEFAULT_STARTUP_WINDOW_MS, EdgeReport, IngestPayload, IngestResponse, MAX_CHANNELS_PER_EDGE,
+    MAX_EDGES, MAX_PAYLOAD_SUMMARY_BYTES, MAX_REPORTERS, OVERFLOW_CHANNEL_NAME, ReporterHealth,
+    sanitize_payload_summary,
 };
 
 // -----------------------------------------------------------------------------
@@ -39,6 +40,9 @@ pub use models::{
 // -----------------------------------------------------------------------------
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+static CONFIGURED_ENABLED: AtomicBool = AtomicBool::new(false);
+static STARTUP_DEADLINE_MS: AtomicI64 = AtomicI64::new(0);
+static OUTGOING_SEQ: AtomicU64 = AtomicU64::new(0);
 static REPORTER_TTL_MS: AtomicI64 = AtomicI64::new(DEFAULT_REPORTER_TTL_MS);
 static REPORTER_LAST_SUCCESS_MS: AtomicI64 = AtomicI64::new(0);
 static REPORTER_LAST_ERROR_MS: AtomicI64 = AtomicI64::new(0);
@@ -48,6 +52,7 @@ static REPORTER_LAST_LATENCY_MS: AtomicI64 = AtomicI64::new(0);
 struct ReporterState {
     running: bool,
     stop: bool,
+    wake_gen: u64,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -58,11 +63,26 @@ fn reporter_ctl() -> &'static (Mutex<ReporterState>, Condvar) {
             Mutex::new(ReporterState {
                 running: false,
                 stop: false,
+                wake_gen: 0,
                 handle: None,
             }),
             Condvar::new(),
         )
     })
+}
+
+fn toggle_mu() -> &'static Mutex<()> {
+    static MU: OnceLock<Mutex<()>> = OnceLock::new();
+    MU.get_or_init(|| Mutex::new(()))
+}
+
+fn mono_epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+fn now_mono_ms() -> i64 {
+    (mono_epoch().elapsed().as_millis() as i64).saturating_add(1)
 }
 
 fn wiretap_logger_lock() -> &'static RwLock<Arc<dyn Logger>> {
@@ -165,6 +185,8 @@ pub fn get_instance_id() -> String {
 
 struct RemoteReporterState {
     last_seen_ms: i64,
+    last_seq: u64,
+    last_timestamp: String,
     edges: Vec<EdgeReport>,
 }
 
@@ -217,8 +239,9 @@ pub fn is_enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
-#[inline(always)]
 pub fn set_enabled(on: bool) {
+    let _guard = toggle_mu().lock().unwrap_or_else(|e| e.into_inner());
+    STARTUP_DEADLINE_MS.store(0, Ordering::Relaxed);
     ENABLED.store(on, Ordering::Relaxed);
 }
 
@@ -321,8 +344,27 @@ pub fn configure_from_config(service_name: &str, app_config: &AppConfig) {
         })
         .unwrap_or_default();
 
-    let initial_enabled = raw_enabled.is_empty() || raw_enabled.eq_ignore_ascii_case("true");
-    set_enabled(initial_enabled);
+    let target_enabled = raw_enabled.trim().eq_ignore_ascii_case("true");
+    CONFIGURED_ENABLED.store(target_enabled, Ordering::Relaxed);
+
+    let mut eff_window_ms = DEFAULT_STARTUP_WINDOW_MS;
+    if let Some(raw_win) = app_config
+        .get_local("wiretap_startup_window_ms")
+        .map(yaml_scalar_to_string)
+        .filter(|s| !s.is_empty())
+    {
+        match raw_win.parse::<i64>() {
+            Ok(parsed) if parsed >= 0 => {
+                eff_window_ms = parsed;
+            }
+            _ => {
+                get_logger().warning(&format!(
+                    "WireTap: invalid local.wiretap_startup_window_ms '{}'; keeping default {}ms",
+                    raw_win, eff_window_ms
+                ));
+            }
+        }
+    }
 
     let custom_hub = app_config
         .get_local("wiretap_hub_url")
@@ -364,8 +406,24 @@ pub fn configure_from_config(service_name: &str, app_config: &AppConfig) {
         }
     }
 
-    if get_local_service() != "web_interface" {
-        let (mu, _cv) = reporter_ctl();
+    if get_local_service() == "web_interface" {
+        set_enabled(target_enabled);
+    } else {
+        {
+            let _guard = toggle_mu().lock().unwrap_or_else(|e| e.into_inner());
+            CONFIGURED_ENABLED.store(target_enabled, Ordering::Relaxed);
+            if target_enabled {
+                STARTUP_DEADLINE_MS.store(0, Ordering::Relaxed);
+                ENABLED.store(true, Ordering::Relaxed);
+            } else if eff_window_ms > 0 {
+                ENABLED.store(true, Ordering::Relaxed);
+                STARTUP_DEADLINE_MS.store(now_mono_ms().saturating_add(eff_window_ms), Ordering::Relaxed);
+            } else {
+                STARTUP_DEADLINE_MS.store(0, Ordering::Relaxed);
+                ENABLED.store(false, Ordering::Relaxed);
+            }
+        }
+        let (mu, cv) = reporter_ctl();
         let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
         if !st.running {
             st.stop = false;
@@ -378,6 +436,9 @@ pub fn configure_from_config(service_name: &str, app_config: &AppConfig) {
             } else {
                 st.running = false;
             }
+        } else {
+            st.wake_gen = st.wake_gen.wrapping_add(1);
+            cv.notify_all();
         }
     }
 }
@@ -500,26 +561,56 @@ fn post_ingest_once(hub_url: &str, body_json: &str) -> Option<IngestResponse> {
     serde_json::from_str::<IngestResponse>(raw_resp[body_start..].trim()).ok()
 }
 
+fn maybe_expire_startup_window() {
+    if STARTUP_DEADLINE_MS.load(Ordering::Relaxed) <= 0 {
+        return;
+    }
+    let _guard = toggle_mu().lock().unwrap_or_else(|e| e.into_inner());
+    let deadline = STARTUP_DEADLINE_MS.load(Ordering::Relaxed);
+    if deadline > 0 && now_mono_ms() >= deadline {
+        STARTUP_DEADLINE_MS.store(0, Ordering::Relaxed);
+        ENABLED.store(CONFIGURED_ENABLED.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+}
+
+fn next_reporter_wait() -> Duration {
+    let deadline = STARTUP_DEADLINE_MS.load(Ordering::Relaxed);
+    if deadline <= 0 {
+        return Duration::from_secs(2);
+    }
+    let rem_ms = deadline - now_mono_ms();
+    if rem_ms <= 0 {
+        return Duration::from_millis(10);
+    }
+    Duration::from_millis((rem_ms as u64).clamp(20, 2000))
+}
+
 fn reporter_loop() {
     let (mu, cv) = reporter_ctl();
     let mut last_warn: Option<Instant> = None;
     let mut suppressed_failures: u64 = 0;
 
     loop {
+        let wait_dur = next_reporter_wait();
         {
             let st = mu.lock().unwrap_or_else(|e| e.into_inner());
             if st.stop {
                 break;
             }
+            let seen_gen = st.wake_gen;
             let (st_after, _) = cv
-                .wait_timeout_while(st, Duration::from_secs(2), |s| !s.stop)
+                .wait_timeout_while(st, wait_dur, |s| !s.stop && s.wake_gen == seen_gen)
                 .unwrap_or_else(|e| e.into_inner());
             if st_after.stop {
                 break;
             }
+            if st_after.wake_gen != seen_gen {
+                continue;
+            }
         }
         let hub = get_web_hub_url();
         if hub.is_empty() {
+            maybe_expire_startup_window();
             continue;
         }
 
@@ -529,10 +620,12 @@ fn reporter_loop() {
             Vec::new()
         };
         let svc_id = get_local_service();
+        let seq_num = OUTGOING_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
         let payload = IngestPayload {
             reporter: svc_id.clone(),
             service_id: Some(svc_id),
             instance_id: Some(get_instance_id()),
+            seq: Some(seq_num),
             timestamp: chrono::Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
             enabled: is_enabled(),
             edges: current_edges,
@@ -543,13 +636,15 @@ fn reporter_loop() {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
+        let mut synced_from_hub = false;
         let push_ok = if let Ok(body_json) = serde_json::to_string(&payload) {
             if let Some(resp) = post_ingest_once(&hub, &body_json) {
                 REPORTER_LAST_LATENCY_MS.store(start.elapsed().as_millis() as i64, Ordering::Relaxed);
                 REPORTER_LAST_SUCCESS_MS.store(now_ms, Ordering::Relaxed);
                 last_warn = None;
                 suppressed_failures = 0;
-                if !resp.status.is_empty() && resp.enabled != is_enabled() {
+                if !resp.status.is_empty() {
+                    synced_from_hub = true;
                     set_enabled(resp.enabled);
                 }
                 true
@@ -559,6 +654,10 @@ fn reporter_loop() {
         } else {
             false
         };
+
+        if !synced_from_hub {
+            maybe_expire_startup_window();
+        }
 
         if !push_ok {
             REPORTER_DROPPED_REPORTS.fetch_add(1, Ordering::Relaxed);
@@ -1134,9 +1233,25 @@ pub fn merge_remote_payload(payload: IngestPayload) {
     let normalized = normalize_remote_edges(&edges_in, now_ms);
     let ttl_ms = REPORTER_TTL_MS.load(Ordering::Relaxed);
 
+    let incoming_seq = payload.seq.unwrap_or(0);
+    let incoming_ts = payload.timestamp.clone();
+
     if let Ok(mut remotes) = get_remote_reporters().write() {
         if ttl_ms > 0 {
             remotes.retain(|_, st| now_ms - st.last_seen_ms <= ttl_ms);
+        }
+        if let Some(existing) = remotes.get(&instance_key) {
+            if incoming_seq > 0 && existing.last_seq > 0 && incoming_seq < existing.last_seq {
+                return;
+            }
+            if incoming_seq == 0
+                && existing.last_seq == 0
+                && !incoming_ts.is_empty()
+                && !existing.last_timestamp.is_empty()
+                && incoming_ts < existing.last_timestamp
+            {
+                return;
+            }
         }
         if !remotes.contains_key(&instance_key) && remotes.len() >= MAX_REPORTERS {
             if let Some(oldest_key) = remotes
@@ -1151,6 +1266,8 @@ pub fn merge_remote_payload(payload: IngestPayload) {
             instance_key,
             RemoteReporterState {
                 last_seen_ms: now_ms,
+                last_seq: incoming_seq,
+                last_timestamp: incoming_ts,
                 edges: normalized,
             },
         );
@@ -1184,6 +1301,8 @@ pub fn merge_remote_snapshot(incoming: &[EdgeReport]) {
             "_legacy_remote".to_string(),
             RemoteReporterState {
                 last_seen_ms: now_ms,
+                last_seq: 0,
+                last_timestamp: String::new(),
                 edges: merged,
             },
         );

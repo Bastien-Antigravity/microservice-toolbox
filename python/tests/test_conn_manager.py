@@ -175,9 +175,9 @@ def test_network_manager_connect_capability_resolution():
     mock_ac.config.common.public_ip = "198.51.100.1"
     mock_ac.get_listen_addr.return_value = "10.0.0.15:7070"
 
-    from microservice_toolbox.conn_manager.manager import new_network_manager_with_config
+    from microservice_toolbox.conn_manager.manager import new_network_manager
 
-    nm = new_network_manager_with_config(mock_ac)
+    nm = new_network_manager(mock_ac)
 
     mock_conn = MagicMock()
     nm.establish_connection = MagicMock(return_value=mock_conn)
@@ -549,6 +549,32 @@ def _capture_exc(fn):
         return None
     except Exception as exc:
         return exc
+
+
+def test_managed_connection_retry_write_partial_returns_delivery_unknown():
+    from microservice_toolbox.conn_manager.errors import DeliveryUnknownError
+
+    class PartialWriteError(OSError):
+        def __init__(self, msg, bytes_written):
+            super().__init__(msg)
+            self.bytes_written = bytes_written
+
+    nm = new_network_manager(max_retries=3, base_delay_ms=5)
+    conn1 = MagicMock()
+    conn1.send.side_effect = ConnectionResetError("not sent (0 bytes)")
+    conn2 = MagicMock()
+    conn2.send.side_effect = PartialWriteError("retry partial write", bytes_written=6)
+    nm.establish_connection = MagicMock(side_effect=[conn1, conn2])
+
+    mc = nm.connect_blocking("127.0.0.1", "9105", "", "auto")
+    with pytest.raises(DeliveryUnknownError) as exc_info:
+        mc.write(b"order-retry-partial")
+
+    assert exc_info.value.bytes_written == 6
+    assert conn1.close.called
+    assert conn2.close.called
+    assert mc.current_conn is None
+    mc.close()
 
 
 

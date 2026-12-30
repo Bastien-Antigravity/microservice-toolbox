@@ -48,16 +48,20 @@ MAX_REPORTERS = 256
 MAX_CHANNELS_PER_EDGE = 128
 OVERFLOW_CHANNEL_NAME = "_overflow"
 DEFAULT_REPORTER_TTL_SEC = 15.0
+DEFAULT_STARTUP_WINDOW_SEC = 6.0
 _REDACTED_ENC_TOKEN = "ENC([REDACTED])"
 
 _BEARER_SECRET_RE = reCompile(r"\bbearer\s+[A-Za-z0-9\-._~+/=]+", reIGNORECASE)
 _KV_SECRET_RE = reCompile(
-    r"\b(password|passwd|secret|api_key|apikey|token|authorization)(\s*[:=]\s*)([^\s,&;\"']+)",
+    r"\b(password|passwd|secret|api_key|apikey|token|authorization)([\"']?\s*[:=]\s*[\"']?)([^\s,&;\"'}]+)",
     reIGNORECASE,
 )
 
 _boot_nonce: str = secretsTokenHex(4)
 _enabled: bool = False
+_configured_enabled: bool = False
+_startup_deadline_mono: float = 0.0
+_outgoing_seq: int = 0
 _local_service: str = "unknown_service"
 _instance_id: str = f"{_local_service}@{socketGethostname() or 'local'}:{osGetpid()}:{_boot_nonce}"
 _web_hub_url: str = ""
@@ -142,9 +146,11 @@ def _format_iso_ts(ts: float) -> str:
 
 
 def set_enabled(on: bool) -> None:
-    """Switches real-time connection tracking ON or OFF."""
-    global _enabled
-    _enabled = bool(on)
+    """Switches real-time connection tracking ON or OFF, cancelling any pending startup window."""
+    global _enabled, _startup_deadline_mono
+    with _lock:
+        _startup_deadline_mono = 0.0
+        _enabled = bool(on)
 
 
 def is_enabled() -> bool:
@@ -271,9 +277,10 @@ def configure_from_config(
 ) -> None:
     """
     Initializes WireTap from validated AppConfig and starts the background reporter daemon thread.
-    Zero silent fallback: reads web_interface capability and wiretap_enabled strictly from AppConfig.
+    Enables a bounded startup discovery window on non-hub microservices when wiretap_enabled
+    is false/omitted, then automatically applies the configured wiretap_enabled setting.
     """
-    global _reporter_started, _reporter_thread
+    global _reporter_started, _reporter_thread, _configured_enabled, _enabled, _startup_deadline_mono
 
     if logger is not None:
         set_logger(logger)
@@ -286,19 +293,45 @@ def configure_from_config(
     raw_enabled = str(
         raw_local
         if raw_local not in (None, "")
-        else (config.common.get("wiretap_enabled") or "true")
-    )
-    set_enabled(raw_enabled.lower() == "true")
+        else (config.common.get("wiretap_enabled") or "")
+    ).strip()
+    target_enabled = raw_enabled.lower() == "true"
+    _configured_enabled = target_enabled
+
+    eff_window_sec = DEFAULT_STARTUP_WINDOW_SEC
+    raw_win = config.get_local("wiretap_startup_window_ms")
+    if raw_win not in (None, ""):
+        raw_win_str = str(raw_win).strip()
+        if raw_win_str:
+            try:
+                if isinstance(raw_win, bool):
+                    raise ValueError("boolean is not a valid millisecond duration")
+                parsed_ms = int(raw_win_str)
+                if parsed_ms >= 0:
+                    eff_window_sec = parsed_ms / 1000.0
+                elif _reporter_logger is not None:
+                    _reporter_logger.warning(
+                        f"WireTap: negative local.wiretap_startup_window_ms '{raw_win}'; keeping default {DEFAULT_STARTUP_WINDOW_SEC * 1000:.0f}ms"
+                    )
+            except (TypeError, ValueError) as exc:
+                if _reporter_logger is not None:
+                    _reporter_logger.warning(
+                        f"WireTap: invalid local.wiretap_startup_window_ms '{raw_win}' ({exc}); keeping default {DEFAULT_STARTUP_WINDOW_SEC * 1000:.0f}ms"
+                    )
 
     custom_hub = str(config.get_local("wiretap_hub_url") or "").strip()
     if custom_hub:
         set_web_hub_url(custom_hub)
     else:
-        web_addr = config.get_listen_addr("web_interface").strip()
-        if web_addr.lower().startswith(("http://", "https://")):
-            set_web_hub_url(web_addr)
-        else:
-            set_web_hub_url(f"http://{web_addr}")
+        try:
+            web_addr = config.get_listen_addr("web_interface").strip()
+        except Exception:
+            web_addr = ""
+        if web_addr:
+            if web_addr.lower().startswith(("http://", "https://")):
+                set_web_hub_url(web_addr)
+            else:
+                set_web_hub_url(f"http://{web_addr}")
 
     raw_tok = str(config.get_local("wiretap_token") or osGetenv("BASTIEN_M2M_TOKEN") or "").strip()
     if raw_tok.startswith("ENC(") and raw_tok.endswith(")"):
@@ -311,13 +344,25 @@ def configure_from_config(
     if raw_tok:
         set_auth_token(raw_tok)
 
-    if get_local_service() != "web_interface":
-        with _lock:
-            if not _reporter_started:
-                _reporter_stop_event.clear()
-                _reporter_started = True
-                _reporter_thread = threadingThread(target=_reporter_loop, name="wiretap-reporter", daemon=True)
-                _reporter_thread.start()
+    with _lock:
+        _configured_enabled = target_enabled
+        if get_local_service() == "web_interface":
+            _startup_deadline_mono = 0.0
+            _enabled = target_enabled
+        elif target_enabled:
+            _startup_deadline_mono = 0.0
+            _enabled = True
+        elif eff_window_sec > 0.0:
+            _enabled = True
+            _startup_deadline_mono = timeMonotonic() + eff_window_sec
+        else:
+            _startup_deadline_mono = 0.0
+            _enabled = False
+        if get_local_service() != "web_interface" and not _reporter_started:
+            _reporter_stop_event.clear()
+            _reporter_started = True
+            _reporter_thread = threadingThread(target=_reporter_loop, name="wiretap-reporter", daemon=True)
+            _reporter_thread.start()
 
 
 # -----------------------------------------------------------------------------------------------
@@ -690,15 +735,33 @@ def merge_remote_payload(payload: typeDict[str, typeAny]) -> None:
     else:
         prepared_edges = raw_edges
     normalized = _normalize_remote_edges(prepared_edges, now_ts)
+    try:
+        seq = max(0, int(p.get("seq") or 0))
+    except (TypeError, ValueError):
+        seq = 0
+    ts_str = str(p.get("timestamp") or "")
     with _lock:
         if _reporter_ttl_sec > 0:
             expired = [k for k, v in _remote_reporters.items() if (now_ts - float(v["last_seen_ts"])) > _reporter_ttl_sec]
             for k in expired:
                 del _remote_reporters[k]
+        existing = _remote_reporters.get(instance_key)
+        if existing is not None:
+            ex_seq = int(existing.get("last_seq") or 0)
+            ex_ts = str(existing.get("last_timestamp") or "")
+            if seq > 0 and ex_seq > 0 and seq < ex_seq:
+                return
+            if seq == 0 and ex_seq == 0 and ts_str and ex_ts and ts_str < ex_ts:
+                return
         if instance_key not in _remote_reporters and len(_remote_reporters) >= MAX_REPORTERS:
             oldest_key = min(_remote_reporters.items(), key=lambda kv: float(kv[1]["last_seen_ts"]))[0]
             del _remote_reporters[oldest_key]
-        _remote_reporters[instance_key] = {"last_seen_ts": now_ts, "edges": normalized}
+        _remote_reporters[instance_key] = {
+            "last_seen_ts": now_ts,
+            "last_seq": seq,
+            "last_timestamp": ts_str,
+            "edges": normalized,
+        }
 
 
 def merge_remote_snapshot(incoming: typeList[typeDict[str, typeAny]]) -> None:
@@ -730,20 +793,47 @@ def reset() -> None:
 # -----------------------------------------------------------------------------------------------
 
 
+def _maybe_expire_startup_window() -> None:
+    global _enabled, _startup_deadline_mono
+    if _startup_deadline_mono <= 0.0:
+        return
+    with _lock:
+        deadline = _startup_deadline_mono
+        if deadline > 0.0 and timeMonotonic() >= deadline:
+            _startup_deadline_mono = 0.0
+            _enabled = _configured_enabled
+
+
+def _next_reporter_wait_sec() -> float:
+    deadline = _startup_deadline_mono
+    if deadline <= 0.0:
+        return 2.0
+    rem = deadline - timeMonotonic()
+    if rem <= 0.0:
+        return 0.01
+    return min(2.0, max(0.02, rem))
+
+
 def _reporter_loop() -> None:
+    global _outgoing_seq
     last_warn_mono = 0.0
-    while not _reporter_stop_event.wait(2.0):
+    while not _reporter_stop_event.wait(_next_reporter_wait_sec()):
         if not _web_hub_url:
+            _maybe_expire_startup_window()
             continue
         start_mono = timeMonotonic()
+        synced_from_hub = False
         try:
             with _lock:
                 edges_data = _local_edges_snapshot_locked() if _enabled else []
+                _outgoing_seq += 1
+                seq_num = _outgoing_seq
             svc_id = get_local_service()
             payload = {
                 "reporter": svc_id,
                 "service_id": svc_id,
                 "instance_id": get_instance_id(),
+                "seq": seq_num,
                 "timestamp": dtDateTime.now(dtTimezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "enabled": _enabled,
                 "edges": edges_data,
@@ -770,9 +860,8 @@ def _reporter_loop() -> None:
                 if resp_body:
                     parsed = jsonLoads(resp_body)
                     if isinstance(parsed, dict) and "enabled" in parsed:
-                        remote_enabled = bool(parsed["enabled"])
-                        if remote_enabled != _enabled:
-                            set_enabled(remote_enabled)
+                        synced_from_hub = True
+                        set_enabled(bool(parsed["enabled"]))
         except Exception as err:  # safe:ignore — background telemetry loop records error metrics instead of crashing service
             with _lock:
                 _reporter_health["dropped_reports"] += 1
@@ -784,3 +873,5 @@ def _reporter_loop() -> None:
                 _reporter_logger.warning(
                     f"WireTap : background telemetry push failed ({err}); dropped_reports={dropped}"
                 )
+        if not synced_from_hub:
+            _maybe_expire_startup_window()

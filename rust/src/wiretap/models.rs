@@ -26,6 +26,7 @@ pub const MAX_REPORTERS: usize = 256;
 pub const MAX_CHANNELS_PER_EDGE: usize = 128;
 pub const OVERFLOW_CHANNEL_NAME: &str = "_overflow";
 pub const DEFAULT_REPORTER_TTL_MS: i64 = 15_000;
+pub const DEFAULT_STARTUP_WINDOW_MS: i64 = 6_000;
 const REDACTED_ENC_TOKEN: &str = "ENC([REDACTED])";
 
 fn bearer_secret_re() -> &'static Regex {
@@ -36,7 +37,7 @@ fn bearer_secret_re() -> &'static Regex {
 fn kv_secret_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b(password|passwd|secret|api_key|apikey|token|authorization)(\s*[:=]\s*)([^\s,&;"']+)"#).unwrap()
+        Regex::new(r#"(?i)\b(password|passwd|secret|api_key|apikey|token|authorization)(["']?\s*[:=]\s*["']?)([^\s,&;"'}]+)"#).unwrap()
     })
 }
 
@@ -172,6 +173,8 @@ pub struct IngestPayload {
     pub service_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
     pub timestamp: String,
     pub enabled: bool,
     pub edges: Vec<EdgeReport>,

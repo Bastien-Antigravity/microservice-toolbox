@@ -22,7 +22,9 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -127,7 +129,7 @@ struct LocalTLSConfig {
   std::optional<bool> verify_client;
 
   bool ShouldVerifyClient() const {
-    return !verify_client.has_value() || verify_client.value();
+    return verify_client.has_value() ? verify_client.value() : !ca_file.empty();
   }
 
   bool IsEmpty() const {
@@ -198,15 +200,10 @@ public:
         std::string local_mode = GetLocal("config_mode");
         if (!local_mode.empty()) {
           resolved_mode = ParseConfigMode(local_mode);
+        } else if (IsLocalOnlyProfile(profile_)) {
+          resolved_mode = ConfigMode::LocalOnly;
         } else {
-          const char *legacy_fb = std::getenv("BASTIEN_ALLOW_NATIVE_CONFIG_FALLBACK");
-          if (legacy_fb && std::string(legacy_fb) == "true") {
-            resolved_mode = ConfigMode::RemoteOptional;
-          } else if (IsLocalOnlyProfile(profile_)) {
-            resolved_mode = ConfigMode::LocalOnly;
-          } else {
-            resolved_mode = ConfigMode::RemoteOptional;
-          }
+          resolved_mode = ConfigMode::RemoteOptional;
         }
       }
 
@@ -264,13 +261,16 @@ public:
   }
 
   std::string GetPublicIP() const {
-    if (data_.contains("common") && data_["common"].contains("public_ip")) {
+    std::shared_lock<std::shared_mutex> lock(data_mutex_);
+    if (data_.contains("common") && data_["common"].contains("public_ip") &&
+        data_["common"]["public_ip"].is_string()) {
       return data_["common"]["public_ip"].get<std::string>();
     }
     return "";
   }
 
   std::string GetServiceName() const {
+    std::shared_lock<std::shared_mutex> lock(data_mutex_);
     if (data_.contains("common") && data_["common"].contains("name") &&
         data_["common"]["name"].is_string()) {
       return data_["common"]["name"].get<std::string>();
@@ -302,10 +302,16 @@ public:
   }
 
   std::string GetListenAddr(const std::string &capability) const {
+    if (auto overridden = resolveCLIOverrideAddr(capability, "ip", "port"); overridden.has_value()) {
+      return *overridden;
+    }
     return validateResolvedAddr(config_->GetAddress(capability), "Capability", capability);
   }
 
   std::string GetGRPCListenAddr(const std::string &capability) const {
+    if (auto overridden = resolveCLIOverrideAddr(capability, "grpc_ip", "grpc_port"); overridden.has_value()) {
+      return *overridden;
+    }
     return validateResolvedAddr(config_->GetGRPCAddress(capability), "gRPC capability", capability);
   }
 
@@ -314,6 +320,55 @@ public:
   }
 
 private:
+  std::optional<std::string> resolveCLIOverrideAddr(const std::string &capability,
+                                                    const std::string &host_key,
+                                                    const std::string &port_key) const {
+    if (cli_override_target_.empty() || capability != cli_override_target_) {
+      return std::nullopt;
+    }
+    auto it_h = cli_cap_overrides_.find(host_key);
+    auto it_p = cli_cap_overrides_.find(port_key);
+    if (it_h == cli_cap_overrides_.end() && it_p == cli_cap_overrides_.end()) {
+      return std::nullopt;
+    }
+    std::string base_addr = (host_key == "grpc_ip") ? config_->GetGRPCAddress(capability)
+                                                    : config_->GetAddress(capability);
+    std::string base_host;
+    std::string base_port;
+    auto colon = base_addr.rfind(':');
+    if (colon != std::string::npos) {
+      std::string cand_host = base_addr.substr(0, colon);
+      if (cand_host.empty() || cand_host.front() == '[' || cand_host.find(':') == std::string::npos) {
+        base_host = std::move(cand_host);
+        base_port = base_addr.substr(colon + 1);
+      }
+    }
+    if (base_host.empty() || base_port.empty()) {
+      std::shared_lock<std::shared_mutex> lock(data_mutex_);
+      if (data_.contains("capabilities") && data_["capabilities"].contains(capability)) {
+        const auto &cap = data_["capabilities"][capability];
+        if (base_host.empty()) {
+          if (cap.contains(host_key) && cap[host_key].is_string()) {
+            base_host = cap[host_key].get<std::string>();
+          } else if (host_key != "ip" && cap.contains("ip") && cap["ip"].is_string()) {
+            base_host = cap["ip"].get<std::string>();
+          }
+        }
+        if (base_port.empty() && cap.contains(port_key)) {
+          base_port = cap[port_key].is_string() ? cap[port_key].get<std::string>() : cap[port_key].dump();
+        }
+      }
+    }
+    std::string h = (it_h != cli_cap_overrides_.end()) ? it_h->second : base_host;
+    std::string p = (it_p != cli_cap_overrides_.end()) ? it_p->second : base_port;
+    if (h.empty() || p.empty()) {
+      return std::nullopt;
+    }
+    if (h.find(':') != std::string::npos && h.front() != '[') {
+      return "[" + h + "]:" + p;
+    }
+    return h + ":" + p;
+  }
   std::string validateResolvedAddr(const std::string &addr, const std::string &label,
                                    const std::string &capability) const {
     if (!addr.empty()) {
@@ -333,7 +388,7 @@ public:
 
 
   /**
-   * Access service-specific local configuration.
+   * Access service-specific local configuration (immutable post-construction; lock-free).
    * Supports nested lookups using dot notation (e.g., "database.host").
    */
   std::string GetLocal(const std::string &key) const {
@@ -375,34 +430,64 @@ public:
 
   /**
    * Resolves TLS configuration strictly from `local.tls` (or service-scoped `local.<service>.tls`).
+   * Supports `-` <-> `_` service key normalization matching Go, Python, and Rust.
    */
   LocalTLSConfig GetLocalTLSConfig(const std::string &service_key = "") const {
     LocalTLSConfig out;
     if (!local_data_.is_object()) {
       return out;
     }
+    auto trim_str = [](std::string s) {
+      size_t start = 0;
+      while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) ++start;
+      size_t end = s.size();
+      while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1]))) --end;
+      return s.substr(start, end - start);
+    };
     auto apply_tls_obj = [&](const nlohmann::json &tls_obj) {
       if (!tls_obj.is_object()) return;
       if (tls_obj.contains("cert_file") && tls_obj["cert_file"].is_string()) {
-        out.cert_file = tls_obj["cert_file"].get<std::string>();
+        std::string v = trim_str(tls_obj["cert_file"].get<std::string>());
+        if (!v.empty()) out.cert_file = v;
       }
       if (tls_obj.contains("key_file") && tls_obj["key_file"].is_string()) {
-        out.key_file = tls_obj["key_file"].get<std::string>();
+        std::string v = trim_str(tls_obj["key_file"].get<std::string>());
+        if (!v.empty()) out.key_file = v;
       }
       if (tls_obj.contains("ca_file") && tls_obj["ca_file"].is_string()) {
-        out.ca_file = tls_obj["ca_file"].get<std::string>();
+        std::string v = trim_str(tls_obj["ca_file"].get<std::string>());
+        if (!v.empty()) out.ca_file = v;
       }
-      if (tls_obj.contains("verify_client") && tls_obj["verify_client"].is_boolean()) {
-        out.verify_client = tls_obj["verify_client"].get<bool>();
+      if (tls_obj.contains("verify_client")) {
+        const auto &vc = tls_obj["verify_client"];
+        if (vc.is_boolean()) {
+          out.verify_client = vc.get<bool>();
+        } else if (vc.is_string()) {
+          std::string low = trim_str(vc.get<std::string>());
+          std::transform(low.begin(), low.end(), low.begin(),
+                         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+          if (low == "true") out.verify_client = true;
+          else if (low == "false") out.verify_client = false;
+        }
       }
     };
     if (local_data_.contains("tls")) {
       apply_tls_obj(local_data_["tls"]);
     }
-    if (!service_key.empty() && local_data_.contains(service_key) &&
-        local_data_[service_key].is_object() &&
-        local_data_[service_key].contains("tls")) {
-      apply_tls_obj(local_data_[service_key]["tls"]);
+    if (!service_key.empty()) {
+      std::string exact = trim_str(service_key);
+      std::string under = exact;
+      std::replace(under.begin(), under.end(), '-', '_');
+      std::string dash = exact;
+      std::replace(dash.begin(), dash.end(), '_', '-');
+      for (const auto &cand : {exact, under, dash}) {
+        if (!cand.empty() && local_data_.contains(cand) &&
+            local_data_[cand].is_object() &&
+            local_data_[cand].contains("tls")) {
+          apply_tls_obj(local_data_[cand]["tls"]);
+          break;
+        }
+      }
     }
     return out;
   }
@@ -411,6 +496,7 @@ public:
    * Reads an optional string setting from capabilities.<capName>.<key>.
    */
   std::string GetCapabilityString(const std::string &cap_name, const std::string &key) const {
+    std::shared_lock<std::shared_mutex> lock(data_mutex_);
     if (!data_.is_object() || !data_.contains("capabilities") || !data_["capabilities"].is_object()) {
       return "";
     }
@@ -429,6 +515,7 @@ public:
    * Access the 'common' configuration block.
    */
   nlohmann::json GetCommon() const {
+    std::shared_lock<std::shared_mutex> lock(data_mutex_);
     if (data_.contains("common")) {
       return data_["common"];
     }
@@ -437,15 +524,22 @@ public:
 
   void OnLiveConfUpdate(std::function<void(const std::string&)> callback) {
     config_->OnLiveConfUpdate([this, callback](const std::string& json_data) {
+        SyncFromBridge(); // Refresh local mirror BEFORE invoking user callback
+        {
+          std::unique_lock<std::shared_mutex> lock(data_mutex_);
+          if (status_.mode != ConfigMode::LocalOnly) {
+            status_.remote_sync = RemoteSyncState::Connected;
+            status_.source = "distributed_config_remote";
+          }
+        }
         callback(json_data);
-        SyncFromBridge(); // Keep local mirror updated
     });
   }
 
   void OnRegistryUpdate(std::function<void(const std::string&)> callback) {
     config_->OnRegistryUpdate([this, callback](const std::string& json_data) {
-        callback(json_data);
         SyncFromBridge();
+        callback(json_data);
     });
   }
 
@@ -456,11 +550,21 @@ public:
   distconf::DistConfig &GetRawConfig() { return *config_; }
   const std::string &GetProfile() const { return profile_; }
   const CLIArgs &GetArgs() const { return args_; }
-  ConfigStatus GetStatus() const { return status_; }
+  ConfigStatus GetStatus() const {
+    std::shared_lock<std::shared_mutex> lock(data_mutex_);
+    return status_;
+  }
 
   void ValidateUniquePorts() const {
-    if (!data_.contains("capabilities") || !data_["capabilities"].is_object()) {
-      return;
+    std::vector<std::string> cap_names;
+    {
+      std::shared_lock<std::shared_mutex> lock(data_mutex_);
+      if (!data_.contains("capabilities") || !data_["capabilities"].is_object()) {
+        return;
+      }
+      for (auto it = data_["capabilities"].begin(); it != data_["capabilities"].end(); ++it) {
+        cap_names.push_back(it.key());
+      }
     }
 
     struct Endpoint {
@@ -535,8 +639,7 @@ public:
       check_and_add(host, p, desc);
     };
 
-    for (auto it = data_["capabilities"].begin(); it != data_["capabilities"].end(); ++it) {
-      const auto &cap_name = it.key();
+    for (const auto &cap_name : cap_names) {
       std::string lAddr, gAddr, rAddr;
       try { lAddr = GetListenAddr(cap_name); } catch (...) {}
       try { gAddr = GetGRPCListenAddr(cap_name); } catch (...) {}
@@ -551,22 +654,49 @@ private:
   std::string profile_;
   std::shared_ptr<Logger> logger_;
   std::unique_ptr<distconf::DistConfig> config_;
+  mutable std::shared_mutex data_mutex_;
   nlohmann::json data_;
   nlohmann::json local_data_;
+  std::string cli_override_target_;
+  std::map<std::string, std::string> cli_cap_overrides_;
   CLIArgs args_;
   ConfigStatus status_;
+
+  void ReapplyCLIMirrorLocked() {
+    if (!args_.name.empty()) {
+      data_["common"]["name"] = args_.name;
+    }
+    if (!cli_override_target_.empty() && !cli_cap_overrides_.empty()) {
+      if (!data_.contains("capabilities") || !data_["capabilities"].is_object()) {
+        data_["capabilities"] = nlohmann::json::object();
+      }
+      if (!data_["capabilities"].contains(cli_override_target_) ||
+          !data_["capabilities"][cli_override_target_].is_object()) {
+        data_["capabilities"][cli_override_target_] = nlohmann::json::object();
+      }
+      for (const auto &kv : cli_cap_overrides_) {
+        data_["capabilities"][cli_override_target_][kv.first] = kv.second;
+      }
+    }
+  }
 
   void SyncFromBridge() {
     try {
       std::string json_raw = config_->GetFullConfig();
-      data_ = nlohmann::json::parse(json_raw);
-      logger_->Info("Full FFI Bridge Sync completed successfully");
-    } catch (const std::exception &) {
+      nlohmann::json parsed = nlohmann::json::parse(json_raw);
+      {
+        std::unique_lock<std::shared_mutex> lock(data_mutex_);
+        data_ = std::move(parsed);
+        ReapplyCLIMirrorLocked();
+      }
+      logger_->Debug("Full FFI Bridge Sync completed successfully");
+    } catch (const std::exception &e) {
       std::string err = config_->GetLastError();
       if (!err.empty()) {
-        logger_->Warning(err);
+        logger_->Warning("FFI Bridge Sync failed (preserving last valid snapshot): " + err);
+      } else {
+        logger_->Warning(std::string("FFI Bridge Sync failed (preserving last valid snapshot): ") + e.what());
       }
-      data_ = nlohmann::json::object();
     }
   }
 
@@ -654,15 +784,17 @@ private:
   }
 
   void ApplyCLIOverrides() {
-    if (!args_.name.empty()) {
-      data_["common"]["name"] = args_.name;
-    }
-
     std::string target = args_.name;
-    if (target.empty() && data_.contains("common") &&
-        data_["common"].contains("name") &&
-        data_["common"]["name"].is_string()) {
-      target = data_["common"]["name"].get<std::string>();
+    {
+      std::unique_lock<std::shared_mutex> lock(data_mutex_);
+      if (!args_.name.empty()) {
+        data_["common"]["name"] = args_.name;
+      }
+      if (target.empty() && data_.contains("common") &&
+          data_["common"].contains("name") &&
+          data_["common"]["name"].is_string()) {
+        target = data_["common"]["name"].get<std::string>();
+      }
     }
 
     const bool has_net_override =
@@ -674,36 +806,23 @@ private:
           "an explicit service name (--name or common.name)");
     }
 
-    std::string sec_cap = "capabilities." + target;
-    if (!args_.host.empty() || args_.port != 0) {
-      if (!data_.contains("capabilities"))
-        data_["capabilities"] = nlohmann::json::object();
-      if (!data_["capabilities"].contains(target))
-        data_["capabilities"][target] = nlohmann::json::object();
+    if (has_net_override) {
+      std::map<std::string, std::string> updates;
+      if (!args_.host.empty()) updates["ip"] = args_.host;
+      if (args_.port != 0) updates["port"] = std::to_string(args_.port);
+      if (!args_.grpc_host.empty()) updates["grpc_ip"] = args_.grpc_host;
+      if (args_.grpc_port != 0) updates["grpc_port"] = std::to_string(args_.grpc_port);
 
-      if (!args_.host.empty()) {
-        data_["capabilities"][target]["ip"] = args_.host;
-        config_->Set(sec_cap, "ip", args_.host);
+      {
+        std::unique_lock<std::shared_mutex> lock(data_mutex_);
+        cli_override_target_ = target;
+        cli_cap_overrides_ = updates;
+        ReapplyCLIMirrorLocked();
       }
-      if (args_.port != 0) {
-        data_["capabilities"][target]["port"] = std::to_string(args_.port);
-        config_->Set(sec_cap, "port", std::to_string(args_.port));
-      }
-    }
 
-    if (!args_.grpc_host.empty() || args_.grpc_port != 0) {
-      if (!data_.contains("capabilities"))
-        data_["capabilities"] = nlohmann::json::object();
-      if (!data_["capabilities"].contains(target))
-        data_["capabilities"][target] = nlohmann::json::object();
-
-      if (!args_.grpc_host.empty()) {
-        data_["capabilities"][target]["grpc_ip"] = args_.grpc_host;
-        config_->Set(sec_cap, "grpc_ip", args_.grpc_host);
-      }
-      if (args_.grpc_port != 0) {
-        data_["capabilities"][target]["grpc_port"] = std::to_string(args_.grpc_port);
-        config_->Set(sec_cap, "grpc_port", std::to_string(args_.grpc_port));
+      for (const auto &kv : updates) {
+        config_->Set("capabilities", target + "." + kv.first, kv.second);
+        config_->Set(target, kv.first, kv.second);
       }
     }
 

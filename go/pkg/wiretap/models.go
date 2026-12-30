@@ -64,6 +64,7 @@ type IngestPayload struct {
 	Reporter   string       `json:"reporter"`
 	ServiceID  string       `json:"service_id,omitempty"`
 	InstanceID string       `json:"instance_id,omitempty"`
+	Seq        uint64       `json:"seq,omitempty"`
 	Timestamp  string       `json:"timestamp"`
 	Enabled    bool         `json:"enabled"`
 	Edges      []EdgeReport `json:"edges"`
@@ -128,13 +129,16 @@ const (
 	OverflowChannelName = "_overflow"
 	// DefaultReporterTTL expires stale remote reporter snapshots when a service stops reporting.
 	DefaultReporterTTL = 15 * time.Second
+	// DefaultStartupWindow temporarily enables WireTap on non-hub services at boot to capture
+	// initial peer discovery addresses before applying the configured wiretap_enabled setting.
+	DefaultStartupWindow = 6 * time.Second
 
 	redactedENCToken = "ENC([REDACTED])"
 )
 
 var (
 	bearerSecretRE = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9\-._~+/=]+`)
-	kvSecretRE     = regexp.MustCompile(`(?i)\b(password|passwd|secret|api_key|apikey|token|authorization)(\s*[:=]\s*)([^\s,&;"']+)`)
+	kvSecretRE     = regexp.MustCompile(`(?i)\b(password|passwd|secret|api_key|apikey|token|authorization)(["']?\s*[:=]\s*["']?)([^\s,&;"'}]+)`)
 )
 
 func containsASCIIFold(haystack, needleLower string) bool {

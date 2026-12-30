@@ -17,7 +17,7 @@ KEY PARAMETERS:
 """
 
 from base64 import b64decode as base64B64Decode, b64encode as base64B64Encode
-from dataclasses import asdict as dcAsdict, fields as dcFields, is_dataclass as dcIs_dataclass
+from dataclasses import asdict as dcAsdict, fields as dcFields, is_dataclass as dcIsDataclass
 from enum import Enum as enumEnum
 from json import JSONEncoder as jsonJSONEncoder, dumps as jsonDumps, loads as jsonLoads
 from time import time as timeTime
@@ -41,7 +41,7 @@ class BusinessEncoder(jsonJSONEncoder):
     # -----------------------------------------------------------------------------------------------
 
     def default(self, obj: typeAny) -> typeAny:
-        if dcIs_dataclass(obj):
+        if dcIsDataclass(obj):
             return dcAsdict(obj)
         if isinstance(obj, enumEnum):
             return obj.value
@@ -67,7 +67,7 @@ def _coerce_value(value: typeAny, target_type: typeAny) -> typeAny:
             return base64B64Decode(value)
         if issubclass(target_type, enumEnum) and not isinstance(value, target_type):
             return target_type(value)
-        if dcIs_dataclass(target_type) and isinstance(value, dict):
+        if dcIsDataclass(target_type) and isinstance(value, dict):
             return _coerce_dataclass(value, target_type)
     return value
 
@@ -96,7 +96,7 @@ def serialize(obj: typeAny) -> bytes:
 def deserialize(data: bytes, target_class: typeAny) -> typeAny:
     """Converts a JSON byte array back into a business object or dataclass."""
     raw = jsonLoads(data.decode("utf-8"))
-    if dcIs_dataclass(target_class) and isinstance(raw, dict):
+    if dcIsDataclass(target_class) and isinstance(raw, dict):
         return _coerce_dataclass(raw, target_class)
     return raw
 

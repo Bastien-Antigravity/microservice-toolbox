@@ -55,6 +55,7 @@ class LifecycleManager:
         self._lock = threadingLock()
         self._cleanups: typeList[typeTuple[str, CancelShutdownFunc]] = []
         self._shutting_down: bool = False
+        self._done_event = threadingEvent()
         self.logger = ensure_safe_logger(logger)
         self._shutdown_event = threadingEvent()
         self.hook_timeout = hook_timeout
@@ -113,51 +114,72 @@ class LifecycleManager:
 
     def execute_cleanups(self) -> None:
         """Executes registered cleanups in reverse order (LIFO) with cooperative cancel tokens.
-        Idempotent: subsequent invocations after shutdown starts are no-ops.
+        Idempotent: concurrent callers wait until the active cleanup sequence completes.
         """
         with self._lock:
             if self._shutting_down:
-                return
-            self._shutting_down = True
-            hooks = list(self._cleanups)
-            self._cleanups.clear()
-            timeout = self.hook_timeout
-
-        for name, fn in reversed(hooks):
-            self.logger.info("{0} : Running cleanup '{1}'...".format(self.Name, name))
-            cancel_event = threadingEvent()
-            if timeout and timeout > 0:
-                err_holder: typeList[Exception] = []
-
-                def _run_hook(
-                    target_fn: CancelShutdownFunc = fn,
-                    ev: threadingEvent = cancel_event,
-                    holder: typeList[Exception] = err_holder,
-                ) -> None:
-                    try:
-                        target_fn(ev)
-                    except Exception as exc:
-                        holder.append(exc)
-
-                worker = threadingThread(target=_run_hook, daemon=True)
-                worker.start()
-                worker.join(timeout=timeout)
-                if worker.is_alive():
-                    cancel_event.set()
-                    self.logger.error(
-                        "{0} : Cleanup '{1}' timed out after {2}s; cancellation signaled, advancing to remaining hooks".format(
-                            self.Name, name, timeout
-                        )
-                    )
-                elif err_holder:
-                    self.logger.error("{0} : Cleanup '{1}' failed: {2}".format(self.Name, name, err_holder[0]))
+                already_running = True
             else:
-                try:
-                    fn(cancel_event)
-                except Exception as e:
-                    self.logger.error("{0} : Cleanup '{1}' failed: {2}".format(self.Name, name, e))
+                already_running = False
+                self._shutting_down = True
+                hooks = list(self._cleanups)
+                self._cleanups.clear()
+                timeout = self.hook_timeout
 
-        self.logger.info("{0} : Clean shutdown completed.".format(self.Name))
+        if already_running:
+            self._done_event.wait()
+            return
+
+        failed_count = 0
+        timed_out_count = 0
+        try:
+            for name, fn in reversed(hooks):
+                self.logger.info("{0} : Running cleanup '{1}'...".format(self.Name, name))
+                cancel_event = threadingEvent()
+                if timeout and timeout > 0:
+                    err_holder: typeList[BaseException] = []
+
+                    def _run_hook(
+                        target_fn: CancelShutdownFunc = fn,
+                        ev: threadingEvent = cancel_event,
+                        holder: typeList[BaseException] = err_holder,
+                    ) -> None:
+                        try:
+                            target_fn(ev)
+                        except BaseException as exc:
+                            holder.append(exc)
+
+                    worker = threadingThread(target=_run_hook, daemon=True)
+                    worker.start()
+                    worker.join(timeout=timeout)
+                    if worker.is_alive():
+                        cancel_event.set()
+                        timed_out_count += 1
+                        self.logger.error(
+                            "{0} : Cleanup '{1}' timed out after {2}s; cancellation signaled, advancing to remaining hooks".format(
+                                self.Name, name, timeout
+                            )
+                        )
+                    elif err_holder:
+                        failed_count += 1
+                        self.logger.error("{0} : Cleanup '{1}' failed: {2}".format(self.Name, name, err_holder[0]))
+                else:
+                    try:
+                        fn(cancel_event)
+                    except BaseException as e:
+                        failed_count += 1
+                        self.logger.error("{0} : Cleanup '{1}' failed: {2}".format(self.Name, name, e))
+
+            if failed_count > 0 or timed_out_count > 0:
+                self.logger.warning(
+                    "{0} : Shutdown completed with {1} failed and {2} timed-out hook(s); timed-out workers may still be running.".format(
+                        self.Name, failed_count, timed_out_count
+                    )
+                )
+            else:
+                self.logger.info("{0} : Clean shutdown completed.".format(self.Name))
+        finally:
+            self._done_event.set()
 
     _execute_cleanups = execute_cleanups
 
@@ -165,6 +187,7 @@ class LifecycleManager:
 # -----------------------------------------------------------------------------------------------
 
 
+# compat:reexport
 def new_manager(hook_timeout: float = LifecycleManager.DEFAULT_HOOK_TIMEOUT) -> LifecycleManager:
     """Creates a new lifecycle manager with default logging and bounded hook timeout."""
     return LifecycleManager(hook_timeout=hook_timeout)
@@ -173,6 +196,7 @@ def new_manager(hook_timeout: float = LifecycleManager.DEFAULT_HOOK_TIMEOUT) -> 
 # -----------------------------------------------------------------------------------------------
 
 
+# compat:reexport
 def new_manager_with_logger(
     logger: Logger, hook_timeout: float = LifecycleManager.DEFAULT_HOOK_TIMEOUT
 ) -> LifecycleManager:

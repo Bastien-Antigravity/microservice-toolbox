@@ -10,7 +10,7 @@ YAML_FILE="$ROOT_DIR/integration/expansion_test.yaml"
 BIN_DIR="$ROOT_DIR/bin"
 mkdir -p "$BIN_DIR"
 
-# Locate libdistconf shared library & header (~/.bastien/lib or sibling checkout)
+# Locate libdistconf shared library (~/.bastien/lib or sibling checkout)
 DISTCONF_DIR=""
 DISTCONF_LIB=""
 for candidate in \
@@ -21,9 +21,11 @@ for candidate in \
         continue
     fi
     if [ -f "$candidate" ]; then
-        candidate="$(dirname "$candidate")"
+        DISTCONF_LIB="$candidate"
+        DISTCONF_DIR="$(dirname "$candidate")"
+        break
     fi
-    if [ -d "$candidate" ] && [ -f "$candidate/libdistconf.h" ]; then
+    if [ -d "$candidate" ]; then
         if [ -f "$candidate/libdistconf.dylib" ]; then
             DISTCONF_DIR="$candidate"
             DISTCONF_LIB="$candidate/libdistconf.dylib"
@@ -36,34 +38,28 @@ for candidate in \
     fi
 done
 
-if [ -z "$DISTCONF_DIR" ]; then
-    echo "ERROR: libdistconf shared library and libdistconf.h not found (run 'make build-lib' first)." >&2
+if [ -z "$DISTCONF_LIB" ]; then
+    echo "ERROR: libdistconf shared library not found (run 'make build-lib' first)." >&2
     exit 1
 fi
 
-PYTHON_BIN="${PYTHON_BIN:-python3}"
-if [ -x "$ROOT_DIR/../obsidian-brain/08-Squad-Agent/.venv/bin/python" ] && ! "$PYTHON_BIN" -c "import yaml" >/dev/null 2>&1; then
-    PYTHON_BIN="$ROOT_DIR/../obsidian-brain/08-Squad-Agent/.venv/bin/python"
-fi
-
-BACKUP_PATH=""
-if [ -e "$ROOT_DIR/standalone.yaml" ] || [ -L "$ROOT_DIR/standalone.yaml" ]; then
-    BACKUP_PATH="$ROOT_DIR/standalone.yaml.expansion_bak.$$"
-    mv "$ROOT_DIR/standalone.yaml" "$BACKUP_PATH"
+if [ -z "${PYTHON_BIN:-}" ]; then
+    if [ -x "$ROOT_DIR/.venv/bin/python" ]; then
+        PYTHON_BIN="$ROOT_DIR/.venv/bin/python"
+    elif [ -x "$ROOT_DIR/python/.venv/bin/python" ]; then
+        PYTHON_BIN="$ROOT_DIR/python/.venv/bin/python"
+    elif [ -x "$ROOT_DIR/../obsidian-brain/08-Squad-Agent/.venv/bin/python" ]; then
+        PYTHON_BIN="$ROOT_DIR/../obsidian-brain/08-Squad-Agent/.venv/bin/python"
+    else
+        PYTHON_BIN="python3"
+    fi
 fi
 
 cleanup() {
     rm -f \
-        "$ROOT_DIR/standalone.yaml" \
-        "$ROOT_DIR/go/standalone.yaml" \
-        "$ROOT_DIR/rust/standalone.yaml" \
-        "$ROOT_DIR/cpp/standalone.yaml" \
         "$BIN_DIR/go_expansion_check" \
         "$BIN_DIR/rust_expansion_check" \
         "$BIN_DIR/cpp_expansion_check"
-    if [ -n "$BACKUP_PATH" ] && { [ -e "$BACKUP_PATH" ] || [ -L "$BACKUP_PATH" ]; }; then
-        mv "$BACKUP_PATH" "$ROOT_DIR/standalone.yaml"
-    fi
 }
 trap cleanup EXIT INT TERM
 
@@ -71,17 +67,12 @@ echo ">>> BUILDING YAML EXPANSION UTILITIES (Go, Rust, C++17) <<<"
 GOWORK=off go build -o "$BIN_DIR/go_expansion_check" ./integration/expansion_check.go
 cargo build --manifest-path "$ROOT_DIR/rust/Cargo.toml" --bin expansion_check --locked --quiet
 cp "$ROOT_DIR/rust/target/debug/expansion_check" "$BIN_DIR/rust_expansion_check"
-c++ -std=c++17 -I"$ROOT_DIR/cpp/include" -I"$DISTCONF_DIR" \
+c++ -std=c++17 -I"$ROOT_DIR/cpp/include" \
     "$ROOT_DIR/integration/expansion_check.cpp" \
-    -L"$DISTCONF_DIR" -ldistconf -Wl,-rpath,"$DISTCONF_DIR" \
+    -ldl \
     -o "$BIN_DIR/cpp_expansion_check"
 
-# Copy test file to profile locations
-cp "$YAML_FILE" "$ROOT_DIR/standalone.yaml"
-cp "$YAML_FILE" "$ROOT_DIR/go/standalone.yaml"
-cp "$YAML_FILE" "$ROOT_DIR/rust/standalone.yaml"
-cp "$YAML_FILE" "$ROOT_DIR/cpp/standalone.yaml"
-
+export CONFIG_PATH="$YAML_FILE"
 export LIBDISTCONF_PATH="$DISTCONF_LIB"
 export DYLD_LIBRARY_PATH="$DISTCONF_DIR:${DYLD_LIBRARY_PATH:-}"
 export LD_LIBRARY_PATH="$DISTCONF_DIR:${LD_LIBRARY_PATH:-}"

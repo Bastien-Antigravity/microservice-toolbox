@@ -1,9 +1,15 @@
 VERSION := $(strip $(shell cat VERSION.txt 2>/dev/null))
 $(if $(VERSION),,$(error VERSION.txt is missing or empty))
 
-.PHONY: all build build-lib test test-integration verify-standalone version clean
+.PHONY: all setup build build-lib test test-integration verify-standalone version clean
 
 all: build
+
+setup:
+	@echo "Setting up local Python virtual environment (.venv)..."
+	@if [ ! -x "./.venv/bin/python" ]; then python3 -m venv .venv; fi
+	@./.venv/bin/python -m pip install --upgrade pip pytest ruff
+	@./.venv/bin/python -m pip install -e "./python[all]"
 
 version:
 	@echo $(VERSION)
@@ -132,7 +138,18 @@ test:
 	@echo "Running tests (version $(VERSION))..."
 	@if [ -f "go.mod" ]; then GOWORK=off go vet ./go/... && GOWORK=off go test -race -count=1 ./go/...; fi
 	@if [ -f "rust/Cargo.toml" ]; then cargo test --manifest-path rust/Cargo.toml --locked && cargo test --manifest-path rust/Cargo.toml --features full --locked; fi
-	@if [ -f "python/pyproject.toml" ]; then pytest python/tests; fi
+	@if [ -f "python/pyproject.toml" ]; then \
+		if [ -x "./.venv/bin/python" ]; then \
+			./.venv/bin/python -m pytest python/tests; \
+		elif [ -x "./python/.venv/bin/python" ]; then \
+			./python/.venv/bin/python -m pytest python/tests; \
+		elif [ -x "../obsidian-brain/08-Squad-Agent/.venv/bin/python" ]; then \
+			../obsidian-brain/08-Squad-Agent/.venv/bin/python -m pytest python/tests; \
+		else \
+			echo "ERROR: local .venv missing; run 'make setup'" >&2; \
+			exit 1; \
+		fi; \
+	fi
 	@if [ -f "cpp/CMakeLists.txt" ]; then cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release && cmake --build cpp/build --parallel && ctest --test-dir cpp/build --output-on-failure; fi
 
 test-integration: build-lib

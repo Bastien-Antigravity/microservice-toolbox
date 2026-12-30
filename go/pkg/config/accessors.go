@@ -274,6 +274,7 @@ func (ac *AppConfig) DecryptSecret(ciphertext string) (string, error) {
 // OnLiveConfUpdate registers a callback for live configuration updates.
 func (ac *AppConfig) OnLiveConfUpdate(cb func(map[string]interface{})) {
 	ac.Config.OnLiveConfUpdate(func(data map[string]map[string]string) {
+		ac.markRemoteSynced()
 		generic := make(map[string]interface{})
 		for k, v := range data {
 			inner := make(map[string]interface{})
@@ -282,7 +283,9 @@ func (ac *AppConfig) OnLiveConfUpdate(cb func(map[string]interface{})) {
 			}
 			generic[k] = inner
 		}
-		cb(generic)
+		if cb != nil {
+			cb(generic)
+		}
 	})
 }
 

@@ -371,12 +371,31 @@ func (tc *TeleClient) sleepWithCancel(d time.Duration) bool {
 }
 
 func (tc *TeleClient) connectionManager() {
+	const reconnectWarnInterval = 30 * time.Second
 	addr := fmt.Sprintf("%s:%d", tc.targetIP, tc.targetPort)
 	if wiretap.GetLocalService() == "unknown_service" && tc.componentName != "" {
 		wiretap.SetLocalService(tc.componentName)
 	}
 	backoff := toolbox_conn.NewCriticalStrategy(tc.logger)
 	attempt := 0
+	var lastWarn time.Time
+	suppressedWarns := 0
+
+	logRetryWarning := func(msg string) {
+		now := time.Now()
+		if lastWarn.IsZero() || now.Sub(lastWarn) >= reconnectWarnInterval {
+			lastWarn = now
+			if suppressedWarns > 0 {
+				tc.logger.Warning("%s (suppressed %d intermediate retry warnings)", msg, suppressedWarns)
+				suppressedWarns = 0
+			} else {
+				tc.logger.Warning("%s", msg)
+			}
+			return
+		}
+		suppressedWarns++
+		tc.logger.Debug("%s", msg)
+	}
 
 	for {
 		tc.mu.RLock()
@@ -401,7 +420,7 @@ func (tc *TeleClient) connectionManager() {
 			if tlsErr != nil {
 				delay := backoff.GetNextDelay(attempt)
 				attempt++
-				tc.logger.Warning("TeleClient failed to resolve TLS credentials for %s: %v (retrying in %v)", addr, tlsErr, delay)
+				logRetryWarning(fmt.Sprintf("TeleClient failed to resolve TLS credentials for %s: %v (retrying in %v)", addr, tlsErr, delay))
 				if !tc.sleepWithCancel(delay) {
 					return
 				}
@@ -409,7 +428,11 @@ func (tc *TeleClient) connectionManager() {
 			}
 		}
 
-		tc.logger.Info("TeleClient connecting to %s...", addr)
+		if attempt == 0 {
+			tc.logger.Info("TeleClient connecting to %s...", addr)
+		} else {
+			tc.logger.Debug("TeleClient reconnecting to %s (attempt %d)...", addr, attempt+1)
+		}
 
 		dialOpts := append(
 			[]grpc.DialOption{
@@ -426,7 +449,7 @@ func (tc *TeleClient) connectionManager() {
 		if err != nil {
 			delay := backoff.GetNextDelay(attempt)
 			attempt++
-			tc.logger.Warning("TeleClient connection failed: %v (retrying in %v)", err, delay)
+			logRetryWarning(fmt.Sprintf("TeleClient connection failed: %v (retrying in %v)", err, delay))
 			if !tc.sleepWithCancel(delay) {
 				return
 			}
@@ -443,7 +466,7 @@ func (tc *TeleClient) connectionManager() {
 		if err != nil {
 			delay := backoff.GetNextDelay(attempt)
 			attempt++
-			tc.logger.Warning("TeleClient stream creation failed: %v (retrying in %v)", err, delay)
+			logRetryWarning(fmt.Sprintf("TeleClient stream creation failed: %v (retrying in %v)", err, delay))
 			conn.Close()
 			cancel()
 			if !tc.sleepWithCancel(delay) {
@@ -465,6 +488,8 @@ func (tc *TeleClient) connectionManager() {
 		tc.mu.Unlock()
 
 		connectedAt := time.Now()
+		lastWarn = time.Time{}
+		suppressedWarns = 0
 
 		// 1. Initial Registration
 		tc.sendRegistration(stream)
@@ -481,7 +506,7 @@ func (tc *TeleClient) connectionManager() {
 				if closing {
 					tc.logger.Logout("TeleClient disconnected cleanly from tele-remote")
 				} else {
-					tc.logger.Warning("TeleClient disconnected from tele-remote: %v", err)
+					tc.logger.Logout("TeleClient session to %s lost (%v)", addr, err)
 				}
 				break
 			}

@@ -160,8 +160,25 @@ public:
             if (!retry_sock) {
                 throw std::runtime_error("ManagedConnection: stream unavailable after reconnect");
             }
-            retry_sock->send(data);
-            EmitIoTelemetry("outbound", data.size(), false);
+            try {
+                retry_sock->send(data);
+                EmitIoTelemetry("outbound", data.size(), false);
+            } catch (const DeliveryUnknownError& retry_du) {
+                EmitIoTelemetry("outbound", static_cast<size_t>(retry_du.bytes_written()), true);
+                if (nm_ && nm_->logger) {
+                    nm_->logger->Error(
+                        "ManagedConnection: DELIVERY_UNKNOWN after partial retry write (" +
+                        std::to_string(retry_du.bytes_written()) + " bytes). Closing stream without replay: " +
+                        std::string(retry_du.what())
+                    );
+                }
+                InvalidateSocket(retry_sock, std::string("partial retry write: ") + retry_du.what());
+                throw;
+            } catch (const std::exception& retry_err) {
+                EmitIoTelemetry("outbound", 0, true);
+                InvalidateSocket(retry_sock, std::string("retry send failed: ") + retry_err.what());
+                throw std::runtime_error("ManagedConnection: retry write failed: " + std::string(retry_err.what()));
+            }
         }
     }
 
@@ -209,7 +226,8 @@ public:
             std::shared_ptr<ITransportSocket> old_sock;
             {
                 std::lock_guard<std::mutex> lock(socket_state_mutex_);
-                old_sock = std::move(socket_);
+                old_sock = std::atomic_load(&socket_);
+                std::atomic_store(&socket_, std::shared_ptr<ITransportSocket>{});
             }
             if (old_sock) {
                 EmitLifecycleTelemetry(-1, "disconnect");
@@ -240,11 +258,7 @@ public:
 
     void StartBackgroundConnect() {
         if (closed_.load(std::memory_order_acquire)) return;
-        try {
-            DialOnce();
-        } catch (const std::exception&) {
-            TriggerBackgroundReconnect();
-        }
+        TriggerBackgroundReconnect();
     }
 
     void ReconnectWithLimit(int max_retries) {
@@ -280,13 +294,21 @@ public:
                 }
 
                 if (attempt_num % 3 == 0 && app_config_) {
-                    try {
-                        app_config_->Sync();
-                    } catch (const std::exception& sync_err) {
-                        if (nm_ && nm_->logger) {
-                            nm_->logger->Debug("ManagedConnection: 3-strike AppConfig sync notice: " + std::string(sync_err.what()));
+                    auto st = app_config_->GetStatus();
+                    if (st.mode != config::ConfigMode::LocalOnly &&
+                        st.remote_sync != config::RemoteSyncState::Disabled) {
+                        try {
+                            app_config_->Sync();
+                        } catch (const std::exception& sync_err) {
+                            if (nm_ && nm_->logger) {
+                                nm_->logger->Debug("ManagedConnection: 3-strike AppConfig sync notice: " + std::string(sync_err.what()));
+                            }
                         }
                     }
+                }
+
+                if (max_retries != -1 && (attempt + 1) >= max_retries) {
+                    break;
                 }
 
                 auto delay = nm_->GetNextDelay(attempt);
@@ -387,8 +409,8 @@ private:
                 next_sock->close();
                 throw std::runtime_error("ManagedConnection: connection is closed");
             }
-            prev_sock = std::move(socket_);
-            socket_ = std::move(next_sock);
+            prev_sock = std::atomic_load(&socket_);
+            std::atomic_store(&socket_, std::move(next_sock));
         }
         if (prev_sock) {
             EmitLifecycleTelemetry(-1, "disconnect");
@@ -444,16 +466,17 @@ private:
     }
 
     std::shared_ptr<ITransportSocket> LoadSocket() const {
-        std::lock_guard<std::mutex> lock(socket_state_mutex_);
-        return socket_;
+        return std::atomic_load(&socket_);
     }
 
     void InvalidateSocket(const std::shared_ptr<ITransportSocket>& failed, const std::string& reason = "") {
         std::shared_ptr<ITransportSocket> removed;
         {
             std::lock_guard<std::mutex> lock(socket_state_mutex_);
-            if (socket_ && socket_ == failed) {
-                removed = std::move(socket_);
+            auto cur = std::atomic_load(&socket_);
+            if (cur && cur == failed) {
+                removed = std::move(cur);
+                std::atomic_store(&socket_, std::shared_ptr<ITransportSocket>{});
             }
         }
         if (removed) {
@@ -505,8 +528,7 @@ private:
 
     std::string WireTapFraming() const {
         auto ep = std::atomic_load(&endpoint_);
-        std::string prof = ep ? SafeSocketBridgeLoader::NormalizeTransportProfile(ep->profile) : "auto";
-        return "SafeSocket/TCP (" + prof + ")";
+        return ep ? ep->wiretap_framing : std::string("SafeSocket/TCP (auto)");
     }
 
     void EmitLifecycleTelemetry(int64_t delta, const std::string& summary) const {

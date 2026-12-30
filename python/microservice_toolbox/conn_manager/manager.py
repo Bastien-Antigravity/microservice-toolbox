@@ -20,7 +20,6 @@ KEY PARAMETERS:
 from enum import IntEnum as enumIntEnum
 from math import pow as mathPow
 from random import uniform as randomUniform
-from threading import Thread as threadingThread
 from time import monotonic as timeMonotonic, sleep as timeSleep
 from typing import (
     Any as typeAny,
@@ -219,6 +218,9 @@ class NetworkManager:
                 if self.on_error:
                     self.on_error(attempt, e, self.Name, f"Initial connection failure to {ep.address}")
 
+                if self.max_retries != -1 and (i + 1) >= self.max_retries:
+                    break
+
                 delay = self.get_next_delay(i)
                 now = timeMonotonic()
                 if attempt == 1 or last_warn_mono == 0.0 or (now - last_warn_mono) >= 30.0:
@@ -267,17 +269,7 @@ class NetworkManager:
         Immediately returns a ManagedConnection and attempts to connect in the background.
         """
         mc = ManagedConnection(ip, port, public_ip, profile, self)
-
-        def run_reconnect():
-            try:
-                mc.reconnect()
-            except Exception as e:
-                if self.on_error:
-                    self.on_error(1, e, self.Name, f"Failed to connect to {ip}:{port} in background")
-
-        thread = threadingThread(target=run_reconnect, daemon=True)
-        thread.start()
-
+        mc._trigger_background_reconnect()
         return mc
 
     # -----------------------------------------------------------------------------------------------
@@ -351,15 +343,7 @@ class NetworkManager:
         )
 
         if mode == ConnectionMode.NON_BLOCKING:
-            def run_reconnect():
-                try:
-                    mc.reconnect()
-                except Exception as e:
-                    if self.on_error:
-                        self.on_error(1, e, self.Name, f"Failed to connect to capability {capability} in background")
-
-            thread = threadingThread(target=run_reconnect, daemon=True)
-            thread.start()
+            mc._trigger_background_reconnect()
             return mc
         else:
             try:
@@ -407,45 +391,6 @@ def new_network_manager(
 
 
 # -----------------------------------------------------------------------------------------------
-
-
-def new_network_manager_with_config(
-    app_config: typeAny,
-    logger: typeOptional[Logger] = None,
-) -> NetworkManager:
-    """Semantic helper to match Go NewNetworkManagerWithConfig()."""
-    return new_network_manager(app_config=app_config, logger=logger)
-
-
-# -----------------------------------------------------------------------------------------------
-
-
-def new_network_manager_with_logger(
-    max_retries: int = -1,
-    base_delay_ms: int = 200,
-    max_delay_ms: int = 5000,
-    connect_timeout_ms: int = 2000,
-    backoff: float = 2.0,
-    jitter: float = 0.2,
-    on_error: typeOptional[OnErrorHandler] = None,
-    logger: typeOptional[Logger] = None,
-    app_config: typeOptional[typeAny] = None,
-) -> NetworkManager:
-    """Semantic helper to match Go NewNetworkManagerWithLogger()."""
-    return new_network_manager(
-        app_config=app_config,
-        logger=logger,
-        max_retries=max_retries,
-        base_delay_ms=base_delay_ms,
-        max_delay_ms=max_delay_ms,
-        connect_timeout_ms=connect_timeout_ms,
-        backoff=backoff,
-        jitter=jitter,
-        on_error=on_error,
-    )
-
-
-# -----------------------------------------------------------------------------------------------
 # ### STRATEGIES ###
 # -----------------------------------------------------------------------------------------------
 
@@ -454,7 +399,7 @@ def new_critical_strategy(logger: typeOptional[Logger] = None) -> NetworkManager
     """
     Creates a manager configured for critical services with infinite retries.
     """
-    return new_network_manager_with_logger(-1, 200, 10000, 5000, 2.0, 0.2, None, logger)
+    return NetworkManager(-1, 200, 10000, 5000, 2.0, 0.2, None, logger)
 
 
 # -----------------------------------------------------------------------------------------------
@@ -464,7 +409,7 @@ def new_standard_strategy(logger: typeOptional[Logger] = None) -> NetworkManager
     """
     Creates a manager for standard services with limited retries.
     """
-    return new_network_manager_with_logger(10, 500, 30000, 5000, 1.5, 0.1, None, logger)
+    return NetworkManager(10, 500, 30000, 5000, 1.5, 0.1, None, logger)
 
 
 # -----------------------------------------------------------------------------------------------
@@ -474,4 +419,4 @@ def new_performance_strategy(logger: typeOptional[Logger] = None) -> NetworkMana
     """
     Creates a manager for high-performance services with background reconnection.
     """
-    return new_network_manager_with_logger(-1, 100, 2000, 1000, 1.2, 0.1, None, logger)
+    return NetworkManager(-1, 100, 2000, 1000, 1.2, 0.1, None, logger)

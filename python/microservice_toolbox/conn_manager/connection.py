@@ -15,7 +15,12 @@ KEY PARAMETERS:
 - nm: Parent NetworkManager providing reconnection policies.
 """
 
-from threading import Event as threadingEvent, Lock as threadingLock, Thread as threadingThread
+from threading import (
+    Event as threadingEvent,
+    Lock as threadingLock,
+    Thread as threadingThread,
+    current_thread as threadingCurrentThread,
+)
 from time import monotonic as timeMonotonic
 from typing import TYPE_CHECKING as typeChecking, Any as typeAny, Optional as typeOptional, Tuple as typeTuple
 
@@ -34,9 +39,9 @@ if typeChecking:
 
 
 class Endpoint:
-    """Immutable destination coordinates holding pre-formatted Address."""
+    """Immutable destination coordinates holding pre-formatted Address and WireTap framing."""
 
-    __slots__ = ("ip", "port", "public_ip", "profile", "address")
+    __slots__ = ("ip", "port", "public_ip", "profile", "address", "wiretap_framing")
 
     def __init__(self, ip: str, port: str, public_ip: str = "", profile: str = ""):
         self.ip = ip
@@ -48,6 +53,8 @@ class Endpoint:
         else:
             clean_ip = ip[1:-1] if ip.startswith("[") and ip.endswith("]") else ip
             self.address = f"[{clean_ip}]:{port}" if ":" in clean_ip else f"{clean_ip}:{port}"
+        prof = profile if profile not in ("", "standalone", "test", "staging", "production", "default") else "auto"
+        self.wiretap_framing = f"SafeSocket/TCP ({prof})"
 
 
 # -----------------------------------------------------------------------------------------------
@@ -79,6 +86,7 @@ class ManagedConnection:
         self.current_conn = None
         self._reconnecting = False
         self._reconnecting_bg = False
+        self._bg_thread: typeOptional[threadingThread] = None
         self._closed = False
         self._close_event = threadingEvent()
         self._lock = threadingLock()
@@ -122,9 +130,18 @@ class ManagedConnection:
     # -----------------------------------------------------------------------------------------------
 
     def _sync_app_config(self) -> None:
-        """Executes 3-strike AppConfig synchronization when bound to distributed-config."""
+        """Executes 3-strike AppConfig synchronization when bound to remote distributed-config."""
         if self.app_config is None:
             return
+        get_status = getattr(self.app_config, "get_status", None)
+        if callable(get_status):
+            try:
+                status = get_status()
+                if getattr(status, "mode", "") == "LOCAL_ONLY" or getattr(status, "remote_sync", "") == "DISABLED":
+                    return
+            except Exception as exc:
+                if self.nm and self.nm.logger:
+                    self.nm.logger.debug(f"{self.Name} : status check notice before sync: {exc}")
         cfg_obj = getattr(self.app_config, "config", None)
         sync_fn = getattr(cfg_obj, "sync", None) if cfg_obj is not None else None
         if callable(sync_fn):
@@ -141,12 +158,11 @@ class ManagedConnection:
             return
         ep = self.endpoint
         target = self.capability or ep.address
-        prof = ep.profile if ep.profile not in ("", "standalone", "test", "staging", "production", "default") else "auto"
         wiretap.record_event(
             source=wiretap.get_local_service(),
             target=target,
             protocol="SAFESOCKET",
-            framing=f"SafeSocket/TCP ({prof})",
+            framing=ep.wiretap_framing,
             channel="safesocket:lifecycle",
             category="lifecycle",
             direction="outbound",
@@ -163,14 +179,13 @@ class ManagedConnection:
             return
         ep = self.endpoint
         target = self.capability or ep.address
-        prof = ep.profile if ep.profile not in ("", "standalone", "test", "staging", "production", "default") else "auto"
         channel = "safesocket:heartbeat" if byte_count == 0 else "safesocket:frame"
         category = "heartbeat" if byte_count == 0 else "frame"
         wiretap.record_event(
             source=wiretap.get_local_service(),
             target=target,
             protocol="SAFESOCKET",
-            framing=f"SafeSocket/TCP ({prof})",
+            framing=ep.wiretap_framing,
             channel=channel,
             category=category,
             direction=direction,
@@ -266,12 +281,7 @@ class ManagedConnection:
     # -----------------------------------------------------------------------------------------------
 
     def _trigger_background_reconnect(self) -> None:
-        """Spawns at most one background reconnect worker honoring nm.max_retries."""
-        with self._lock:
-            if self._closed or self._reconnecting_bg:
-                return
-            self._reconnecting_bg = True
-
+        """Spawns at most one tracked background reconnect worker honoring nm.max_retries."""
         limit = self.nm.max_retries if self.nm is not None else -1
 
         def _worker() -> None:
@@ -284,7 +294,33 @@ class ManagedConnection:
                 with self._lock:
                     self._reconnecting_bg = False
 
-        threadingThread(target=_worker, daemon=True).start()
+        with self._lock:
+            if self._closed or self._reconnecting_bg:
+                return
+            self._reconnecting_bg = True
+            worker_thread = threadingThread(target=_worker, daemon=True)
+            self._bg_thread = worker_thread
+        worker_thread.start()
+
+    # -----------------------------------------------------------------------------------------------
+
+    def _raise_if_delivery_unknown(self, *, conn: typeAny, data: bytes, exc: Exception) -> None:
+        """Classifies partial/uncertain write failures as DeliveryUnknownError and invalidates conn."""
+        partial_bytes = getattr(exc, "bytes_written", 0) or 0
+        is_delivery_unknown = (
+            partial_bytes > 0
+            or getattr(exc, "status", None) == 2
+            or "DELIVERY_UNKNOWN" in str(exc)
+        )
+        if is_delivery_unknown:
+            self.nm.logger.error(
+                f"{self.Name} : Partial/uncertain write ({partial_bytes}/{len(data)} bytes) failed ({exc}). Closing stream without replay."
+            )
+            self._invalidate_conn(failed_conn=conn, reason=f"partial write: {exc}")
+            raise DeliveryUnknownError(
+                f"DELIVERY_UNKNOWN: partial write ({partial_bytes}/{len(data)} bytes) cannot safely auto-retry: {exc}",
+                bytes_written=partial_bytes,
+            ) from exc
 
     # -----------------------------------------------------------------------------------------------
 
@@ -301,21 +337,7 @@ class ManagedConnection:
             return res
         except Exception as e:
             self._emit_wiretap_io("outbound", 0, True)
-            partial_bytes = getattr(e, "bytes_written", 0) or 0
-            is_delivery_unknown = (
-                partial_bytes > 0
-                or getattr(e, "status", None) == 2
-                or "DELIVERY_UNKNOWN" in str(e)
-            )
-            if is_delivery_unknown:
-                self.nm.logger.error(
-                    f"{self.Name} : Partial/uncertain write ({partial_bytes}/{len(data)} bytes) failed ({e}). Closing stream without replay."
-                )
-                self._invalidate_conn(failed_conn=conn, reason=f"partial write: {e}")
-                raise DeliveryUnknownError(
-                    f"DELIVERY_UNKNOWN: partial write ({partial_bytes}/{len(data)} bytes) cannot safely auto-retry: {e}",
-                    bytes_written=partial_bytes,
-                ) from e
+            self._raise_if_delivery_unknown(conn=conn, data=data, exc=e)
 
             self._invalidate_conn(failed_conn=conn, reason=f"write failed: {e}")
             if self._closed:
@@ -333,12 +355,18 @@ class ManagedConnection:
                 except Exception as re_err:
                     raise WriteFailedError(f"base write error: {e}; reconnect error: {re_err}") from re_err
 
-            conn = self.current_conn
-            if conn is None:
+            retry_conn = self.current_conn
+            if retry_conn is None:
                 raise WriteFailedError("reconnection succeeded but current_conn is still None")
-            res = conn.send(data)
-            self._emit_wiretap_io("outbound", len(data), False)
-            return res
+            try:
+                res = retry_conn.send(data)
+                self._emit_wiretap_io("outbound", len(data), False)
+                return res
+            except Exception as retry_err:
+                self._emit_wiretap_io("outbound", 0, True)
+                self._raise_if_delivery_unknown(conn=retry_conn, data=data, exc=retry_err)
+                self._invalidate_conn(failed_conn=retry_conn, reason=f"retry write failed: {retry_err}")
+                raise WriteFailedError(f"retry write error: {retry_err}") from retry_err
 
     # -----------------------------------------------------------------------------------------------
 
@@ -364,18 +392,24 @@ class ManagedConnection:
 
     def close(self) -> None:
         """
-        Closes the underlying connection and interrupts any pending reconnect wait.
+        Closes the underlying connection, interrupts any pending reconnect wait,
+        and joins the tracked background reconnect worker if running.
         """
         had_conn = False
+        bg_thread: typeOptional[threadingThread] = None
         self._close_event.set()
         with self._lock:
             self._closed = True
+            bg_thread = self._bg_thread
+            self._bg_thread = None
             if self.current_conn:
                 had_conn = True
                 try:
                     self.current_conn.close()
                 finally:
                     self.current_conn = None
+        if bg_thread is not None and bg_thread.is_alive() and bg_thread is not threadingCurrentThread():
+            bg_thread.join(timeout=1.0)
         if had_conn:
             self._emit_wiretap_lifecycle(-1, "disconnect")
             if self.nm is not None and self.nm.logger is not None:
@@ -459,6 +493,9 @@ class ManagedConnection:
 
                 if attempt % 3 == 0:
                     self._sync_app_config()
+
+                if max_retries != -1 and (i + 1) >= max_retries:
+                    break
 
                 delay = self.nm.get_next_delay(i)
                 self._log_reconnect_failure(attempt=attempt, address=ep.address, err=e, delay=delay)

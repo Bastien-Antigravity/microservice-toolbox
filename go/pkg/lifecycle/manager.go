@@ -16,6 +16,7 @@ package lifecycle
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/signal"
 	"sync"
@@ -46,6 +47,7 @@ type Manager struct {
 	mu           sync.Mutex
 	cleanups     []cleanupHook
 	shuttingDown bool
+	doneCh       chan struct{}
 	Logger       logger.Logger
 	HookTimeout  time.Duration
 }
@@ -98,24 +100,47 @@ func (m *Manager) ExecuteCleanups() {
 	m.ExecuteCleanupsWithContext(context.Background())
 }
 
+func invokeHookSafe(fn ContextShutdownFunc, ctx context.Context) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panic: %v", r)
+		}
+	}()
+	return fn(ctx)
+}
+
 // ExecuteCleanupsWithContext runs all registered cleanup hooks in LIFO order with per-hook
-// timeout contexts derived from parentCtx. Idempotent after first invocation.
+// timeout contexts derived from parentCtx. Concurrent callers wait until cleanup completes.
 func (m *Manager) ExecuteCleanupsWithContext(parentCtx context.Context) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+
 	m.mu.Lock()
 	if m.shuttingDown {
+		doneCh := m.doneCh
 		m.mu.Unlock()
+		if doneCh != nil {
+			select {
+			case <-doneCh:
+			case <-parentCtx.Done():
+			}
+		}
 		return
 	}
 	m.shuttingDown = true
+	doneCh := make(chan struct{})
+	m.doneCh = doneCh
 	hooks := m.cleanups
 	m.cleanups = nil
 	timeout := m.HookTimeout
 	m.mu.Unlock()
 
-	if parentCtx == nil {
-		parentCtx = context.Background()
-	}
+	defer close(doneCh)
+
 	log := logger.EnsureSafeLogger(m.Logger)
+	failedCount := 0
+	timedOutCount := 0
 
 	for i := len(hooks) - 1; i >= 0; i-- {
 		hook := hooks[i]
@@ -124,24 +149,31 @@ func (m *Manager) ExecuteCleanupsWithContext(parentCtx context.Context) {
 			hookCtx, cancel := context.WithTimeout(parentCtx, timeout)
 			done := make(chan error, 1)
 			go func(fn ContextShutdownFunc, ctx context.Context) {
-				done <- fn(ctx)
+				done <- invokeHookSafe(fn, ctx)
 			}(hook.fn, hookCtx)
 
 			select {
 			case err := <-done:
 				cancel()
 				if err != nil {
+					failedCount++
 					log.Error("Lifecycle: Cleanup hook [%s] failed: %v", hook.name, err)
 				}
 			case <-hookCtx.Done():
 				cancel()
+				timedOutCount++
 				log.Error("Lifecycle: Cleanup hook [%s] timed out after %v; advancing to remaining hooks", hook.name, timeout)
 			}
 		} else {
-			if err := hook.fn(parentCtx); err != nil {
+			if err := invokeHookSafe(hook.fn, parentCtx); err != nil {
+				failedCount++
 				log.Error("Lifecycle: Cleanup hook [%s] failed: %v", hook.name, err)
 			}
 		}
+	}
+	if failedCount > 0 || timedOutCount > 0 {
+		log.Warning("Lifecycle: Shutdown completed with %d failed and %d timed-out hook(s); timed-out workers may still be running.", failedCount, timedOutCount)
+		return
 	}
 	log.Info("Lifecycle: Clean shutdown completed.")
 }

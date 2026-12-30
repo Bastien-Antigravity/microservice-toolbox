@@ -31,6 +31,7 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <iostream>
 #include <map>
@@ -67,7 +68,41 @@ namespace spec {
 
 namespace detail {
 
-inline bool SendHttpRequest(const std::string& targetAddr, const std::string& payload) {
+inline std::string ResolveM2MToken(const config::AppConfig& appConfig, const std::string& capability) {
+    std::string raw;
+    if (!capability.empty()) {
+        raw = appConfig.GetLocal(capability + ".m2m_token");
+    }
+    if (raw.empty()) {
+        raw = appConfig.GetLocal("m2m_token");
+    }
+    if (raw.empty()) {
+        if (const char* envTok = std::getenv("BASTIEN_M2M_TOKEN"); envTok && *envTok) {
+            raw = envTok;
+        }
+    }
+    auto trimToken = [](std::string s) {
+        size_t start = 0;
+        while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) ++start;
+        size_t end = s.size();
+        while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1]))) --end;
+        return s.substr(start, end - start);
+    };
+    raw = trimToken(raw);
+    if (raw.empty() || raw.rfind("${", 0) == 0) {
+        return "";
+    }
+    if (raw.rfind("ENC(", 0) == 0 && raw.size() >= 5 && raw.back() == ')') {
+        std::string dec = trimToken(appConfig.DecryptSecret(raw));
+        if (dec.empty()) {
+            throw std::runtime_error("spec: failed to decrypt ENC(...) M2M token for capability '" + capability + "'");
+        }
+        return dec;
+    }
+    return raw;
+}
+
+inline bool SendHttpRequest(const std::string& targetAddr, const std::string& payload, const std::string& m2mToken = "", const std::string& serviceName = "") {
     auto colon = targetAddr.rfind(':');
     if (colon == std::string::npos) return false;
     std::string host = targetAddr.substr(0, colon);
@@ -180,8 +215,14 @@ inline bool SendHttpRequest(const std::string& targetAddr, const std::string& pa
     std::ostringstream req;
     req << "POST /api/v1/register HTTP/1.1\r\n"
         << "Host: " << targetAddr << "\r\n"
-        << "Content-Type: application/json\r\n"
-        << "Content-Length: " << payload.size() << "\r\n"
+        << "Content-Type: application/json\r\n";
+    if (!serviceName.empty()) {
+        req << "X-Bastien-Service: " << serviceName << "\r\n";
+    }
+    if (!m2mToken.empty()) {
+        req << "Authorization: Bearer " << m2mToken << "\r\n";
+    }
+    req << "Content-Length: " << payload.size() << "\r\n"
         << "Connection: close\r\n\r\n"
         << payload;
     std::string reqStr = req.str();
@@ -211,12 +252,12 @@ inline bool SendHttpRequest(const std::string& targetAddr, const std::string& pa
     return (resp.find(" 200 ") != std::string::npos || resp.find(" 201 ") != std::string::npos);
 }
 
-inline int JitteredBackoffMs(int delayMs) {
+inline int JitteredBackoffMs(int delayMs, int maxDelayMs = 30000) {
     static thread_local std::mt19937 rng{std::random_device{}()};
     int half = delayMs / 2;
-    if (half <= 0) return delayMs;
+    if (half <= 0) return std::min(delayMs, maxDelayMs);
     std::uniform_int_distribution<int> dist(0, half);
-    return delayMs + dist(rng);
+    return std::min(delayMs + dist(rng), maxDelayMs);
 }
 
 inline std::string CurrentHostname() {
@@ -865,6 +906,7 @@ public:
 
         ServiceSpec spec = BuildSpecFromConfig(appConfig, capability, base);
         std::string payload = spec.ToJson().dump();
+        std::string m2mToken = detail::ResolveM2MToken(appConfig, capability);
 
         auto start = std::chrono::steady_clock::now();
         int delayMs = 500;
@@ -873,7 +915,7 @@ public:
         while (true) {
             if (stopFlag && stopFlag->load()) return false;
 
-            if (detail::SendHttpRequest(webAddr, payload)) {
+            if (detail::SendHttpRequest(webAddr, payload, m2mToken, capability)) {
                 if (logger) {
                     logger->Info("spec.PublishSync: Successfully published '" + spec.name + "' to " + webAddr);
                 }
@@ -895,7 +937,7 @@ public:
                 }
             }
 
-            int sleepMs = detail::JitteredBackoffMs(delayMs);
+            int sleepMs = detail::JitteredBackoffMs(delayMs, maxDelayMs);
             if (logger) {
                 logger->Debug("spec.PublishSync: Waiting for web-interface at " + webAddr + ". Retrying in " + std::to_string(sleepMs) + "ms...");
             }
@@ -939,18 +981,19 @@ public:
 
         ServiceSpec spec = BuildSpecFromConfig(appConfig, capability, base);
         std::string payload = spec.ToJson().dump();
+        std::string m2mToken = detail::ResolveM2MToken(appConfig, capability);
 
         if (!stopFlag) {
             stopFlag = std::make_shared<std::atomic<bool>>(false);
         }
 
-        std::thread([webAddr, payload, spec, logger, stopFlag]() {
+        std::thread([webAddr, payload, m2mToken, capability, spec, logger, stopFlag]() {
             bool isFirst = true;
             int delayMs = 500;
             const int maxDelayMs = 30000;
 
             while (!stopFlag->load()) {
-                if (detail::SendHttpRequest(webAddr, payload)) {
+                if (detail::SendHttpRequest(webAddr, payload, m2mToken, capability)) {
                     if (logger) {
                         if (isFirst) {
                             logger->Info("spec.Publish: Service '" + spec.name + "' registered with web-interface at " + webAddr);
@@ -965,7 +1008,7 @@ public:
                         std::this_thread::sleep_for(std::chrono::seconds(1));
                     }
                 } else {
-                    int waitMs = detail::JitteredBackoffMs(delayMs);
+                    int waitMs = detail::JitteredBackoffMs(delayMs, maxDelayMs);
                     if (logger) {
                         logger->Debug("spec.Publish: Waiting for web-interface at " + webAddr + ". Retrying in " + std::to_string(waitMs) + "ms...");
                     }
@@ -1001,15 +1044,94 @@ public:
     // -------------------------------------------------------------------------
 
     /**
-     * PublishWithLifecycle binds publishing to the service's lifecycle manager.
+     * PublishWithLifecycle binds publishing to the service's lifecycle manager
+     * with immediate condition-variable wakeups and joinable worker teardown.
      */
     static void PublishWithLifecycle(const config::AppConfig& appConfig, std::shared_ptr<utils::Logger> logger, lifecycle::LifecycleManager* lm, const std::string& capability, const ServiceSpec& base) {
-        auto stopFlag = std::make_shared<std::atomic<bool>>(false);
-        Publish(appConfig, logger, capability, base, stopFlag);
-        if (lm) {
-            lm->Register("OpenMFEPublisher_" + capability, [stopFlag]() {
-                if (stopFlag) stopFlag->store(true);
-            });
+        if (!lm) {
+            Publish(appConfig, logger, capability, base);
+            return;
+        }
+        std::string webAddr = appConfig.GetListenAddr("web_interface");
+        if (contracts_detail_trim(webAddr).empty()) {
+            if (logger) {
+                logger->Critical("spec.PublishWithLifecycle: Capability 'web_interface' is unresolvable from configuration (FAIL-FAST)");
+            }
+            throw std::runtime_error("spec.PublishWithLifecycle: capability 'web_interface' is unresolvable from configuration (FAIL-FAST)");
+        }
+
+        ServiceSpec spec = BuildSpecFromConfig(appConfig, capability, base);
+        std::string payload = spec.ToJson().dump();
+        std::string m2mToken = detail::ResolveM2MToken(appConfig, capability);
+
+        struct WorkerControl {
+            std::atomic<bool> stop{false};
+            std::mutex mu;
+            std::condition_variable cv;
+        };
+        struct WorkerHandle {
+            std::shared_ptr<WorkerControl> ctrl;
+            std::thread worker;
+
+            void StopAndJoin() {
+                if (ctrl) {
+                    {
+                        std::lock_guard<std::mutex> lk(ctrl->mu);
+                        ctrl->stop.store(true, std::memory_order_release);
+                    }
+                    ctrl->cv.notify_all();
+                }
+                if (worker.joinable() && worker.get_id() != std::this_thread::get_id()) {
+                    worker.join();
+                }
+            }
+
+            ~WorkerHandle() {
+                StopAndJoin();
+            }
+        };
+        auto ctrl = std::make_shared<WorkerControl>();
+        auto handle = std::make_shared<WorkerHandle>();
+        handle->ctrl = ctrl;
+        handle->worker = std::thread([webAddr, payload, m2mToken, capability, spec, logger, ctrl]() {
+            bool isFirst = true;
+            int delayMs = 500;
+            const int maxDelayMs = 30000;
+
+            while (!ctrl->stop.load(std::memory_order_acquire)) {
+                if (detail::SendHttpRequest(webAddr, payload, m2mToken, capability)) {
+                    if (logger) {
+                        if (isFirst) {
+                            logger->Info("spec.Publish: Service '" + spec.name + "' registered with web-interface at " + webAddr);
+                            isFirst = false;
+                        } else {
+                            logger->Debug("spec.Publish: Heartbeat for '" + spec.name + "' sent to " + webAddr);
+                        }
+                    }
+                    delayMs = 500;
+                    std::unique_lock<std::mutex> lk(ctrl->mu);
+                    ctrl->cv.wait_for(lk, std::chrono::seconds(30), [&ctrl]() {
+                        return ctrl->stop.load(std::memory_order_acquire);
+                    });
+                } else {
+                    int waitMs = detail::JitteredBackoffMs(delayMs, maxDelayMs);
+                    if (logger) {
+                        logger->Debug("spec.Publish: Waiting for web-interface at " + webAddr + ". Retrying in " + std::to_string(waitMs) + "ms...");
+                    }
+                    std::unique_lock<std::mutex> lk(ctrl->mu);
+                    ctrl->cv.wait_for(lk, std::chrono::milliseconds(waitMs), [&ctrl]() {
+                        return ctrl->stop.load(std::memory_order_acquire);
+                    });
+                    delayMs = std::min(delayMs * 2, maxDelayMs);
+                }
+            }
+        });
+
+        bool registered = lm->Register("OpenMFEPublisher_" + capability, [handle]() {
+            handle->StopAndJoin();
+        });
+        if (!registered) {
+            handle->StopAndJoin();
         }
     }
 

@@ -64,6 +64,8 @@ type ManagedConnection struct {
 	capability      string
 	dialMu          sync.Mutex
 	loopMu          sync.Mutex
+	bgDone          atomic.Pointer[chan struct{}]
+	closed          atomic.Bool
 	reconnectingBg  atomic.Bool
 	lastWarnNano    atomic.Int64
 	suppressedWarns atomic.Int64
@@ -194,6 +196,31 @@ func (mc *ManagedConnection) recoverConnection() error {
 
 // -----------------------------------------------------------------------------
 
+// writeOnceAndClassify writes p to connPtr and classifies partial/uncertain failures as ErrDeliveryUnknown.
+// Returns (bytesWritten, isDeliveryUnknown, err).
+func (mc *ManagedConnection) writeOnceAndClassify(connPtr *io.WriteCloser, p []byte) (int, bool, error) {
+	n, err := (*connPtr).Write(p)
+	if err == nil && n == len(p) {
+		return n, false, nil
+	}
+
+	// Partial-write / DELIVERY_UNKNOWN guard: if >0 wire or payload bytes already left the
+	// process before failing, re-sending full buffer p would corrupt framed protocols or
+	// duplicate non-idempotent messages. Close & invalidate without automatic replay.
+	if safesocket.IsDeliveryUnknown(err) || n > 0 || (err == nil && n < len(p)) {
+		if mc.nm != nil && mc.nm.Logger != nil {
+			mc.nm.Logger.Error("ManagedConnection: Partial/uncertain write (%d/%d bytes) failed (%v). Closing stream without replay.", n, len(p), err)
+		}
+		if mc.currentConn.CompareAndSwap(connPtr, nil) && *connPtr != nil {
+			_ = (*connPtr).Close()
+		}
+		return n, true, fmt.Errorf("%w: %w: partial write (%d/%d bytes) cannot safely auto-retry: %v", ErrDeliveryUnknown, ErrWriteFailed, n, len(p), err)
+	}
+
+	mc.invalidateConn(connPtr, err)
+	return 0, false, err
+}
+
 // Write sends data over the connection, lock-free on the hot path.
 func (mc *ManagedConnection) Write(p []byte) (n int, err error) {
 	connPtr := mc.currentConn.Load()
@@ -207,27 +234,12 @@ func (mc *ManagedConnection) Write(p []byte) (n int, err error) {
 		}
 	}
 
-	n, err = (*connPtr).Write(p)
-	if err == nil && n == len(p) {
-		return n, nil
+	n, deliveryUnknown, err := mc.writeOnceAndClassify(connPtr, p)
+	if err == nil || deliveryUnknown {
+		return n, err
 	}
 
-	// Partial-write / DELIVERY_UNKNOWN guard: if >0 wire or payload bytes already left the
-	// process before failing, re-sending full buffer p would corrupt framed protocols or
-	// duplicate non-idempotent messages. Close & invalidate without automatic replay.
-	if safesocket.IsDeliveryUnknown(err) || n > 0 || (err == nil && n < len(p)) {
-		if mc.nm != nil && mc.nm.Logger != nil {
-			mc.nm.Logger.Error("ManagedConnection: Partial/uncertain write (%d/%d bytes) failed (%v). Closing stream without replay.", n, len(p), err)
-		}
-		if mc.currentConn.CompareAndSwap(connPtr, nil) && *connPtr != nil {
-			_ = (*connPtr).Close()
-		}
-		return n, fmt.Errorf("%w: %w: partial write (%d/%d bytes) cannot safely auto-retry: %v", ErrDeliveryUnknown, ErrWriteFailed, n, len(p), err)
-	}
-
-	// Hot-path recovery (n == 0): atomically clear failed socket, then fast-retry once or schedule background reconnect
-	mc.invalidateConn(connPtr, err)
-
+	// Hot-path recovery (n == 0): failed socket already invalidated; fast-retry once or schedule background reconnect
 	if mc.isClosing() {
 		return 0, fmt.Errorf("%w: connection closed", ErrNoConnection)
 	}
@@ -244,10 +256,14 @@ func (mc *ManagedConnection) Write(p []byte) (n int, err error) {
 	}
 
 	connPtr = mc.currentConn.Load()
-	if connPtr != nil && *connPtr != nil {
-		return (*connPtr).Write(p)
+	if connPtr == nil || *connPtr == nil {
+		return 0, ErrWriteFailed
 	}
-	return 0, ErrWriteFailed
+	retryN, retryUnknown, retryErr := mc.writeOnceAndClassify(connPtr, p)
+	if retryErr == nil || retryUnknown {
+		return retryN, retryErr
+	}
+	return 0, fmt.Errorf("%w: retry write error: %v", ErrWriteFailed, retryErr)
 }
 
 // Receive reads the next framed message from the active connection without holding
@@ -301,27 +317,22 @@ func (mc *ManagedConnection) Receive() ([]byte, error) {
 }
 
 func (mc *ManagedConnection) isClosing() bool {
-	if mc.closing == nil {
-		return false
-	}
-	select {
-	case <-mc.closing:
-		return true
-	default:
-		return false
-	}
+	return mc.closed.Load()
 }
 
 // -----------------------------------------------------------------------------
 
-// Close terminates the connection and stops the reconnection loop.
+// Close terminates the connection, stops any background reconnection loop, and drains background workers.
 func (mc *ManagedConnection) Close() error {
+	mc.closed.Store(true)
+
 	mc.closeOnce.Do(func() {
 		if mc.closing != nil {
 			close(mc.closing)
 		}
 	})
 
+	var closeErr error
 	connPtr := mc.currentConn.Swap(nil)
 	if connPtr != nil && *connPtr != nil {
 		if mc.nm != nil && mc.nm.Logger != nil {
@@ -331,18 +342,27 @@ func (mc *ManagedConnection) Close() error {
 			}
 			mc.nm.Logger.Logout("ManagedConnection: Closed session to %s", addr)
 		}
-		return (*connPtr).Close()
+		closeErr = (*connPtr).Close()
 	}
-	return nil
+
+	if donePtr := mc.bgDone.Load(); donePtr != nil {
+		<-*donePtr
+	}
+	return closeErr
 }
 
 // -----------------------------------------------------------------------------
 
 func (mc *ManagedConnection) syncAppConfig() {
-	if mc.appConfig != nil && mc.appConfig.Config != nil {
-		if err := mc.appConfig.Config.Sync(); err != nil && mc.nm != nil && mc.nm.Logger != nil {
-			mc.nm.Logger.Debug("ManagedConnection: 3-strike AppConfig sync notice: %v", err)
-		}
+	if mc.appConfig == nil || mc.appConfig.Config == nil {
+		return
+	}
+	st := mc.appConfig.Status()
+	if st.Mode == config.ConfigModeLocalOnly || st.RemoteSync == config.RemoteSyncDisabled {
+		return
+	}
+	if err := mc.appConfig.Config.Sync(); err != nil && mc.nm != nil && mc.nm.Logger != nil {
+		mc.nm.Logger.Debug("ManagedConnection: 3-strike AppConfig sync notice: %v", err)
 	}
 }
 
@@ -393,19 +413,29 @@ func (mc *ManagedConnection) dialOnce() (*Endpoint, error) {
 }
 
 func (mc *ManagedConnection) triggerBackgroundReconnect() {
-	if mc.isClosing() {
+	if mc.closed.Load() {
 		return
 	}
-	if mc.reconnectingBg.CompareAndSwap(false, true) {
-		limit := -1
-		if mc.nm != nil {
-			limit = mc.nm.MaxRetries
-		}
-		go func() {
-			defer mc.reconnectingBg.Store(false)
-			_ = mc.reconnectWithLimit(limit)
-		}()
+	if !mc.reconnectingBg.CompareAndSwap(false, true) {
+		return
 	}
+	done := make(chan struct{})
+	mc.bgDone.Store(&done)
+	if mc.closed.Load() {
+		close(done)
+		mc.reconnectingBg.Store(false)
+		return
+	}
+	limit := -1
+	if mc.nm != nil {
+		limit = mc.nm.MaxRetries
+	}
+
+	go func() {
+		defer mc.reconnectingBg.Store(false)
+		defer close(done)
+		_ = mc.reconnectWithLimit(limit)
+	}()
 }
 
 func (mc *ManagedConnection) reconnect() error {
@@ -447,6 +477,10 @@ func (mc *ManagedConnection) reconnectWithLimit(maxRetries int) error {
 
 		if attempt%3 == 0 {
 			mc.syncAppConfig()
+		}
+
+		if maxRetries != -1 && i+1 >= maxRetries {
+			break
 		}
 
 		delay := nm.GetNextDelay(i)

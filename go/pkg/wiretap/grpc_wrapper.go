@@ -21,6 +21,7 @@ package wiretap
 import (
 	"context"
 	"strings"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc"
@@ -119,10 +120,13 @@ func StreamClientInterceptor(targetServiceHint string) grpc.StreamClientIntercep
 
 		target := resolveGRPCTarget(targetServiceHint, cc.Target(), method)
 
+		opened := false
 		if IsEnabled() {
 			connDelta := int64(1)
 			if err != nil {
 				connDelta = 0
+			} else {
+				opened = true
 			}
 			RecordEventWithConnDelta(
 				self,
@@ -150,15 +154,18 @@ func StreamClientInterceptor(targetServiceHint string) grpc.StreamClientIntercep
 			source:       self,
 			target:       target,
 			method:       method,
+			opened:       opened,
 		}, nil
 	}
 }
 
 type wiretapClientStream struct {
 	grpc.ClientStream
-	source string
-	target string
-	method string
+	source    string
+	target    string
+	method    string
+	opened    bool
+	closeOnce sync.Once
 }
 
 func (w *wiretapClientStream) SendMsg(m any) error {
@@ -184,11 +191,31 @@ func (w *wiretapClientStream) SendMsg(m any) error {
 
 func (w *wiretapClientStream) RecvMsg(m any) error {
 	err := w.ClientStream.RecvMsg(m)
+	if err != nil && w.opened {
+		w.closeOnce.Do(func() {
+			if IsEnabled() {
+				RecordEventWithConnDelta(
+					w.source,
+					w.target,
+					"GRPC",
+					"HTTP/2 Protobuf (Stream)",
+					w.method,
+					"rpc:stream:recv",
+					"inbound",
+					"stream:recv",
+					estimateProtoSize(m),
+					0,
+					true,
+					false,
+					-1,
+				)
+			} else {
+				decrementEdgeActiveConn(w.source, w.target, "GRPC")
+			}
+		})
+		return err
+	}
 	if IsEnabled() {
-		connDelta := int64(0)
-		if err != nil {
-			connDelta = -1
-		}
 		RecordEventWithConnDelta(
 			w.source,
 			w.target,
@@ -202,7 +229,7 @@ func (w *wiretapClientStream) RecvMsg(m any) error {
 			0,
 			err != nil,
 			false,
-			connDelta,
+			0,
 		)
 	}
 	return err
@@ -256,47 +283,68 @@ func StreamServerInterceptor() grpc.StreamServerInterceptor {
 		info *grpc.StreamServerInfo,
 		handler grpc.StreamHandler,
 	) error {
+		if !IsEnabled() {
+			return handler(srv, ss)
+		}
+
 		caller := extractCallerFromContext(ss.Context())
 		self := GetLocalService()
 
-		if IsEnabled() {
-			RecordEventWithConnDelta(
-				caller,
-				self,
-				"GRPC",
-				"HTTP/2 Protobuf (Stream)",
-				info.FullMethod,
-				"rpc:stream",
-				"bidirectional",
-				"stream:accept",
-				0,
-				0,
-				false,
-				false,
-				1,
-			)
-		}
+		RecordEventWithConnDelta(
+			caller,
+			self,
+			"GRPC",
+			"HTTP/2 Protobuf (Stream)",
+			info.FullMethod,
+			"rpc:stream",
+			"bidirectional",
+			"stream:accept",
+			0,
+			0,
+			false,
+			false,
+			1,
+		)
 
-		err := handler(srv, ss)
+		var handlerErr error
+		defer func() {
+			if IsEnabled() {
+				RecordEventWithConnDelta(
+					caller,
+					self,
+					"GRPC",
+					"HTTP/2 Protobuf (Stream)",
+					info.FullMethod,
+					"rpc:stream",
+					"bidirectional",
+					"stream:close",
+					0,
+					0,
+					handlerErr != nil,
+					false,
+					-1,
+				)
+			} else {
+				decrementEdgeActiveConn(caller, self, "GRPC")
+			}
+		}()
 
-		if IsEnabled() {
-			RecordEventWithConnDelta(
-				caller,
-				self,
-				"GRPC",
-				"HTTP/2 Protobuf (Stream)",
-				info.FullMethod,
-				"rpc:stream",
-				"bidirectional",
-				"stream:close",
-				0,
-				0,
-				err != nil,
-				false,
-				-1,
-			)
+		handlerErr = handler(srv, ss)
+		return handlerErr
+	}
+}
+
+func decrementEdgeActiveConn(source, target, protocol string) {
+	key := edgeKey{
+		source:   NormalizeServiceID(source),
+		target:   NormalizeServiceID(target),
+		protocol: normalizeProtoUpper(protocol),
+	}
+	if val, ok := edges.Load(key); ok {
+		edge := val.(*atomicEdgeEntry)
+		if edge.activeConns.Add(-1) < 0 {
+			edge.activeConns.Store(0)
 		}
-		return err
 	}
 }
 

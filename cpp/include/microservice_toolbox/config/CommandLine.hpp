@@ -113,16 +113,6 @@ public:
         continue;
     }
 
-    if (args.name.empty()) {
-      std::string path = argv[0];
-      size_t last_slash = path.find_last_of("/\\");
-      if (last_slash != std::string::npos) {
-        args.name = path.substr(last_slash + 1);
-      } else {
-        args.name = path;
-      }
-    }
-
     const char *docker_env = std::getenv("DOCKER_ENV");
     if (docker_env && std::string(docker_env) == "true") {
       if (!args.host.empty() || args.port != 0 || !args.grpc_host.empty() ||

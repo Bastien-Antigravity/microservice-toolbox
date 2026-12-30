@@ -73,8 +73,8 @@ Unified OpenMFE service registration and microservice-owned Exchange Contract de
 
 ### 7. Real-Time Transport WireTap (`wiretap`)
 Switchable, low-overhead real-time inter-service connection and segregated channel telemetry across **SafeSocket TCP**, **gRPC**, **NATS**, **HTTP REST**, and **External Gateways/MCP Clients** in **Go, Python, Rust, and C++17**:
-- **Default Disabled (`false`) & Zero-Alloc Fast-Off**: WireTap starts disabled (`false`) across all 4 SDKs until enabled via `ConfigureFromConfig` (`common.wiretap_enabled` / `local.wiretap_enabled`) or `SetEnabled(bool)` / `set_enabled(bool)`. Uses zero-alloc relaxed atomics on disabled paths (`1.34 ns/op, 0 B/op` disabled gRPC interceptor; `17.3 ns/op, 0 B/op` disabled `RecordEvent`), `sync.Map` + struct `edgeKey` + atomic CAS in Go, read-mostly `RwLock`/`shared_mutex` + cache-padded atomic counters in Rust and C++, and a thread-safe `threading.Lock` store in Python.
-- **Instance Identity, Bounded Cardinality & `ReporterHealth`**: Separates logical `service_id` from per-process `instance_id` (`<service>@<host>:<pid>:<boot_nonce>`), tracks per-edge logical sub-channels (`safesocket:lifecycle`, `safesocket:frame`, `RegisterService`, NATS subjects) with hard caps (`MaxEdges = 512`, `MaxChannelsPerEdge = 128` + `_overflow`, `MaxReporters = 256` oldest-eviction), accurate `ActiveConns == 0` / restart handling, 60s-throttled push failure `WARNING`s, deterministic `Shutdown()` / `shutdown_reporter()` / `ShutdownReporter()`, and `ReporterHealth` diagnostics (`last_success_ms`, `last_error_ms`, `dropped_reports`, `last_latency_ms`).
+- **Default Disabled (`false`), Bounded Boot Discovery Window & Zero-Alloc Fast-Off**: WireTap starts disabled (`false`) across all 4 SDKs until `ConfigureFromConfig` or `SetEnabled(true)` runs. On non-hub microservices where `wiretap_enabled` is `false` or omitted, `ConfigureFromConfig` opens a bounded boot discovery window (`local.wiretap_startup_window_ms`, default `6000ms`, `0` disables; `web_interface` stays strictly disabled) and automatically closes back to `false` inside the 2s background reporter with zero hot-path clock checks. Disabled paths execute a single relaxed atomic load (`1.58 ns/op, 0 B/op` disabled gRPC interceptor; `5.06–11.05 ns/op, 0 B/op` disabled `RecordEvent`), with `sync.Map` + struct `edgeKey` + atomic CAS in Go, read-mostly `RwLock`/`shared_mutex` + cache-padded atomic counters in Rust and C++, and a thread-safe `threading.Lock` store in Python.
+- **Instance Identity, Monotonic `seq`, Bounded Cardinality & `ReporterHealth`**: Separates logical `service_id` from per-process `instance_id` (`<service>@<host>:<pid>:<boot_nonce>`), rejects stale out-of-order reports via monotonic `seq`, tracks per-edge logical sub-channels (`safesocket:lifecycle`, `safesocket:frame`, `RegisterService`, NATS subjects) with hard caps (`MaxEdges = 512`, `MaxChannelsPerEdge = 128` + `_overflow`, `MaxReporters = 256` oldest-eviction), accurate `ActiveConns == 0` / restart handling, 60s-throttled push failure `WARNING`s, deterministic `Shutdown()` / `shutdown_reporter()` / `ShutdownReporter()`, and `ReporterHealth` diagnostics (`last_success_ms`, `last_error_ms`, `dropped_reports`, `last_latency_ms`).
 - **UTF-8 256-Byte Payload Cap & Zero-Regex Fast-Path Secret Redaction**: `SanitizePayloadSummary` runs an ASCII case-folding pre-scan (`0 allocs/op` on clean payloads) before invoking regexes to redact `ENC(...)` blocks (`ENC([REDACTED])`), `Bearer` tokens, and credential key-value pairs (`password=`, `secret=`, `api_key=`, `token=`), truncating strictly at UTF-8 codepoint boundaries to at most 256 bytes (`...`).
 - **Zero-Touch Mesh Integration & HTTPS Reporting**: Automatically initialized by `BootstrapService` (Go) and `init_microservice` (Python), or configured via `ConfigureFromConfig` / `configure_from_config` in C++ and Rust, streaming `EdgeReport` snapshots to `web-interface` (`/api/v1/system/wiretap/ingest`) with optional M2M Bearer authentication and HTTPS support across Go (`net/http`), Python (`urllib`), Rust (`rustls`), and C++ (optional `libcurl`).
 
@@ -124,7 +124,7 @@ Rather than blindly porting every utility into every language, `microservice-too
 | Platform | Go SDK | Python SDK | Rust Crate | C11 / C++17 | Native FFI (`fleet-ffi.lock`) & Strict Integration |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **Linux (`ubuntu-latest`)** | ✅ (`-race`) | ✅ (wheel + full `pytest` + `ruff`) | ✅ (default + `full` + `unilog`) | ✅ (CMake/CTest 7/7) | ✅ Full (`make build-lib` + `integration/run_tests.sh`) |
-| **macOS (`macos-latest`)** | ✅ (`-race`) | ⚠️ (local dev; CI runs Linux wheel) | ✅ (default + `full` + `unilog`) | ✅ (CMake/CTest 7/7) | ✅ Full (`.dylib` FFI staging) |
+| **macOS (`macos-latest`)** | ✅ (`-race`) | ✅ (`.venv` full `pytest` + `ruff`) | ✅ (default + `full` + `unilog`) | ✅ (CMake/CTest 7/7) | ✅ Full (`.dylib` FFI staging) |
 | **Windows (`windows-latest`)** | ✅ (`go vet` + `go test`) | ✅ (full `[all,ecosystem]` `pytest` + `ruff`) | ✅ (default + `full`) | ✅ (MinGW CMake/CTest 7/7) | ✅ Full (MinGW static-runtime `.dll` FFI staging) |
 
 ---
@@ -132,7 +132,7 @@ Rather than blindly porting every utility into every language, `microservice-too
 ## Language Support
 
 ### C++
-Located in `/cpp` (C++17 headers + pure C11 `contracts.h`). Uses `nlohmann/json` for high-speed mirroring.
+Located in `/cpp` (header-only C++17 SDK with pure runtime `dlopen`/`LoadLibraryA` loading of `libdistconf`/`libsafesocket`/`libnotif` — zero compile/link library dependency — plus pure C11 `contracts.h`). Uses `nlohmann/json` for high-speed mirroring and lock-free `std::atomic_load` on `ManagedConnection` endpoints/sockets.
 ```cpp
 auto ac = LoadConfig("standalone");
 std::string ver  = ac->GetVersion();
@@ -158,9 +158,14 @@ let cfg: MyLocalConfig = ac.unmarshal_local()?;
 ```
 
 ### Python
-Located in `/python`. Pythonic wrappers with `ctypes` FFI.
+Located in `/python`. Enforces strict 2-stage `.venv` Separation of Concerns:
+- **Stage 1 (`bootstrap_microservice`)**: Pre-import process alignment (owning repo-root discovery, fail-fast `<repo>/.venv` re-exec & `sys.prefix` check, `_bastien_workspace.pth` local-first SDK priority, and `LIBUNILOG_PATH`/`LIBDISTCONF_PATH` alignment; idempotent in-process).
+- **Stage 2 (`init_microservice`)**: Runtime initialization (delegates Stage 1, loads `AppConfig` via `ctypes` `libdistconf`, initializes `UniLog`, mission trace, and WireTap).
 ```python
-cfg = load_config("standalone")
+from microservice_toolbox import bootstrap_microservice, init_microservice
+
+bootstrap_microservice(__file__, app_name="my-svc")
+cfg, logger = init_microservice("my-svc", file_path=__file__)
 ver = cfg.get_version()
 secret = cfg.decrypt_secret("ENC(...)")
 ```
@@ -168,12 +173,13 @@ secret = cfg.decrypt_secret("ENC(...)")
 ### Go
 Located in `/go`. The reference implementation.
 ```go
-cfg, err := config.LoadConfig("standalone", nil)
+cfg, appLogger, err := bootstrap.BootstrapService("my-svc")
 if err != nil {
-    log.Fatalf("Failed to load config: %v", err)
+    os.Exit(1)
 }
 ver := cfg.GetVersion()
 addr, _ := cfg.GetListenAddr("svc")
+appLogger.Info("my-svc %s listening on %s", ver, addr)
 ```
 
 ---
@@ -184,10 +190,10 @@ This repository uses a comprehensive, cross-language test suite to ensure archit
 
 ### Running Unit Tests
 - **All Languages (Root)**: `make test`
-- **Go**: `go test -count=1 -v -race ./go/...`
-- **Python**: `pip install -e "./python[all]" && cd python && pytest -v tests`
+- **Go**: `GOWORK=off go test -count=1 -v -race ./go/...`
+- **Python (Isolated `.venv`)**: `make setup && ./.venv/bin/ruff check --select F811,F821,F401,F841 python/ && ./.venv/bin/python -m pytest -v python/tests`
 - **Rust**: `cd rust && cargo test --locked && cargo test --features full --locked`
-- **C++ (Authoritative CMake + CTest — 7/7 suites)**: `cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release && cmake --build cpp/build --parallel && ctest --test-dir cpp/build --output-on-failure`
+- **C++ (Authoritative CMake + CTest — 7/7 suites)**: `cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release && cmake --build cpp/build --parallel && ctest --test-dir cpp/build --output-on-failure && rm -rf cpp/build`
 
 ### Integration Tests
 Cross-language serialization compatibility (`32/32` Go/Python/Rust/C++ × JSON/MsgPack), 4-language YAML `${VAR:default}` expansion parity (`4/4`), and live 4-language `SafeSocket` + WireTap transport echo (`4/4` Go/Python/Rust/C++17) are validated via:

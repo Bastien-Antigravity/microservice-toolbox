@@ -132,7 +132,6 @@ def test_specs_config_modes_and_status(tmp_path: pathPath, monkeypatch: typeAny)
         encoding="utf-8",
     )
     monkeypatch.setenv("CONFIG_PATH", str(cfg_file))
-    monkeypatch.delenv("BASTIEN_ALLOW_NATIVE_CONFIG_FALLBACK", raising=False)
     monkeypatch.setattr(cfg_loader, "lib", None)
 
     for tc in vec["mode_cases"]:

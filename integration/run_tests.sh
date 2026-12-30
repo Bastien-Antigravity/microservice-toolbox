@@ -11,9 +11,16 @@ if [ "${CI:-false}" = "true" ] || [ "${STRICT_INTEGRATION:-false}" = "true" ] ||
     export REQUIRE_SAFESOCKET=true
 fi
 
-PYTHON_BIN="${PYTHON_BIN:-python3}"
-if [ -x "$ROOT_DIR/../obsidian-brain/08-Squad-Agent/.venv/bin/python" ] && ! "$PYTHON_BIN" -c "import msgpack, yaml" >/dev/null 2>&1; then
-    PYTHON_BIN="$ROOT_DIR/../obsidian-brain/08-Squad-Agent/.venv/bin/python"
+if [ -z "${PYTHON_BIN:-}" ]; then
+    if [ -x "$ROOT_DIR/.venv/bin/python" ]; then
+        PYTHON_BIN="$ROOT_DIR/.venv/bin/python"
+    elif [ -x "$ROOT_DIR/python/.venv/bin/python" ]; then
+        PYTHON_BIN="$ROOT_DIR/python/.venv/bin/python"
+    elif [ -x "$ROOT_DIR/../obsidian-brain/08-Squad-Agent/.venv/bin/python" ]; then
+        PYTHON_BIN="$ROOT_DIR/../obsidian-brain/08-Squad-Agent/.venv/bin/python"
+    else
+        PYTHON_BIN="python3"
+    fi
 fi
 
 TEMP_FILE="$(mktemp)"

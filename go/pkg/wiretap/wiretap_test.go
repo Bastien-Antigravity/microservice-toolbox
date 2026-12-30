@@ -1,12 +1,21 @@
 package wiretap
 
 import (
+	"context"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
+	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/config"
+
 	safesocket "github.com/Bastien-Antigravity/safe-socket"
+
+	"google.golang.org/grpc"
 )
 
 func TestWireTapAtomicSwitchAndSegregatedChannels(t *testing.T) {
@@ -332,5 +341,141 @@ func TestWireTapPerReporterAggregationRestartZeroConnsAndCardinality(t *testing.
 	capped := SanitizePayloadSummary(utf8Heavy)
 	if len(capped) > MaxPayloadSummaryBytes || !utf8.ValidString(capped) || !strings.HasSuffix(capped, "...") {
 		t.Fatalf("UTF-8 truncation violated byte limit or validity: len=%d valid=%v", len(capped), utf8.ValidString(capped))
+	}
+}
+
+type fakeClientStream struct {
+	grpc.ClientStream
+}
+
+func (f *fakeClientStream) RecvMsg(_ any) error { return io.EOF }
+
+type fakeServerStream struct {
+	grpc.ServerStream
+}
+
+func (f *fakeServerStream) Context() context.Context { return context.Background() }
+
+func TestWireTap_StartupWindowSeqOrderingGRPCStreamAndJSONRedaction(t *testing.T) {
+	Reset()
+	Shutdown()
+	defer func() {
+		Shutdown()
+		SetEnabled(false)
+		Reset()
+	}()
+
+	// 1. JSON quoted key redaction
+	jsonSec := SanitizePayloadSummary(`{"password":"supersecret","api_key":"sk_test_1","user":"alice"}`)
+	if strings.Contains(jsonSec, "supersecret") || strings.Contains(jsonSec, "sk_test_1") {
+		t.Fatalf("JSON credentials leaked in sanitized summary: %q", jsonSec)
+	}
+	if !strings.Contains(jsonSec, `"user":"alice"`) {
+		t.Fatalf("non-secret JSON field corrupted: %q", jsonSec)
+	}
+
+	// 2. Out-of-order Seq rejection in MergeRemotePayload
+	SetEnabled(true)
+	MergeRemotePayload(IngestPayload{
+		Reporter:   "worker_ord",
+		ServiceID:  "worker_ord",
+		InstanceID: "worker_ord@host:1:aaa",
+		Seq:        10,
+		Timestamp:  "2026-12-30T12:00:10Z",
+		Enabled:    true,
+		Edges: []EdgeReport{{
+			Source:      "worker_ord",
+			Target:      "db",
+			Protocol:    "TCP",
+			ActiveConns: 2,
+			TotalFrames: 100,
+		}},
+	})
+	MergeRemotePayload(IngestPayload{
+		Reporter:   "worker_ord",
+		ServiceID:  "worker_ord",
+		InstanceID: "worker_ord@host:1:aaa",
+		Seq:        5, // Stale out-of-order report must be ignored
+		Timestamp:  "2026-12-30T12:00:05Z",
+		Enabled:    true,
+		Edges: []EdgeReport{{
+			Source:      "worker_ord",
+			Target:      "db",
+			Protocol:    "TCP",
+			ActiveConns: 99,
+			TotalFrames: 1,
+		}},
+	})
+	snap := Snapshot()
+	if len(snap) != 1 || snap[0].TotalFrames != 100 || snap[0].ActiveConns != 2 {
+		t.Fatalf("stale out-of-order report overwrote newer state: %+v", snap)
+	}
+
+	// 3. gRPC stream accounting: double RecvMsg EOF decrements once; mid-stream toggle off still decrements
+	Reset()
+	SetLocalService("svc_client")
+	SetEnabled(true)
+	RecordEventWithConnDelta("svc_client", "tele_remote", "GRPC", "HTTP/2 Protobuf (Stream)", "/tr/Connect", "rpc:stream", "bidirectional", "open", 0, 0, false, false, 2)
+	cs := &wiretapClientStream{
+		ClientStream: &fakeClientStream{},
+		source:       "svc_client",
+		target:       "tele_remote",
+		method:       "/tr/Connect",
+		opened:       true,
+	}
+	_ = cs.RecvMsg(nil)
+	_ = cs.RecvMsg(nil) // Second EOF must NOT decrement again
+	snap = Snapshot()
+	if len(snap) != 1 || snap[0].ActiveConns != 1 {
+		t.Fatalf("expected ActiveConns=1 after double RecvMsg EOF, got %+v", snap)
+	}
+
+	Reset()
+	SetLocalService("svc_server")
+	SetEnabled(true)
+	srvInt := StreamServerInterceptor()
+	_ = srvInt(nil, &fakeServerStream{}, &grpc.StreamServerInfo{FullMethod: "/svc/Stream"}, func(_ any, _ grpc.ServerStream) error {
+		// Toggle WireTap OFF mid-stream; ActiveConns must still decrement cleanly on exit
+		SetEnabled(false)
+		return nil
+	})
+	snap = Snapshot()
+	if len(snap) != 1 || snap[0].ActiveConns != 0 {
+		t.Fatalf("expected server stream ActiveConns=0 after mid-stream toggle off, got %+v", snap)
+	}
+
+	// 4. Bounded startup discovery window auto-closes to configuredEnabled=false
+	Reset()
+	Shutdown()
+	SetWebHubURL("")
+	tmpDir := t.TempDir()
+	yamlPath := filepath.Join(tmpDir, "standalone.yaml")
+	cfgYaml := "common:\n  name: demo_svc\ncapabilities:\n  demo_svc:\n    ip: \"127.0.0.1\"\n    port: \"19101\"\nlocal:\n  wiretap_enabled: \"false\"\n  wiretap_startup_window_ms: \"80\"\n"
+	if err := os.WriteFile(yamlPath, []byte(cfgYaml), 0644); err != nil {
+		t.Fatalf("write temp yaml: %v", err)
+	}
+	t.Setenv("CONFIG_PATH", yamlPath)
+	ac, err := config.LoadConfig("standalone", nil)
+	if err != nil {
+		t.Fatalf("LoadConfig failed: %v", err)
+	}
+
+	// web_interface stays strictly disabled (no startup window)
+	ConfigureFromConfig("web_interface", ac)
+	if IsEnabled() {
+		t.Fatal("web_interface must remain disabled when wiretap_enabled=false")
+	}
+
+	// Regular microservice opens briefly during startup window, then closes automatically
+	ConfigureFromConfig("demo_svc", ac)
+	if !IsEnabled() {
+		t.Fatal("expected WireTap enabled during bounded startup discovery window")
+	}
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) && IsEnabled() {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if IsEnabled() {
+		t.Fatal("expected WireTap to auto-close to configuredEnabled=false after startup window expiry")
 	}
 }

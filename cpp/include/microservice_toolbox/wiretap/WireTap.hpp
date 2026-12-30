@@ -50,6 +50,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <process.h>
 #else
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -204,6 +205,7 @@ struct IngestPayload {
     std::vector<EdgeReport> edges;
     std::string service_id;
     std::string instance_id;
+    uint64_t seq{0};
 
     nlohmann::json to_json() const {
         nlohmann::json arr = nlohmann::json::array();
@@ -222,6 +224,9 @@ struct IngestPayload {
         if (!instance_id.empty()) {
             j["instance_id"] = instance_id;
         }
+        if (seq > 0) {
+            j["seq"] = seq;
+        }
         return j;
     }
 
@@ -232,6 +237,7 @@ struct IngestPayload {
         p.reporter = j.value("reporter", "");
         p.service_id = j.value("service_id", "");
         p.instance_id = j.value("instance_id", "");
+        p.seq = j.value("seq", uint64_t{0});
         p.timestamp = j.value("timestamp", "");
         p.enabled = j.value("enabled", true);
         if (j.contains("edges") && j["edges"].is_array()) {
@@ -285,6 +291,7 @@ static constexpr size_t kMaxReporters = 256;
 static constexpr size_t kMaxChannelsPerEdge = 128;
 static constexpr const char* kOverflowChannelName = "_overflow";
 static constexpr int64_t kDefaultReporterTTLMs = 15000;
+static constexpr int64_t kDefaultStartupWindowMs = 6000;
 static constexpr const char* kRedactedENCToken = "ENC([REDACTED])";
 
 inline bool ContainsASCIIFold(const std::string& haystack, const char* needle_lower, size_t needle_len) noexcept {
@@ -371,7 +378,7 @@ inline std::string SanitizePayloadSummary(const std::string& raw) {
         std::regex_constants::ECMAScript | std::regex_constants::icase
     );
     static const std::regex kKvSecretRe(
-        R"(\b(password|passwd|secret|api_key|apikey|token|authorization)(\s*[:=]\s*)([^\s,&;"']+))",
+        R"(\b(password|passwd|secret|api_key|apikey|token|authorization)(["']?\s*[:=]\s*["']?)([^\s,&;"'}]+))",
         std::regex_constants::ECMAScript | std::regex_constants::icase
     );
 
@@ -484,6 +491,32 @@ inline std::atomic<bool>& GlobalEnabled() noexcept {
     return g_enabled;
 }
 
+inline std::atomic<bool>& GlobalConfiguredEnabled() noexcept {
+    static std::atomic<bool> g_cfg_enabled{false};
+    return g_cfg_enabled;
+}
+
+inline std::atomic<int64_t>& GlobalStartupDeadlineMs() noexcept {
+    static std::atomic<int64_t> g_deadline_ms{0};
+    return g_deadline_ms;
+}
+
+inline std::atomic<uint64_t>& GlobalOutgoingSeq() noexcept {
+    static std::atomic<uint64_t> g_seq{0};
+    return g_seq;
+}
+
+inline std::mutex& GetToggleMutex() noexcept {
+    static std::mutex m;
+    return m;
+}
+
+inline int64_t NowMonoMs() noexcept {
+    static const auto epoch = std::chrono::steady_clock::now();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - epoch).count() + 1;
+}
+
 inline bool IsEnabled() noexcept {
     return GlobalEnabled().load(std::memory_order_relaxed);
 }
@@ -493,6 +526,8 @@ inline bool is_enabled() noexcept {
 }
 
 inline void SetEnabled(bool on) noexcept {
+    std::lock_guard<std::mutex> lk(GetToggleMutex());
+    GlobalStartupDeadlineMs().store(0, std::memory_order_relaxed);
     GlobalEnabled().store(on, std::memory_order_relaxed);
 }
 
@@ -564,7 +599,10 @@ inline std::string BuildInstanceID(const std::string& service_id) {
     }
     int pid = static_cast<int>(getpid());
 #else
-    int pid = 0;
+    if (const char* comp = std::getenv("COMPUTERNAME"); comp && *comp) {
+        host = comp;
+    }
+    int pid = static_cast<int>(_getpid());
 #endif
     return service_id + "@" + host + ":" + std::to_string(pid) + ":" + GetBootNonceRef();
 }
@@ -603,6 +641,8 @@ inline std::atomic<int64_t>& GetReporterTTLMs() noexcept {
 
 struct RemoteReporterState {
     int64_t last_seen_ms{0};
+    uint64_t last_seq{0};
+    std::string last_timestamp;
     std::vector<EdgeReport> edges;
 };
 
@@ -626,6 +666,7 @@ struct ReporterLifecycle {
     std::condition_variable cv;
     bool running{false};
     bool stop{false};
+    uint64_t wake_gen{0};
     std::thread worker;
 
     ~ReporterLifecycle() {
@@ -1249,7 +1290,18 @@ inline void MergeRemotePayload(const IngestPayload& payload) {
             }
         }
     }
-    if (remotes.find(instance_key) == remotes.end() && remotes.size() >= kMaxReporters) {
+    auto existing_it = remotes.find(instance_key);
+    if (existing_it != remotes.end()) {
+        if (payload.seq > 0 && existing_it->second.last_seq > 0 && payload.seq < existing_it->second.last_seq) {
+            return;
+        }
+        if (payload.seq == 0 && existing_it->second.last_seq == 0 &&
+            !payload.timestamp.empty() && !existing_it->second.last_timestamp.empty() &&
+            payload.timestamp < existing_it->second.last_timestamp) {
+            return;
+        }
+    }
+    if (existing_it == remotes.end() && remotes.size() >= kMaxReporters) {
         auto oldest_it = remotes.begin();
         for (auto it = remotes.begin(); it != remotes.end(); ++it) {
             if (it->second.last_seen_ms < oldest_it->second.last_seen_ms) {
@@ -1260,7 +1312,7 @@ inline void MergeRemotePayload(const IngestPayload& payload) {
             remotes.erase(oldest_it);
         }
     }
-    remotes[instance_key] = detail::RemoteReporterState{now_ms, std::move(normalized)};
+    remotes[instance_key] = detail::RemoteReporterState{now_ms, payload.seq, payload.timestamp, std::move(normalized)};
 }
 
 inline void merge_remote_payload(const IngestPayload& payload) {
@@ -1292,7 +1344,7 @@ inline void MergeRemoteSnapshot(const std::vector<EdgeReport>& incoming) {
         if (merged.size() >= kMaxEdges) break;
         merged.push_back(std::move(kv.second));
     }
-    remotes["_legacy_remote"] = detail::RemoteReporterState{now_ms, std::move(merged)};
+    remotes["_legacy_remote"] = detail::RemoteReporterState{now_ms, 0, "", std::move(merged)};
 }
 
 inline void merge_remote_snapshot(const std::vector<EdgeReport>& incoming) {
@@ -1536,6 +1588,26 @@ inline bool PostIngestHttp(const std::string& hubUrl, const std::string& payload
     }
 }
 
+inline void MaybeExpireStartupWindow() noexcept {
+    if (GlobalStartupDeadlineMs().load(std::memory_order_relaxed) <= 0) return;
+    std::lock_guard<std::mutex> lk(GetToggleMutex());
+    int64_t deadline = GlobalStartupDeadlineMs().load(std::memory_order_relaxed);
+    if (deadline > 0 && NowMonoMs() >= deadline) {
+        GlobalStartupDeadlineMs().store(0, std::memory_order_relaxed);
+        GlobalEnabled().store(GlobalConfiguredEnabled().load(std::memory_order_relaxed), std::memory_order_relaxed);
+    }
+}
+
+inline std::chrono::milliseconds NextReporterWaitMs() noexcept {
+    int64_t deadline = GlobalStartupDeadlineMs().load(std::memory_order_relaxed);
+    if (deadline <= 0) return std::chrono::milliseconds(2000);
+    int64_t rem = deadline - NowMonoMs();
+    if (rem <= 0) return std::chrono::milliseconds(10);
+    if (rem < 20) return std::chrono::milliseconds(20);
+    if (rem > 2000) return std::chrono::milliseconds(2000);
+    return std::chrono::milliseconds(rem);
+}
+
 inline void ReporterLoop() {
     auto& lc = GetReporterLifecycle();
     bool has_warned = false;
@@ -1543,14 +1615,25 @@ inline void ReporterLoop() {
     uint64_t suppressed_failures = 0;
 
     while (true) {
+        auto wait_ms = NextReporterWaitMs();
         {
             std::unique_lock<std::mutex> lk(lc.mu);
-            if (lc.cv.wait_for(lk, std::chrono::seconds(2), [&lc]() { return lc.stop; })) {
+            uint64_t seen_gen = lc.wake_gen;
+            lc.cv.wait_for(lk, wait_ms, [&lc, seen_gen]() {
+                return lc.stop || lc.wake_gen != seen_gen;
+            });
+            if (lc.stop) {
                 break;
+            }
+            if (lc.wake_gen != seen_gen) {
+                continue;
             }
         }
         std::string hub = GetWebHubURL();
-        if (hub.empty()) continue;
+        if (hub.empty()) {
+            MaybeExpireStartupWindow();
+            continue;
+        }
 
         auto start = std::chrono::steady_clock::now();
         auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1560,6 +1643,7 @@ inline void ReporterLoop() {
         payload.reporter = svc_id;
         payload.service_id = svc_id;
         payload.instance_id = GetInstanceID();
+        payload.seq = GlobalOutgoingSeq().fetch_add(1, std::memory_order_relaxed) + 1;
         payload.timestamp = FormatIso(now_ms);
         payload.enabled = IsEnabled();
         if (payload.enabled) {
@@ -1567,6 +1651,7 @@ inline void ReporterLoop() {
         }
 
         IngestResponse resp;
+        bool synced_from_hub = false;
         if (PostIngestHttp(hub, payload.to_json().dump(), resp) && !resp.status.empty()) {
             auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - start).count();
@@ -1575,9 +1660,8 @@ inline void ReporterLoop() {
             h.last_success_ms.store(now_ms, std::memory_order_relaxed);
             has_warned = false;
             suppressed_failures = 0;
-            if (resp.enabled != IsEnabled()) {
-                SetEnabled(resp.enabled);
-            }
+            synced_from_hub = true;
+            SetEnabled(resp.enabled);
         } else {
             auto& h = GetReporterHealthAtomics();
             h.dropped_reports.fetch_add(1, std::memory_order_relaxed);
@@ -1598,6 +1682,9 @@ inline void ReporterLoop() {
             } else {
                 suppressed_failures++;
             }
+        }
+        if (!synced_from_hub) {
+            MaybeExpireStartupWindow();
         }
     }
 }
@@ -1641,15 +1728,43 @@ inline void ConfigureFromConfig(const std::string& serviceName, const config::Ap
     std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
     });
-    SetEnabled(low.empty() || low == "true");
+    bool targetEnabled = (low == "true");
+    GlobalConfiguredEnabled().store(targetEnabled, std::memory_order_relaxed);
 
-    try {
-        std::string webAddr = appConfig.GetListenAddr("web_interface");
-        if (!webAddr.empty()) {
-            SetWebHubURL("http://" + webAddr);
+    int64_t effWindowMs = kDefaultStartupWindowMs;
+    std::string rawWin = appConfig.GetLocal("wiretap_startup_window_ms");
+    if (!rawWin.empty()) {
+        try {
+            size_t consumed = 0;
+            int64_t parsed = std::stoll(rawWin, &consumed);
+            if (consumed == rawWin.size() && parsed >= 0) {
+                effWindowMs = parsed;
+            } else {
+                GetLogger()->Warning(
+                    "WireTap: invalid local.wiretap_startup_window_ms '" + rawWin +
+                    "'; keeping default " + std::to_string(effWindowMs) + "ms"
+                );
+            }
+        } catch (...) {
+            GetLogger()->Warning(
+                "WireTap: invalid local.wiretap_startup_window_ms '" + rawWin +
+                "'; keeping default " + std::to_string(effWindowMs) + "ms"
+            );
         }
-    } catch (...) {
-        // Explicit failure to resolve web_interface leaves hub URL unset if omitted in isolated unit tests
+    }
+
+    std::string customHub = appConfig.GetLocal("wiretap_hub_url");
+    if (!customHub.empty()) {
+        SetWebHubURL(customHub);
+    } else {
+        try {
+            std::string webAddr = appConfig.GetListenAddr("web_interface");
+            if (!webAddr.empty()) {
+                SetWebHubURL("http://" + webAddr);
+            }
+        } catch (...) {
+            // Explicit failure to resolve web_interface leaves hub URL unset if omitted in isolated unit tests
+        }
     }
 
     std::string rawTok = appConfig.GetLocal("wiretap_token");
@@ -1670,13 +1785,32 @@ inline void ConfigureFromConfig(const std::string& serviceName, const config::Ap
         }
     }
 
-    if (GetLocalService() != "web_interface") {
+    if (GetLocalService() == "web_interface") {
+        SetEnabled(targetEnabled);
+    } else {
+        {
+            std::lock_guard<std::mutex> lk(GetToggleMutex());
+            GlobalConfiguredEnabled().store(targetEnabled, std::memory_order_relaxed);
+            if (targetEnabled) {
+                GlobalStartupDeadlineMs().store(0, std::memory_order_relaxed);
+                GlobalEnabled().store(true, std::memory_order_relaxed);
+            } else if (effWindowMs > 0) {
+                GlobalEnabled().store(true, std::memory_order_relaxed);
+                GlobalStartupDeadlineMs().store(NowMonoMs() + effWindowMs, std::memory_order_relaxed);
+            } else {
+                GlobalStartupDeadlineMs().store(0, std::memory_order_relaxed);
+                GlobalEnabled().store(false, std::memory_order_relaxed);
+            }
+        }
         auto& lc = detail::GetReporterLifecycle();
         std::lock_guard<std::mutex> lk(lc.mu);
         if (!lc.running) {
             lc.stop = false;
             lc.running = true;
             lc.worker = std::thread(detail::ReporterLoop);
+        } else {
+            lc.wake_gen++;
+            lc.cv.notify_all();
         }
     }
 }

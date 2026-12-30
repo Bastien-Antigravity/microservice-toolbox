@@ -1,14 +1,15 @@
 // -----------------------------------------------------------------------------
 // ESSENTIAL PROCESS:
 // C++17 RAII facade and header-only wrapper for the distributed-config library,
-// binding the libdistconf CGO shared library (C ABI v1).
-// Failure Policy: Fail-fast std::runtime_error on initialization, ABI mismatch,
-// decryption, or non-not-found Lookup errors; deterministic Close() cleanup.
+// dynamically loading the libdistconf CGO shared library (C ABI v1) at runtime
+// via dlopen (POSIX) or LoadLibraryA (Windows) with zero link-time coupling.
+// Failure Policy: Fail-fast std::runtime_error on missing library, initialization,
+// ABI mismatch, decryption, or non-not-found Lookup errors; deterministic Close().
 //
 // DATA FLOW:
 // 1. Input: Profile names, section/key parameters, override paths, and callbacks.
-// 2. Logic: Invokes C ABI v1 functions with deterministic DistConf_FreeString RAII
-//    cleanup, registry eviction on Close(), and transparent engine error propagation.
+// 2. Logic: Dynamically resolves C ABI v1 symbols, invokes with deterministic
+//    DistConf_FreeString RAII cleanup, registry eviction on Close(), and error propagation.
 // 3. Output: Synchronized configuration strings, optional Lookup values, and safe callbacks.
 //
 // KEY PARAMETERS:
@@ -19,6 +20,7 @@
 #ifndef DISTCONF_HPP
 #define DISTCONF_HPP
 
+#include <cstdint>
 #include <cstdlib>
 #include <functional>
 #include <map>
@@ -36,9 +38,31 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <dlfcn.h>
+#include <sys/stat.h>
 #endif
 
-#include "libdistconf.h"
+// -----------------------------------------------------------------------------
+// Canonical C ABI v1 Constants & Callback Type
+// -----------------------------------------------------------------------------
+
+#ifndef DISTCONF_ABI_VERSION
+#define DISTCONF_ABI_VERSION 1
+#endif
+
+#ifndef DISTCONF_SUCCESS
+#define DISTCONF_SUCCESS                0
+#define DISTCONF_ERR_GENERIC            1
+#define DISTCONF_ERR_INVALID_HANDLE     2
+#define DISTCONF_ERR_KEY_NOT_FOUND      3
+#define DISTCONF_ERR_VALIDATION_FAILED  4
+#define DISTCONF_ERR_NETWORK_FAILURE    5
+#define DISTCONF_ERR_DECRYPTION_FAILED  6
+#define DISTCONF_ERR_INVALID_INPUT      7
+#endif
+
+typedef void (*config_update_cb)(uintptr_t handle, const char* json_data);
 
 // -----------------------------------------------------------------------------
 
@@ -46,34 +70,32 @@ namespace distconf {
 
 namespace detail {
 
-#if defined(_WIN32)
-
-class Win32Bridge {
+class DynamicBridge {
 public:
-    using FnGetABIVersion = decltype(&::DistConf_GetABIVersion);
-    using FnFreeString = decltype(&::DistConf_FreeString);
-    using FnNew = decltype(&::DistConf_New);
-    using FnClose = decltype(&::DistConf_Close);
-    using FnIsValid = decltype(&::DistConf_IsValid);
-    using FnGet = decltype(&::DistConf_Get);
-    using FnSet = decltype(&::DistConf_Set);
-    using FnSync = decltype(&::DistConf_Sync);
-    using FnShareConfig = decltype(&::DistConf_ShareConfig);
-    using FnValidateMandatoryServices = decltype(&::DistConf_ValidateMandatoryServices);
-    using FnApplyFileOverride = decltype(&::DistConf_ApplyFileOverride);
-    using FnGetAddress = decltype(&::DistConf_GetAddress);
-    using FnGetGRPCAddress = decltype(&::DistConf_GetGRPCAddress);
-    using FnGetRESTAddress = decltype(&::DistConf_GetRESTAddress);
-    using FnGetFullConfig = decltype(&::DistConf_GetFullConfig);
-    using FnGetCapability = decltype(&::DistConf_GetCapability);
-    using FnDecrypt = decltype(&::DistConf_Decrypt);
-    using FnGetLastError = decltype(&::DistConf_GetLastError);
-    using FnGetLastErrorCode = decltype(&::DistConf_GetLastErrorCode);
-    using FnOnLiveConfUpdate = decltype(&::DistConf_OnLiveConfUpdate);
-    using FnOnRegistryUpdate = decltype(&::DistConf_OnRegistryUpdate);
+    using FnGetABIVersion = int (*)();
+    using FnFreeString = void (*)(char*);
+    using FnNew = uintptr_t (*)(char*);
+    using FnClose = void (*)(uintptr_t);
+    using FnIsValid = int64_t (*)(uintptr_t);
+    using FnGet = char* (*)(uintptr_t, char*, char*);
+    using FnSet = int64_t (*)(uintptr_t, char*, char*, char*);
+    using FnSync = int64_t (*)(uintptr_t);
+    using FnShareConfig = int64_t (*)(uintptr_t, char*);
+    using FnValidateMandatoryServices = int64_t (*)(uintptr_t);
+    using FnApplyFileOverride = char* (*)(uintptr_t, char*);
+    using FnGetAddress = char* (*)(uintptr_t, char*);
+    using FnGetGRPCAddress = char* (*)(uintptr_t, char*);
+    using FnGetRESTAddress = char* (*)(uintptr_t, char*);
+    using FnGetFullConfig = char* (*)(uintptr_t);
+    using FnGetCapability = char* (*)(uintptr_t, char*);
+    using FnDecrypt = char* (*)(uintptr_t, char*);
+    using FnGetLastError = char* (*)();
+    using FnGetLastErrorCode = int64_t (*)();
+    using FnOnLiveConfUpdate = void (*)(uintptr_t, config_update_cb);
+    using FnOnRegistryUpdate = void (*)(uintptr_t, config_update_cb);
 
-    static Win32Bridge& Instance() {
-        static Win32Bridge inst;
+    static DynamicBridge& Instance() {
+        static DynamicBridge inst;
         return inst;
     }
 
@@ -100,40 +122,88 @@ public:
     FnOnRegistryUpdate fnOnRegistryUpdate = nullptr;
 
 private:
+#if defined(_WIN32)
+    static constexpr const char* kLibFilename = "libdistconf.dll";
+    using LibHandle = HMODULE;
+
+    static LibHandle OpenLibrary(const std::string& path) {
+        return LoadLibraryA(path.c_str());
+    }
+
     template <typename Fn>
-    static Fn LoadSymbol(HMODULE mod, const char* name) {
+    static Fn LoadSymbol(LibHandle mod, const char* name) {
         FARPROC sym = GetProcAddress(mod, name);
         if (!sym) {
-            throw std::runtime_error(std::string("libdistconf.dll missing required symbol: ") + name);
+            throw std::runtime_error(std::string("libdistconf missing required symbol: ") + name);
         }
         return reinterpret_cast<Fn>(reinterpret_cast<void*>(sym));
     }
 
-    Win32Bridge() {
+    static bool IsDirectoryPath(const std::string& path) {
+        DWORD attrs = GetFileAttributesA(path.c_str());
+        return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    }
+#else
+#if defined(__APPLE__)
+    static constexpr const char* kLibFilename = "libdistconf.dylib";
+#else
+    static constexpr const char* kLibFilename = "libdistconf.so";
+#endif
+    using LibHandle = void*;
+
+    static LibHandle OpenLibrary(const std::string& path) {
+        return dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    }
+
+    template <typename Fn>
+    static Fn LoadSymbol(LibHandle mod, const char* name) {
+        void* sym = dlsym(mod, name);
+        if (!sym) {
+            throw std::runtime_error(std::string("libdistconf missing required symbol: ") + name);
+        }
+        return reinterpret_cast<Fn>(sym);
+    }
+
+    static bool IsDirectoryPath(const std::string& path) {
+        struct stat st {};
+        return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+    }
+#endif
+
+    DynamicBridge() {
         std::vector<std::string> candidates;
         if (const char* envPath = std::getenv("LIBDISTCONF_PATH"); envPath && *envPath) {
-            candidates.emplace_back(envPath);
+            std::string ep(envPath);
+            if (IsDirectoryPath(ep)) {
+                candidates.push_back(ep + "/" + kLibFilename);
+            } else {
+                candidates.push_back(ep);
+            }
         }
         if (const char* home = std::getenv("HOME"); home && *home) {
-            candidates.push_back(std::string(home) + "/.bastien/lib/libdistconf.dll");
+            candidates.push_back(std::string(home) + "/.bastien/lib/" + kLibFilename);
         }
         if (const char* userProfile = std::getenv("USERPROFILE"); userProfile && *userProfile) {
-            candidates.push_back(std::string(userProfile) + "/.bastien/lib/libdistconf.dll");
+            candidates.push_back(std::string(userProfile) + "/.bastien/lib/" + kLibFilename);
         }
-        candidates.emplace_back("libdistconf.dll");
-        candidates.emplace_back("../../distributed-config/distconf/libdistconf/libdistconf.dll");
-        candidates.emplace_back("../distributed-config/distconf/libdistconf/libdistconf.dll");
+#if !defined(_WIN32)
+        candidates.push_back(std::string("/usr/local/lib/") + kLibFilename);
+#endif
+        candidates.push_back(std::string("../../distributed-config/distconf/libdistconf/") + kLibFilename);
+        candidates.push_back(std::string("../distributed-config/distconf/libdistconf/") + kLibFilename);
+        candidates.emplace_back(kLibFilename);
 
-        HMODULE mod = nullptr;
+        LibHandle mod = nullptr;
         for (const auto& path : candidates) {
-            mod = LoadLibraryA(path.c_str());
+            mod = OpenLibrary(path);
             if (mod) {
                 break;
             }
         }
         if (!mod) {
             throw std::runtime_error(
-                "libdistconf.dll not found (set LIBDISTCONF_PATH or stage in ~/.bastien/lib)");
+                std::string(kLibFilename) +
+                " not found (set LIBDISTCONF_PATH or run 'make build-lib' to stage in ~/.bastien/lib)");
         }
         handle_ = mod;
         fnGetABIVersion = LoadSymbol<FnGetABIVersion>(mod, "DistConf_GetABIVersion");
@@ -159,60 +229,32 @@ private:
         fnOnRegistryUpdate = LoadSymbol<FnOnRegistryUpdate>(mod, "DistConf_OnRegistryUpdate");
     }
 
-    HMODULE handle_ = nullptr;
+    LibHandle handle_ = nullptr;
 };
 
 struct Api {
-    static auto GetABIVersion() { return Win32Bridge::Instance().fnGetABIVersion(); }
-    static void FreeString(char* ptr) { Win32Bridge::Instance().fnFreeString(ptr); }
-    static auto New(char* profile) { return Win32Bridge::Instance().fnNew(profile); }
-    static void Close(uintptr_t handle) { Win32Bridge::Instance().fnClose(handle); }
-    static auto IsValid(uintptr_t handle) { return Win32Bridge::Instance().fnIsValid(handle); }
-    static char* Get(uintptr_t handle, char* section, char* key) { return Win32Bridge::Instance().fnGet(handle, section, key); }
-    static auto Set(uintptr_t handle, char* section, char* key, char* value) { return Win32Bridge::Instance().fnSet(handle, section, key, value); }
-    static auto Sync(uintptr_t handle) { return Win32Bridge::Instance().fnSync(handle); }
-    static auto ShareConfig(uintptr_t handle, char* json_data) { return Win32Bridge::Instance().fnShareConfig(handle, json_data); }
-    static auto ValidateMandatoryServices(uintptr_t handle) { return Win32Bridge::Instance().fnValidateMandatoryServices(handle); }
-    static char* ApplyFileOverride(uintptr_t handle, char* filename) { return Win32Bridge::Instance().fnApplyFileOverride(handle, filename); }
-    static char* GetAddress(uintptr_t handle, char* capability) { return Win32Bridge::Instance().fnGetAddress(handle, capability); }
-    static char* GetGRPCAddress(uintptr_t handle, char* capability) { return Win32Bridge::Instance().fnGetGRPCAddress(handle, capability); }
-    static char* GetRESTAddress(uintptr_t handle, char* capability) { return Win32Bridge::Instance().fnGetRESTAddress(handle, capability); }
-    static char* GetFullConfig(uintptr_t handle) { return Win32Bridge::Instance().fnGetFullConfig(handle); }
-    static char* GetCapability(uintptr_t handle, char* capability) { return Win32Bridge::Instance().fnGetCapability(handle, capability); }
-    static char* Decrypt(uintptr_t handle, char* ciphertext) { return Win32Bridge::Instance().fnDecrypt(handle, ciphertext); }
-    static char* GetLastError() { return Win32Bridge::Instance().fnGetLastError(); }
-    static auto GetLastErrorCode() { return Win32Bridge::Instance().fnGetLastErrorCode(); }
-    static void OnLiveConfUpdate(uintptr_t handle, config_update_cb cb) { Win32Bridge::Instance().fnOnLiveConfUpdate(handle, cb); }
-    static void OnRegistryUpdate(uintptr_t handle, config_update_cb cb) { Win32Bridge::Instance().fnOnRegistryUpdate(handle, cb); }
+    static auto GetABIVersion() { return DynamicBridge::Instance().fnGetABIVersion(); }
+    static void FreeString(char* ptr) { DynamicBridge::Instance().fnFreeString(ptr); }
+    static auto New(char* profile) { return DynamicBridge::Instance().fnNew(profile); }
+    static void Close(uintptr_t handle) { DynamicBridge::Instance().fnClose(handle); }
+    static auto IsValid(uintptr_t handle) { return DynamicBridge::Instance().fnIsValid(handle); }
+    static char* Get(uintptr_t handle, char* section, char* key) { return DynamicBridge::Instance().fnGet(handle, section, key); }
+    static auto Set(uintptr_t handle, char* section, char* key, char* value) { return DynamicBridge::Instance().fnSet(handle, section, key, value); }
+    static auto Sync(uintptr_t handle) { return DynamicBridge::Instance().fnSync(handle); }
+    static auto ShareConfig(uintptr_t handle, char* json_data) { return DynamicBridge::Instance().fnShareConfig(handle, json_data); }
+    static auto ValidateMandatoryServices(uintptr_t handle) { return DynamicBridge::Instance().fnValidateMandatoryServices(handle); }
+    static char* ApplyFileOverride(uintptr_t handle, char* filename) { return DynamicBridge::Instance().fnApplyFileOverride(handle, filename); }
+    static char* GetAddress(uintptr_t handle, char* capability) { return DynamicBridge::Instance().fnGetAddress(handle, capability); }
+    static char* GetGRPCAddress(uintptr_t handle, char* capability) { return DynamicBridge::Instance().fnGetGRPCAddress(handle, capability); }
+    static char* GetRESTAddress(uintptr_t handle, char* capability) { return DynamicBridge::Instance().fnGetRESTAddress(handle, capability); }
+    static char* GetFullConfig(uintptr_t handle) { return DynamicBridge::Instance().fnGetFullConfig(handle); }
+    static char* GetCapability(uintptr_t handle, char* capability) { return DynamicBridge::Instance().fnGetCapability(handle, capability); }
+    static char* Decrypt(uintptr_t handle, char* ciphertext) { return DynamicBridge::Instance().fnDecrypt(handle, ciphertext); }
+    static char* GetLastError() { return DynamicBridge::Instance().fnGetLastError(); }
+    static auto GetLastErrorCode() { return DynamicBridge::Instance().fnGetLastErrorCode(); }
+    static void OnLiveConfUpdate(uintptr_t handle, config_update_cb cb) { DynamicBridge::Instance().fnOnLiveConfUpdate(handle, cb); }
+    static void OnRegistryUpdate(uintptr_t handle, config_update_cb cb) { DynamicBridge::Instance().fnOnRegistryUpdate(handle, cb); }
 };
-
-#else
-
-struct Api {
-    static auto GetABIVersion() { return ::DistConf_GetABIVersion(); }
-    static void FreeString(char* ptr) { ::DistConf_FreeString(ptr); }
-    static auto New(char* profile) { return ::DistConf_New(profile); }
-    static void Close(uintptr_t handle) { ::DistConf_Close(handle); }
-    static auto IsValid(uintptr_t handle) { return ::DistConf_IsValid(handle); }
-    static char* Get(uintptr_t handle, char* section, char* key) { return ::DistConf_Get(handle, section, key); }
-    static auto Set(uintptr_t handle, char* section, char* key, char* value) { return ::DistConf_Set(handle, section, key, value); }
-    static auto Sync(uintptr_t handle) { return ::DistConf_Sync(handle); }
-    static auto ShareConfig(uintptr_t handle, char* json_data) { return ::DistConf_ShareConfig(handle, json_data); }
-    static auto ValidateMandatoryServices(uintptr_t handle) { return ::DistConf_ValidateMandatoryServices(handle); }
-    static char* ApplyFileOverride(uintptr_t handle, char* filename) { return ::DistConf_ApplyFileOverride(handle, filename); }
-    static char* GetAddress(uintptr_t handle, char* capability) { return ::DistConf_GetAddress(handle, capability); }
-    static char* GetGRPCAddress(uintptr_t handle, char* capability) { return ::DistConf_GetGRPCAddress(handle, capability); }
-    static char* GetRESTAddress(uintptr_t handle, char* capability) { return ::DistConf_GetRESTAddress(handle, capability); }
-    static char* GetFullConfig(uintptr_t handle) { return ::DistConf_GetFullConfig(handle); }
-    static char* GetCapability(uintptr_t handle, char* capability) { return ::DistConf_GetCapability(handle, capability); }
-    static char* Decrypt(uintptr_t handle, char* ciphertext) { return ::DistConf_Decrypt(handle, ciphertext); }
-    static char* GetLastError() { return ::DistConf_GetLastError(); }
-    static auto GetLastErrorCode() { return ::DistConf_GetLastErrorCode(); }
-    static void OnLiveConfUpdate(uintptr_t handle, config_update_cb cb) { ::DistConf_OnLiveConfUpdate(handle, cb); }
-    static void OnRegistryUpdate(uintptr_t handle, config_update_cb cb) { ::DistConf_OnRegistryUpdate(handle, cb); }
-};
-
-#endif
 
 inline std::string TakeCString(char* ptr, const char* fallback = "") {
     if (!ptr) {

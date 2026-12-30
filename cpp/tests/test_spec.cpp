@@ -227,7 +227,13 @@ void test_publish_sync() {
     }
     assert(caught && "Expected fail-fast on unknown capability in PublishSync");
 
-    std::cout << "  Passed (Offline delivery gracefully returned false & fail-fast verified)." << std::endl;
+    // RAII teardown safety: destroying LifecycleManager without ExecuteCleanups() must cleanly join publisher thread
+    {
+        microservice_toolbox::lifecycle::LifecycleManager lm;
+        SpecPublisher::PublishWithLifecycle(cfg, nullptr, &lm, "config_server", validBase);
+    }
+
+    std::cout << "  Passed (Offline delivery gracefully returned false, RAII join & fail-fast verified)." << std::endl;
 }
 
 // -----------------------------------------------------------------------------

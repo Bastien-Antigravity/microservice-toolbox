@@ -435,8 +435,35 @@ impl TeleClient {
         let closed = self.closed.clone();
 
         let handle = tokio::spawn(async move {
+            const RECONNECT_WARN_INTERVAL: Duration = Duration::from_secs(30);
             let backoff = NetworkManager::new_critical(Some(logger.clone()));
             let mut attempt: isize = 0;
+            let mut last_warn: Option<std::time::Instant> = None;
+            let mut suppressed_warns: u64 = 0;
+
+            let log_retry_warning =
+                |msg: &str, last_warn: &mut Option<std::time::Instant>, suppressed: &mut u64| {
+                    let now = std::time::Instant::now();
+                    let should_warn = match *last_warn {
+                        None => true,
+                        Some(prev) => now.duration_since(prev) >= RECONNECT_WARN_INTERVAL,
+                    };
+                    if should_warn {
+                        *last_warn = Some(now);
+                        if *suppressed > 0 {
+                            logger.warning(&format!(
+                                "{} (suppressed {} intermediate retry warnings)",
+                                msg, *suppressed
+                            ));
+                            *suppressed = 0;
+                        } else {
+                            logger.warning(msg);
+                        }
+                    } else {
+                        *suppressed += 1;
+                        logger.debug(msg);
+                    }
+                };
 
             while !closed.load(Ordering::Relaxed) {
                 let (local_tls, tls_enabled, tls_mode, auth_token, priority, local_host, local_port) = {
@@ -476,16 +503,29 @@ impl TeleClient {
                     Err(e) => {
                         let delay = backoff.get_next_delay(attempt);
                         attempt += 1;
-                        logger.warning(&format!(
-                            "TeleClient failed to resolve TLS credentials for {}:{}: {} (retrying in {:?})",
-                            target_ip, target_port, e, delay
-                        ));
+                        log_retry_warning(
+                            &format!(
+                                "TeleClient failed to resolve TLS credentials for {}:{}: {} (retrying in {:?})",
+                                target_ip, target_port, e, delay
+                            ),
+                            &mut last_warn,
+                            &mut suppressed_warns,
+                        );
                         tokio::time::sleep(delay).await;
                         continue;
                     }
                 };
 
-                logger.info(&format!("TeleClient connecting to {}:{}...", target_ip, target_port));
+                if attempt == 0 {
+                    logger.info(&format!("TeleClient connecting to {}:{}...", target_ip, target_port));
+                } else {
+                    logger.debug(&format!(
+                        "TeleClient reconnecting to {}:{} (attempt {})...",
+                        target_ip,
+                        target_port,
+                        attempt + 1
+                    ));
+                }
 
                 let (tx, rx) = mpsc::channel::<ComponentMessage>(100);
 
@@ -507,7 +547,11 @@ impl TeleClient {
                 if let Err(e) = tx.send(initial_reg).await {
                     let delay = backoff.get_next_delay(attempt);
                     attempt += 1;
-                    logger.warning(&format!("TeleClient failed to queue registration: {:?}", e));
+                    log_retry_warning(
+                        &format!("TeleClient failed to queue registration: {:?}", e),
+                        &mut last_warn,
+                        &mut suppressed_warns,
+                    );
                     tokio::time::sleep(delay).await;
                     continue;
                 }
@@ -517,7 +561,11 @@ impl TeleClient {
                     Err(e) => {
                         let delay = backoff.get_next_delay(attempt);
                         attempt += 1;
-                        logger.warning(&format!("TeleClient connection failed: {:?} (retrying in {:?})", e, delay));
+                        log_retry_warning(
+                            &format!("TeleClient connection failed: {:?} (retrying in {:?})", e, delay),
+                            &mut last_warn,
+                            &mut suppressed_warns,
+                        );
                         tokio::time::sleep(delay).await;
                         continue;
                     }
@@ -542,6 +590,8 @@ impl TeleClient {
                 match client.connect(req).await {
                     Ok(response) => {
                         stream_established = true;
+                        last_warn = None;
+                        suppressed_warns = 0;
                         {
                             let mut tx_lock = tx_outbound_mutex.lock().await;
                             *tx_lock = Some(tx.clone());
@@ -642,9 +692,19 @@ impl TeleClient {
                                 ));
                             }
                         }
+                        if !closed.load(Ordering::Relaxed) {
+                            logger.logout(&format!(
+                                "TeleClient session to {}:{} lost",
+                                target_ip, target_port
+                            ));
+                        }
                     }
                     Err(e) => {
-                        logger.warning(&format!("TeleClient stream creation failed: {:?}", e));
+                        log_retry_warning(
+                            &format!("TeleClient stream creation failed: {:?}", e),
+                            &mut last_warn,
+                            &mut suppressed_warns,
+                        );
                     }
                 }
 

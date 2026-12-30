@@ -32,7 +32,7 @@ if [ -z "$SAFESOCK_LIB" ]; then
     exit 2
 fi
 
-# Locate libdistconf shared library & header (mandatory for [4/4] C++17 in strict mode)
+# Locate libdistconf shared library (mandatory for [4/4] C++17 in strict mode)
 DISTCONF_DIR=""
 DISTCONF_LIB=""
 for candidate in \
@@ -43,9 +43,11 @@ for candidate in \
         continue
     fi
     if [ -f "$candidate" ]; then
-        candidate="$(dirname "$candidate")"
+        DISTCONF_LIB="$candidate"
+        DISTCONF_DIR="$(dirname "$candidate")"
+        break
     fi
-    if [ -d "$candidate" ] && [ -f "$candidate/libdistconf.h" ]; then
+    if [ -d "$candidate" ]; then
         if [ -f "$candidate/libdistconf.dylib" ]; then
             DISTCONF_DIR="$candidate"
             DISTCONF_LIB="$candidate/libdistconf.dylib"
@@ -58,15 +60,22 @@ for candidate in \
     fi
 done
 
-if [ -z "$DISTCONF_DIR" ] && [ "$STRICT_MODE" = "true" ]; then
-    echo "ERROR: libdistconf shared library + libdistconf.h not found; all 4 languages (Go, Python, Rust, C++17) are mandatory in strict/CI mode!" >&2
+if [ -z "$DISTCONF_LIB" ] && [ "$STRICT_MODE" = "true" ]; then
+    echo "ERROR: libdistconf shared library not found; all 4 languages (Go, Python, Rust, C++17) are mandatory in strict/CI mode!" >&2
     exit 1
 fi
 
 SAFESOCK_DIR="$(dirname "$SAFESOCK_LIB")"
-PYTHON_BIN="${PYTHON_BIN:-python3}"
-if [ -x "$ROOT_DIR/../obsidian-brain/08-Squad-Agent/.venv/bin/python" ] && ! "$PYTHON_BIN" -c "import yaml" >/dev/null 2>&1; then
-    PYTHON_BIN="$ROOT_DIR/../obsidian-brain/08-Squad-Agent/.venv/bin/python"
+if [ -z "${PYTHON_BIN:-}" ]; then
+    if [ -x "$ROOT_DIR/.venv/bin/python" ]; then
+        PYTHON_BIN="$ROOT_DIR/.venv/bin/python"
+    elif [ -x "$ROOT_DIR/python/.venv/bin/python" ]; then
+        PYTHON_BIN="$ROOT_DIR/python/.venv/bin/python"
+    elif [ -x "$ROOT_DIR/../obsidian-brain/08-Squad-Agent/.venv/bin/python" ]; then
+        PYTHON_BIN="$ROOT_DIR/../obsidian-brain/08-Squad-Agent/.venv/bin/python"
+    else
+        PYTHON_BIN="python3"
+    fi
 fi
 
 export LIBSAFESOCKET_PATH="$SAFESOCK_LIB"
@@ -120,11 +129,11 @@ PYTHONPATH="$ROOT_DIR/python:$ROOT_DIR/../safe-socket/safesock/python:${PYTHONPA
 echo "  [3/4] Rust ManagedConnection -> SafeSocket server (:$PORT)"
 cargo run --quiet --manifest-path "$ROOT_DIR/rust/Cargo.toml" --features transport --locked --bin transport_echo -- "$PORT"
 
-if [ -n "$DISTCONF_DIR" ]; then
+if [ -n "$DISTCONF_LIB" ]; then
     echo "  [4/4] C++17 ManagedConnection -> SafeSocket server (:$PORT)"
-    c++ -std=c++17 -pthread -I"$ROOT_DIR/cpp/include" -I"$DISTCONF_DIR" \
+    c++ -std=c++17 -pthread -I"$ROOT_DIR/cpp/include" \
         "$ROOT_DIR/integration/cpp_echo.cpp" \
-        -L"$DISTCONF_DIR" -ldistconf -Wl,-rpath,"$DISTCONF_DIR" -ldl \
+        -ldl \
         -o "$CPP_ECHO_BIN"
     "$CPP_ECHO_BIN" "$PORT"
 else

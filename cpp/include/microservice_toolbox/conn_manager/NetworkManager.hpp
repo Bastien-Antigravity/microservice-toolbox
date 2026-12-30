@@ -37,6 +37,7 @@ struct Endpoint {
     std::string public_ip;
     std::string profile;
     std::string address;
+    std::string wiretap_framing;
 
     Endpoint(std::string i, std::string p, std::string pub = "", std::string prof = "")
         : ip(std::move(i)), port(std::move(p)), public_ip(std::move(pub)), profile(std::move(prof)) {
@@ -53,6 +54,12 @@ struct Endpoint {
                 address = trimmed + ":" + port;
             }
         }
+        std::string norm_prof = profile;
+        if (norm_prof.empty() || norm_prof == "standalone" || norm_prof == "test" ||
+            norm_prof == "staging" || norm_prof == "production" || norm_prof == "default") {
+            norm_prof = "auto";
+        }
+        wiretap_framing = "SafeSocket/TCP (" + norm_prof + ")";
     }
 };
 

@@ -14,12 +14,15 @@ KEY PARAMETERS:
 """
 
 from .bootstrap import (
+    bootstrap_microservice,
+    discover_repo_root,
     ensure_import_paths,
     ensure_virtualenv,
     find_vault_root,
     get_venv_python,
     prepend_venv_bin,
     redirect_working_directory,
+    resolve_venv_python,
 )
 from .helpers import get_hostname
 from .lib_loader import (
@@ -37,8 +40,11 @@ from .process_lock import (
 
 __all__ = [
     "get_hostname",
+    "bootstrap_microservice",
+    "discover_repo_root",
     "find_vault_root",
     "get_venv_python",
+    "resolve_venv_python",
     "ensure_virtualenv",
     "prepend_venv_bin",
     "ensure_import_paths",

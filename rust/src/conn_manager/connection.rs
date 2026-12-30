@@ -233,6 +233,7 @@ pub struct Endpoint {
     pub public_ip: String,
     pub profile: String,
     pub address: String,
+    pub wiretap_framing: String,
 }
 
 impl Endpoint {
@@ -247,12 +248,14 @@ impl Endpoint {
                 format!("{}:{}", trimmed, port)
             }
         };
+        let wiretap_framing = format!("SafeSocket/TCP ({})", normalize_transport_profile(&profile));
         Self {
             ip,
             port,
             public_ip,
             profile,
             address,
+            wiretap_framing,
         }
     }
 }
@@ -275,6 +278,7 @@ pub struct ManagedConnection {
     write_mu: Arc<Mutex<()>>,
     read_mu: Arc<Mutex<()>>,
     reconnecting_bg: Arc<AtomicBool>,
+    bg_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     warn_state: Arc<std::sync::Mutex<(Option<Instant>, u64)>>,
 }
 
@@ -298,6 +302,7 @@ impl ManagedConnection {
             write_mu: Arc::new(Mutex::new(())),
             read_mu: Arc::new(Mutex::new(())),
             reconnecting_bg: Arc::new(AtomicBool::new(false)),
+            bg_task: Arc::new(std::sync::Mutex::new(None)),
             warn_state: Arc::new(std::sync::Mutex::new((None, 0))),
         }
     }
@@ -375,12 +380,11 @@ impl ManagedConnection {
         if conn.transport_kind() != "SAFESOCKET" || !crate::wiretap::is_enabled() {
             return;
         }
-        let framing = format!("SafeSocket/TCP ({})", normalize_transport_profile(&ep.profile));
         crate::wiretap::record_event_with_conn_delta(
             &crate::wiretap::get_local_service(),
             &self.wiretap_target(ep),
             "SAFESOCKET",
-            &framing,
+            &ep.wiretap_framing,
             "safesocket:lifecycle",
             "lifecycle",
             "outbound",
@@ -398,12 +402,11 @@ impl ManagedConnection {
             return;
         }
         let ep = self.endpoint.read().unwrap().clone();
-        let framing = format!("SafeSocket/TCP ({})", normalize_transport_profile(&ep.profile));
         crate::wiretap::record_event_with_conn_delta(
             &crate::wiretap::get_local_service(),
             &self.wiretap_target(&ep),
             "SAFESOCKET",
-            &framing,
+            &ep.wiretap_framing,
             "safesocket:lifecycle",
             "lifecycle",
             "outbound",
@@ -427,7 +430,6 @@ impl ManagedConnection {
             return;
         }
         let ep = self.endpoint.read().unwrap().clone();
-        let framing = format!("SafeSocket/TCP ({})", normalize_transport_profile(&ep.profile));
         let (channel, category) = if bytes == 0 {
             ("safesocket:heartbeat", "heartbeat")
         } else {
@@ -437,7 +439,7 @@ impl ManagedConnection {
             &crate::wiretap::get_local_service(),
             &self.wiretap_target(&ep),
             "SAFESOCKET",
-            &framing,
+            &ep.wiretap_framing,
             channel,
             category,
             direction,
@@ -512,7 +514,7 @@ impl ManagedConnection {
         Ok(())
     }
 
-    fn trigger_background_reconnect(&self) {
+    pub(crate) fn trigger_background_reconnect(&self) {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
@@ -523,10 +525,17 @@ impl ManagedConnection {
         {
             let mc_clone = self.clone();
             let limit = self.nm.max_retries;
-            tokio::spawn(async move {
+            let handle = tokio::spawn(async move {
                 let _ = mc_clone.reconnect_with_limit(limit).await;
                 mc_clone.reconnecting_bg.store(false, Ordering::Release);
             });
+            if let Ok(mut guard) = self.bg_task.lock() {
+                if self.closed.load(Ordering::Acquire) {
+                    handle.abort();
+                } else {
+                    *guard = Some(handle);
+                }
+            }
         }
     }
 
@@ -618,6 +627,20 @@ impl ManagedConnection {
                     Err(retry_err) => {
                         self.emit_io_telemetry(&retry_conn, "outbound", retry_err.bytes_written, true);
                         self.invalidate_conn(&retry_conn);
+                        if retry_err.delivery_unknown || retry_err.bytes_written > 0 {
+                            self.nm.logger.error(&format!(
+                                "ManagedConnection: Partial/uncertain retry write ({}/{} bytes) failed ({}). Closing stream without replay.",
+                                retry_err.bytes_written,
+                                data.len(),
+                                retry_err.error
+                            ));
+                            return Err(Error::DeliveryUnknown(format!(
+                                "partial retry write ({}/{} bytes) cannot safely auto-retry: {}",
+                                retry_err.bytes_written,
+                                data.len(),
+                                retry_err.error
+                            )));
+                        }
                         Err(Error::WriteFailed(format!("Retry failed: {}", retry_err.error)))
                     }
                 }
@@ -653,6 +676,12 @@ impl ManagedConnection {
         if let Some(ref ac) = self.app_config
             && let Ok(mut guard) = ac.lock()
         {
+            let st = guard.status();
+            if st.mode == crate::config::loader::ConfigMode::LocalOnly
+                || st.remote_sync == crate::config::loader::RemoteSyncState::Disabled
+            {
+                return;
+            }
             let _ = guard.sync();
         }
     }
@@ -735,9 +764,14 @@ impl ManagedConnection {
                     if attempt % 3 == 0 {
                         self.sync_app_config();
                     }
-                    let delay = self.nm.get_next_delay(i);
-                    self.log_reconnect_failure(attempt, &ep.address, &e, delay);
                     last_error = Some(e);
+                    if max_retries != -1 && (i + 1) >= max_retries {
+                        break;
+                    }
+                    let delay = self.nm.get_next_delay(i);
+                    if let Some(ref err_ref) = last_error {
+                        self.log_reconnect_failure(attempt, &ep.address, err_ref, delay);
+                    }
 
                     tokio::select! {
                         biased;
@@ -765,6 +799,11 @@ impl ManagedConnection {
     pub async fn close(&self) {
         self.closed.store(true, Ordering::Release);
         self.close_notify.notify_waiters();
+        if let Ok(mut guard) = self.bg_task.lock()
+            && let Some(handle) = guard.take()
+        {
+            handle.abort();
+        }
         let old = self.current_conn.write().unwrap().take();
         if let Some(c) = old {
             self.emit_disconnect_telemetry(&c);

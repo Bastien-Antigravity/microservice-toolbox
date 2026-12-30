@@ -25,7 +25,7 @@ from socket import gethostname as sockGetHostname
 from typing import Any as typeAny, Dict as typeDict, Optional as typeOptional
 from urllib.parse import urlparse as urlParse, urlunparse as urlUnparse
 
-from microservice_toolbox.spec_models import CanvasSpec, HealthSpec, ServiceSpec
+from .spec_models import CanvasSpec, HealthSpec, ServiceSpec
 
 
 # -----------------------------------------------------------------------------------------------

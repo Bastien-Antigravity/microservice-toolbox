@@ -6,11 +6,12 @@ The Python test suite ensures 1:1 behavioral parity with the Go reference engine
 The Go bridge library must be discoverable (via `LD_LIBRARY_PATH` or `DYLD_LIBRARY_PATH` if not in standard paths).
 
 ## Running Tests
-Execute from the `python/` root directory:
+Execute inside the isolated repository `.venv`:
 
 ```bash
-cd python
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest
+make setup
+./.venv/bin/ruff check --select F811,F821,F401,F841 python/
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 ./.venv/bin/python -m pytest -v python/tests
 ```
 
 ## Zero Warning Standard

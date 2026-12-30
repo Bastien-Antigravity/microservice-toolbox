@@ -128,3 +128,58 @@ func TestManager_RegisterContext_CancelsHookOnTimeout(t *testing.T) {
 		t.Fatal("expected context-aware cleanup hook to receive cancellation on HookTimeout")
 	}
 }
+
+func TestManager_ConcurrentExecuteCleanupsWaitsAndIsolatesPanic(t *testing.T) {
+	m := NewManager()
+	m.HookTimeout = 500 * time.Millisecond
+
+	var mu sync.Mutex
+	var events []string
+	slowStarted := make(chan struct{})
+	slowFinished := make(chan struct{})
+
+	m.Register("surviving_after_panic", func() error {
+		mu.Lock()
+		events = append(events, "surviving")
+		mu.Unlock()
+		return nil
+	})
+	m.Register("panicking_hook", func() error {
+		panic("boom")
+	})
+	m.Register("slow_first_lifo", func() error {
+		close(slowStarted)
+		time.Sleep(60 * time.Millisecond)
+		mu.Lock()
+		events = append(events, "slow_done")
+		mu.Unlock()
+		close(slowFinished)
+		return nil
+	})
+
+	leaderDone := make(chan struct{})
+	go func() {
+		m.ExecuteCleanups()
+		close(leaderDone)
+	}()
+
+	<-slowStarted
+	secondCallerReturnedBeforeFinish := false
+	secondDone := make(chan struct{})
+	go func() {
+		m.ExecuteCleanups()
+		select {
+		case <-slowFinished:
+		default:
+			secondCallerReturnedBeforeFinish = true
+		}
+		close(secondDone)
+	}()
+
+	<-leaderDone
+	<-secondDone
+	assert.False(t, secondCallerReturnedBeforeFinish, "concurrent ExecuteCleanups caller must wait until cleanup completes")
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{"slow_done", "surviving"}, events)
+}

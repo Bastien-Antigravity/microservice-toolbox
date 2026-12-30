@@ -4,15 +4,23 @@ The Python implementation of the `microservice-toolbox` provides a lightweight, 
 
 ## Installation
 
-Install the minimal base package (`pyyaml`, `cryptography`) or opt into extras (`serialization`, `grpc`, `messaging`, `ecosystem`, or `all`):
+Set up the repository-local virtual environment (`make setup` creates `.venv` with editable `python[all]` + `pytest` + `ruff`), or install into an active `.venv` directly:
 
 ```bash
-# Minimal core install (config, lifecycle, wiretap, spec/contracts, JSON serializers)
-pip install ./python
+# Recommended isolated local .venv setup from repo root
+make setup
+
+# Minimal core install inside an active .venv (config, lifecycle, wiretap, spec/contracts, JSON serializers)
+.venv/bin/python -m pip install ./python
 
 # Full install including optional MessagePack, gRPC, NATS, and ecosystem bridges
-pip install "./python[all]"
+.venv/bin/python -m pip install "./python[all]"
 ```
+
+## 2-Stage `.venv` Bootstrap vs. Runtime Initialization (`ADR-008` / `FEAT-010`)
+Python microservices keep process bootstrapping strictly decoupled from runtime SDK initialization:
+1. **`bootstrap_microservice(__file__, app_name="...")`** (idempotent per `(pid, repo_root)`): Resolves the owning repository root, normalizes `cwd`, aligns `LIBUNILOG_PATH`/`LIBDISTCONF_PATH`, enforces local `<repo>/.venv` existence/re-exec + `sys.prefix` verification, deduplicates `.venv/bin` on `PATH`, and synchronizes `_bastien_workspace.pth` for local-first SDK resolution.
+2. **`init_microservice("...", file_path=__file__)`**: Delegates Stage 1, loads `AppConfig`, initializes `UniLog`, binds mission trace, and configures `WireTap` (with bounded `local.wiretap_startup_window_ms` boot discovery window).
 
 ## Core Components
 
@@ -97,9 +105,7 @@ To prevent logic drift, the Python SDK does not implement its own configuration 
 ## Development & Testing
 
 ```bash
-# Run tests
-cd python && pytest tests
-
-# Run lint checks
-ruff check .
+# Run lint & tests inside isolated .venv
+./.venv/bin/ruff check --select F811,F821,F401,F841 python/
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 ./.venv/bin/python -m pytest -v python/tests
 ```

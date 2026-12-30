@@ -19,19 +19,22 @@ from os import (
     chdir as osChdir,
     environ as osEnviron,
     execl as osExecl,
+    getpid as osGetpid,
     name as osName,
     pathsep as osPathsep,
 )
-from os.path import exists as osPathExists, samefile as osPathSamefile
 from pathlib import Path as pathPath
 from sys import (
     argv as sysArgv,
+    base_prefix as sysBasePrefix,
     executable as sysExecutable,
+    exit as sysExit,
     path as sysPath,
     platform as sysPlatform,
     prefix as sysPrefix,
     stderr as sysStderr,
 )
+from typing import Optional as typeOptional, Set as typeSet, Tuple as typeTuple
 
 from microservice_toolbox.utils.lib_loader import resolve_library_path
 
@@ -44,6 +47,20 @@ WORKSPACE_PYTHON_SDK_RELPATHS = (
     "safe-socket/safesock/python",
     "notif-server/notif/python",
 )
+
+_REPO_ROOT_MARKERS = (
+    ".venv",
+    "pyproject.toml",
+    "requirements.txt",
+    "requirements-ci.txt",
+    "setup.py",
+    ".git",
+    "go.mod",
+    "Cargo.toml",
+    "standalone.yaml",
+)
+
+_bootstrapped_roots: typeSet[typeTuple[int, str]] = set()
 
 # -----------------------------------------------------------------------------------------------
 
@@ -143,6 +160,52 @@ def sync_workspace_python_paths(workspace_root: pathPath, venv_dir: pathPath = N
 # -----------------------------------------------------------------------------------------------
 
 
+def discover_repo_root(start_dir: str) -> pathPath:
+    """Walk bottom-up from start_dir to locate the owning repository root.
+
+    Stops at the nearest .venv or .git boundary. If a nested subpackage manifest
+    (e.g. python/pyproject.toml) is encountered before an ancestor .venv inside
+    the same .git repository, prefers that owning repository root so local
+    virtual environments at the repo root are resolved deterministically.
+    """
+    start_path = pathPath(start_dir).resolve()
+    current = start_path if start_path.is_dir() else start_path.parent
+    first_candidate: typeOptional[pathPath] = None
+    for parent in [current] + list(current.parents):
+        has_venv = (parent / ".venv").exists()
+        has_git = (parent / ".git").exists()
+        if first_candidate is None:
+            if has_venv or has_git:
+                return parent
+            if any((parent / marker).exists() for marker in _REPO_ROOT_MARKERS):
+                first_candidate = parent
+        else:
+            if has_venv:
+                return parent
+            if has_git:
+                return first_candidate
+    return first_candidate if first_candidate is not None else current
+
+
+# -----------------------------------------------------------------------------------------------
+
+
+def resolve_venv_python(venv_dir: pathPath) -> typeOptional[pathPath]:
+    """Resolve the runnable Python executable inside venv_dir across POSIX and Windows."""
+    candidates = (
+        (venv_dir / "Scripts" / "python.exe",)
+        if osName == "nt"
+        else (venv_dir / "bin" / "python", venv_dir / "bin" / "python3")
+    )
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+# -----------------------------------------------------------------------------------------------
+
+
 def find_vault_root(start_dir: str) -> pathPath:
     """Walk up from the start directory until the vault root (obsidian-brain) is found.
     Identifies the vault by the presence of '08-Squad-Agent' or '00-AI-Orchestration' subdirectories."""
@@ -150,66 +213,88 @@ def find_vault_root(start_dir: str) -> pathPath:
     for parent in [current] + list(current.parents):
         if (parent / "08-Squad-Agent").is_dir() and (parent / "00-AI-Orchestration").is_dir():
             return parent
-    # Fallback: walk up until a .venv is found (legacy behavior)
-    current = pathPath(start_dir).resolve()
-    for parent in [current] + list(current.parents):
-        if (parent / ".venv").exists():
-            return parent
-    return current
+    return discover_repo_root(start_dir)
 
 
 # -----------------------------------------------------------------------------------------------
 
 
-def _find_nearest_venv(start_dir: str) -> pathPath:
-    """Walk up from the start directory until a directory containing .venv is found."""
-    current = pathPath(start_dir).resolve()
-    for parent in [current] + list(current.parents):
-        if (parent / ".venv").exists():
-            return parent
-    return pathPath(start_dir).resolve()
-
-
-# -----------------------------------------------------------------------------------------------
-
-
-def get_venv_python(vault_root: pathPath) -> str:
+def get_venv_python(repo_root: pathPath) -> str:
     """Return the expected virtualenv python executable path for the current OS."""
+    venv_dir = repo_root / ".venv"
+    resolved = resolve_venv_python(venv_dir)
+    if resolved is not None:
+        return str(resolved)
     if osName == "nt":
-        return str(vault_root / ".venv" / "Scripts" / "python.exe")
-    return str(vault_root / ".venv" / "bin" / "python3")
+        return str(venv_dir / "Scripts" / "python.exe")
+    return str(venv_dir / "bin" / "python")
+
+
+# -----------------------------------------------------------------------------------------------
+
+
+def _enforce_local_venv(*, repo_root: pathPath, app_name: str) -> pathPath:
+    """Verify <repo_root>/.venv exists, re-exec into it when needed, and validate active sys.prefix."""
+    venv_dir = repo_root / ".venv"
+    venv_py = resolve_venv_python(venv_dir)
+
+    if venv_py is None and (venv_dir / "pyvenv.cfg").is_file() and sysPrefix != sysBasePrefix:
+        active_venv = pathPath(sysPrefix).resolve()
+        active_py = resolve_venv_python(active_venv)
+        if active_py is not None:
+            venv_dir = active_venv
+            venv_py = active_py
+
+    if venv_py is None:
+        sysStderr.write(
+            f"ERROR [{app_name}]: Local Python virtual environment not found at {venv_dir}. "
+            f"Run 'make setup' (or 'python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt') in {repo_root}.\n"
+        )
+        sysExit(1)
+
+    expected_prefix = venv_dir.resolve()
+    active_prefix = pathPath(sysPrefix).resolve()
+    if active_prefix != expected_prefix:
+        if osEnviron.get("_BASTIEN_VENV_REEXEC") == str(expected_prefix):
+            sysStderr.write(
+                f"ERROR [{app_name}]: Interpreter '{sysExecutable}' (prefix={active_prefix}) "
+                f"is not inside expected virtualenv '{expected_prefix}' after re-exec.\n"
+            )
+            sysExit(1)
+        osEnviron["_BASTIEN_VENV_REEXEC"] = str(expected_prefix)
+        osEnviron.pop("PYTHONPATH", None)
+        osExecl(str(venv_py), str(venv_py), *sysArgv)
+
+    osEnviron.pop("_BASTIEN_VENV_REEXEC", None)
+    return venv_dir
 
 
 # -----------------------------------------------------------------------------------------------
 
 
 def ensure_virtualenv(start_dir: str) -> pathPath:
-    """Re-launch the current script using the nearest virtualenv Python if available.
-    Returns the vault root (obsidian-brain), not necessarily the .venv parent."""
-    venv_dir = _find_nearest_venv(start_dir)
-    venv_python = get_venv_python(venv_dir)
-    if osPathExists(venv_python):
-        try:
-            if not osPathSamefile(sysExecutable, venv_python):
-                # Prevent parent process environment (like PYTHONPATH) from polluting virtualenv isolation
-                osEnviron.pop("PYTHONPATH", None)
-                osExecl(venv_python, venv_python, *sysArgv)
-        except OSError as exc:
-            sysStderr.write(f"bootstrap : failed to re-exec into virtualenv {venv_python}: {exc}\n")
+    """Re-launch the current script using the repository's local virtualenv Python (fail-fast if missing).
+    Returns the vault root (obsidian-brain), not necessarily the repository root."""
+    repo_root = discover_repo_root(start_dir)
+    _enforce_local_venv(repo_root=repo_root, app_name=repo_root.name)
     return find_vault_root(start_dir)
 
 
 # -----------------------------------------------------------------------------------------------
 
 
-def prepend_venv_bin(vault_root: pathPath) -> None:
-    """Ensure the vault virtualenv bin/Scripts directory is on PATH."""
+def prepend_venv_bin(repo_root: pathPath) -> None:
+    """Ensure the repository virtualenv bin/Scripts directory is on PATH without duplicating entries."""
     if osName == "nt":
-        venv_bin = vault_root / ".venv" / "Scripts"
+        venv_bin = repo_root / ".venv" / "Scripts"
     else:
-        venv_bin = vault_root / ".venv" / "bin"
+        venv_bin = repo_root / ".venv" / "bin"
     if venv_bin.exists():
-        osEnviron["PATH"] = str(venv_bin) + osPathsep + osEnviron.get("PATH", "")
+        venv_bin_str = str(venv_bin)
+        existing_entries = [p for p in osEnviron.get("PATH", "").split(osPathsep) if p]
+        if not existing_entries or existing_entries[0] != venv_bin_str:
+            deduped = [venv_bin_str] + [p for p in existing_entries if p != venv_bin_str]
+            osEnviron["PATH"] = osPathsep.join(deduped)
 
 
 # -----------------------------------------------------------------------------------------------
@@ -240,25 +325,29 @@ def redirect_working_directory(target_dir: pathPath) -> pathPath:
 def bootstrap_microservice(file_path: str, app_name: str = "app") -> None:
     """
     Hardened bootstrapper for Python microservices.
-    1. Finds the repository root containing the local virtualenv, yaml config, or go.mod.
+    1. Resolves the owning repository root containing manifests, .git, standalone.yaml, or .venv.
     2. Normalizes the current working directory to the repo root.
-    3. Resolves and aligns the dynamic library (libunilog) to prevent double initialization crashes on macOS.
-    4. Checks if running under the root's local virtualenv; if not, force relaunches via os.execl.
+    3. Resolves and aligns the dynamic library (libunilog/libdistconf) before interpreter re-exec.
+    4. Enforces local <repo_root>/.venv existence, re-executes when needed, and verifies sys.prefix.
     5. Synchronizes virtualenv site-packages, _bastien_workspace.pth, and local-first workspace SDK paths.
     """
     # Resolve sys.argv[0] to an absolute path before changing the directory
     if sysArgv and sysArgv[0]:
         sysArgv[0] = str(pathPath(sysArgv[0]).resolve())
 
-    # Resolve the directory of the calling file
+    # Resolve owning repository root deterministically (stops at submodule/app root)
     script_dir = pathPath(file_path).resolve().parent
+    repo_root = discover_repo_root(str(script_dir))
 
-    # Find repo root (directory containing .venv, standalone.yaml, or go.mod)
-    repo_root = script_dir
-    for parent in [script_dir] + list(script_dir.parents):
-        if (parent / ".venv").exists() or (parent / "standalone.yaml").exists() or (parent / "go.mod").exists() or (parent / ".git").exists():
-            repo_root = parent
-            break
+    # Idempotent fast-path when bootstrap_microservice was already completed in this process
+    bootstrap_key = (osGetpid(), str(repo_root))
+    expected_venv = (repo_root / ".venv").resolve()
+    if (
+        bootstrap_key in _bootstrapped_roots
+        and osEnviron.get("GODEBUG") == "cgocheck=0"
+        and pathPath(sysPrefix).resolve() == expected_venv
+    ):
+        return
 
     # Redirect working directory to repo root
     if repo_root.exists() and repo_root.is_dir():
@@ -305,21 +394,17 @@ def bootstrap_microservice(file_path: str, app_name: str = "app") -> None:
         if distconf_path:
             osEnviron["LIBDISTCONF_PATH"] = distconf_path
 
-    # 2. Virtual Environment Redirect
-    _venv_dir = repo_root / ".venv"
-    _venv_python = _venv_dir / ("Scripts/python.exe" if osName == "nt" else "bin/python3")
+    # 2. Enforce local repository virtual environment (fail-fast if missing, re-exec if inactive)
+    _venv_dir = _enforce_local_venv(repo_root=repo_root, app_name=app_name)
 
-    if _venv_python.exists() and sysPrefix != str(_venv_dir):
-        osEnviron.pop("PYTHONPATH", None)
-        osExecl(str(_venv_python), str(_venv_python), *sysArgv)
-
-    # Prepend virtualenv bin to PATH
-    if osName == "nt":
-        venv_bin = _venv_dir / "Scripts"
-    else:
-        venv_bin = _venv_dir / "bin"
+    # Prepend virtualenv bin/Scripts to PATH without duplicates
+    venv_bin = _venv_dir / ("Scripts" if osName == "nt" else "bin")
     if venv_bin.exists():
-        osEnviron["PATH"] = str(venv_bin) + osPathsep + osEnviron.get("PATH", "")
+        venv_bin_str = str(venv_bin)
+        existing_entries = [p for p in osEnviron.get("PATH", "").split(osPathsep) if p]
+        if not existing_entries or existing_entries[0] != venv_bin_str:
+            deduped = [venv_bin_str] + [p for p in existing_entries if p != venv_bin_str]
+            osEnviron["PATH"] = osPathsep.join(deduped)
 
     # 3. Synchronize virtualenv site-packages, .pth workspace hook, and local-first SDK priority
     sync_workspace_python_paths(workspace_root, venv_dir=_venv_dir)
@@ -332,6 +417,8 @@ def bootstrap_microservice(file_path: str, app_name: str = "app") -> None:
             while path_str in sysPath:
                 sysPath.remove(path_str)
             sysPath.insert(0, path_str)
+
+    _bootstrapped_roots.add(bootstrap_key)
 
 
 

@@ -320,6 +320,68 @@ void test_command_line_docker_guard() {
   assert(docker_args.port == 0);
   assert(docker_args.grpc_host.empty());
   assert(docker_args.grpc_port == 0);
+
+  // Verify CLI --host/--port overrides apply over FFI GetListenAddr and local TLS normalization
+  ensure_config_dir();
+  const std::string cli_cfg_path = "config/test_cli_override_ffi.yaml";
+  std::ofstream ofs(cli_cfg_path);
+  ofs << "common:\n  name: my-svc\n"
+      << "capabilities:\n"
+      << "  my-svc:\n    ip: '127.0.0.1'\n    port: '19201'\n"
+      << "  other-svc:\n    ip: '127.0.0.1'\n    port: '19202'\n"
+      << "local:\n"
+      << "  my_svc:\n"
+      << "    tls:\n"
+      << "      cert_file: /tmp/my.crt\n"
+      << "      key_file: /tmp/my.key\n";
+  ofs.close();
+
+  const char *cli_argv[] = {"test-app", "--host", "10.0.0.99", "--port", "19299"};
+  setenv("CONFIG_PATH", cli_cfg_path.c_str(), 1);
+  auto ac_cli = LoadConfig("standalone", 5, const_cast<char **>(cli_argv));
+  unsetenv("CONFIG_PATH");
+  std::remove(cli_cfg_path.c_str());
+
+  assert(ac_cli->GetListenAddr("my-svc") == "10.0.0.99:19299");
+  assert(ac_cli->GetListenAddr("other-svc") == "127.0.0.1:19202");
+
+  // IPv6 CLI --host override must be bracketed and checked by ValidateUniquePorts()
+  const std::string cli_v6_path = "config/test_cli_override_v6.yaml";
+  {
+    std::ofstream ofs_v6(cli_v6_path);
+    ofs_v6 << "common:\n  name: my-svc\n"
+           << "capabilities:\n"
+           << "  my-svc:\n    ip: '127.0.0.1'\n    port: '19201'\n"
+           << "  other-svc:\n    ip: '::1'\n    port: '19297'\n";
+  }
+  const char *v6_ok_argv[] = {"test-app", "--host", "::1", "--port", "19298"};
+  setenv("CONFIG_PATH", cli_v6_path.c_str(), 1);
+  auto ac_v6 = LoadConfig("standalone", 5, const_cast<char **>(v6_ok_argv));
+  unsetenv("CONFIG_PATH");
+  assert(ac_v6->GetListenAddr("my-svc") == "[::1]:19298");
+
+  const char *v6_dup_argv[] = {"test-app", "--host", "::1", "--port", "19297"};
+  bool caught_v6_dup = false;
+  setenv("CONFIG_PATH", cli_v6_path.c_str(), 1);
+  try {
+    auto ac_v6_dup = LoadConfig("standalone", 5, const_cast<char **>(v6_dup_argv));
+  } catch (const std::exception &e) {
+    caught_v6_dup = true;
+    std::string msg = e.what();
+    assert(msg.find("Duplicate endpoint detected") != std::string::npos);
+  }
+  unsetenv("CONFIG_PATH");
+  std::remove(cli_v6_path.c_str());
+  assert(caught_v6_dup);
+
+  // Service key '-' <-> '_' normalization and ShouldVerifyClient() == !ca_file.empty() when unset
+  LocalTLSConfig norm_tls = ac_cli->GetLocalTLSConfig("my-svc");
+  assert(norm_tls.cert_file == "/tmp/my.crt");
+  assert(norm_tls.ca_file.empty());
+  assert(!norm_tls.ShouldVerifyClient());
+  LocalTLSConfig with_ca;
+  with_ca.ca_file = "/tmp/ca.crt";
+  assert(with_ca.ShouldVerifyClient());
   std::cout << "  Passed." << std::endl;
 }
 

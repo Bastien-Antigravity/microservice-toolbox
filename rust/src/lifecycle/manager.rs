@@ -65,11 +65,23 @@ struct CleanupEntry {
     func: CancelShutdownFunc,
 }
 
+fn format_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
 pub struct LifecycleManager {
     cleanups: Arc<Mutex<Vec<CleanupEntry>>>,
     shutdown_notify: Arc<Notify>,
+    done_notify: Arc<Notify>,
     shutdown_requested: Arc<AtomicBool>,
     shutting_down: Arc<AtomicBool>,
+    cleanup_complete: Arc<AtomicBool>,
     pub hook_timeout: Duration,
     logger: Arc<dyn Logger>,
 }
@@ -79,8 +91,10 @@ impl LifecycleManager {
         Self {
             cleanups: Arc::new(Mutex::new(Vec::new())),
             shutdown_notify: Arc::new(Notify::new()),
+            done_notify: Arc::new(Notify::new()),
             shutdown_requested: Arc::new(AtomicBool::new(false)),
             shutting_down: Arc::new(AtomicBool::new(false)),
+            cleanup_complete: Arc::new(AtomicBool::new(false)),
             hook_timeout: DEFAULT_HOOK_TIMEOUT,
             logger: ensure_safe_logger(logger),
         }
@@ -183,41 +197,109 @@ impl LifecycleManager {
     }
 
     pub async fn execute_cleanups(&self) {
-        let mut hooks = {
+        let hooks_opt = {
             match self.cleanups.lock() {
                 Ok(mut guard) => {
                     if self.shutting_down.swap(true, Ordering::SeqCst) {
-                        return;
+                        None
+                    } else {
+                        Some(std::mem::take(&mut *guard))
                     }
-                    std::mem::take(&mut *guard)
                 }
                 Err(_) => return,
             }
         };
 
+        let Some(mut hooks) = hooks_opt else {
+            // Concurrent caller: wait until the active leader completes all LIFO hooks
+            let notified = self.done_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.cleanup_complete.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+            return;
+        };
+
+        // Cancellation/unwind-safe completion guard: guarantees concurrent waiters never deadlock.
+        struct CleanupDoneGuard<'a> {
+            manager: &'a LifecycleManager,
+        }
+        impl Drop for CleanupDoneGuard<'_> {
+            fn drop(&mut self) {
+                self.manager.cleanup_complete.store(true, Ordering::SeqCst);
+                self.manager.done_notify.notify_waiters();
+            }
+        }
+        let done_guard = CleanupDoneGuard { manager: self };
+
+        let mut failed_count: usize = 0;
+        let mut timed_out_count: usize = 0;
+
         // Execute cleanups in reverse order (LIFO) without holding the mutex across awaits
         while let Some(entry) = hooks.pop() {
             self.logger.info(&format!("Lifecycle: Running cleanup '{}'...", entry.name));
             let token = CancelToken::new();
+            let task_token = token.clone();
+            let func = entry.func;
+            let handle = tokio::spawn(async move { (func)(task_token).await });
+
             if !self.hook_timeout.is_zero() {
-                match tokio::time::timeout(self.hook_timeout, (entry.func)(token.clone())).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
+                match tokio::time::timeout(self.hook_timeout, handle).await {
+                    Ok(Ok(Ok(()))) => {}
+                    Ok(Ok(Err(e))) => {
+                        failed_count += 1;
                         self.logger.error(&format!("Lifecycle: Cleanup '{}' failed: {:?}", entry.name, e));
+                    }
+                    Ok(Err(join_err)) => {
+                        failed_count += 1;
+                        if join_err.is_panic() {
+                            let panic_msg = format_panic_payload(join_err.into_panic());
+                            self.logger.error(&format!("Lifecycle: Cleanup '{}' panicked: {}", entry.name, panic_msg));
+                        } else {
+                            self.logger.error(&format!("Lifecycle: Cleanup '{}' join error: {}", entry.name, join_err));
+                        }
                     }
                     Err(_) => {
                         token.cancel();
+                        timed_out_count += 1;
                         self.logger.error(&format!(
                             "Lifecycle: Cleanup '{}' timed out after {:?}; cancellation signaled, advancing to remaining hooks",
                             entry.name, self.hook_timeout
                         ));
                     }
                 }
-            } else if let Err(e) = (entry.func)(token).await {
-                self.logger.error(&format!("Lifecycle: Cleanup '{}' failed: {:?}", entry.name, e));
+            } else {
+                match handle.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        failed_count += 1;
+                        self.logger.error(&format!("Lifecycle: Cleanup '{}' failed: {:?}", entry.name, e));
+                    }
+                    Err(join_err) => {
+                        failed_count += 1;
+                        if join_err.is_panic() {
+                            let panic_msg = format_panic_payload(join_err.into_panic());
+                            self.logger.error(&format!("Lifecycle: Cleanup '{}' panicked: {}", entry.name, panic_msg));
+                        } else {
+                            self.logger.error(&format!("Lifecycle: Cleanup '{}' join error: {}", entry.name, join_err));
+                        }
+                    }
+                }
             }
         }
-        self.logger.info("Lifecycle: Clean shutdown completed.");
+
+        drop(done_guard);
+
+        if failed_count > 0 || timed_out_count > 0 {
+            self.logger.warning(&format!(
+                "Lifecycle: Shutdown completed with {} failed and {} timed-out hook(s); timed-out workers may still be running.",
+                failed_count, timed_out_count
+            ));
+        } else {
+            self.logger.info("Lifecycle: Clean shutdown completed.");
+        }
     }
 }
 

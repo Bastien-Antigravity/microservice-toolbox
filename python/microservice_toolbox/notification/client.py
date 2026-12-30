@@ -270,14 +270,7 @@ class NotificationClient:
 # -----------------------------------------------------------------------------------------------
 
 
+# compat:reexport
 def new_client(app_config, logger: typeOptional[Logger] = None) -> NotificationClient:
     """Initializes a NotificationClient dynamically from AppConfig (Go NewClient parity)."""
     return NotificationClient.from_config(app_config, logger)
-
-
-# -----------------------------------------------------------------------------------------------
-
-
-def new_client_with_target(target_addr: str, logger: typeOptional[Logger] = None) -> NotificationClient:
-    """Initializes a NotificationClient with an explicit target address (Go NewClientWithTarget parity)."""
-    return NotificationClient(target_addr, logger)

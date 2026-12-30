@@ -34,8 +34,10 @@ import (
 // -----------------------------------------------------------------------------
 
 type remoteReporterState struct {
-	lastSeenMs int64
-	edges      []EdgeReport
+	lastSeenMs    int64
+	lastSeq       uint64
+	lastTimestamp string
+	edges         []EdgeReport
 }
 
 var (
@@ -470,6 +472,18 @@ func MergeRemotePayload(payload IngestPayload) {
 			}
 		}
 	}
+	if existing, exists := remoteReporters[instanceKey]; exists {
+		if payload.Seq > 0 && existing.lastSeq > 0 && payload.Seq < existing.lastSeq {
+			remoteReportersMu.Unlock()
+			return
+		}
+		if payload.Seq == 0 && existing.lastSeq == 0 &&
+			payload.Timestamp != "" && existing.lastTimestamp != "" &&
+			payload.Timestamp < existing.lastTimestamp {
+			remoteReportersMu.Unlock()
+			return
+		}
+	}
 	if _, exists := remoteReporters[instanceKey]; !exists && len(remoteReporters) >= MaxReporters {
 		var oldestKey string
 		var oldestMs int64 = 1<<62 - 1
@@ -486,8 +500,10 @@ func MergeRemotePayload(payload IngestPayload) {
 		}
 	}
 	remoteReporters[instanceKey] = remoteReporterState{
-		lastSeenMs: nowMs,
-		edges:      normalized,
+		lastSeenMs:    nowMs,
+		lastSeq:       payload.Seq,
+		lastTimestamp: payload.Timestamp,
+		edges:         normalized,
 	}
 	remoteReportersMu.Unlock()
 }
@@ -555,21 +571,55 @@ func logReporterPushWarning(lastWarn *time.Time, reason string) {
 	}
 }
 
-func reporterLoop(stopCh <-chan struct{}) {
-	client := &http.Client{Timeout: 1500 * time.Millisecond}
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
+func maybeExpireStartupWindow() {
+	toggleMu.Lock()
+	if startupDeadlineMs > 0 && nowMonoMs() >= startupDeadlineMs {
+		startupDeadlineMs = 0
+		applyEnabledLocked(configuredEnabled)
+	}
+	toggleMu.Unlock()
+}
 
+func nextReporterWaitDuration() time.Duration {
+	const defaultInterval = 2 * time.Second
+	toggleMu.Lock()
+	deadline := startupDeadlineMs
+	toggleMu.Unlock()
+	if deadline <= 0 {
+		return defaultInterval
+	}
+	remMs := deadline - nowMonoMs()
+	if remMs <= 0 {
+		return 10 * time.Millisecond
+	}
+	rem := time.Duration(remMs) * time.Millisecond
+	if rem < defaultInterval {
+		if rem < 20*time.Millisecond {
+			return 20 * time.Millisecond
+		}
+		return rem
+	}
+	return defaultInterval
+}
+
+func reporterLoop(stopCh <-chan struct{}, wakeCh <-chan struct{}) {
+	client := &http.Client{Timeout: 1500 * time.Millisecond}
 	var lastWarn time.Time
 
 	for {
+		timer := time.NewTimer(nextReporterWaitDuration())
 		select {
 		case <-stopCh:
+			timer.Stop()
 			return
-		case <-ticker.C:
+		case <-wakeCh:
+			timer.Stop()
+			continue
+		case <-timer.C:
 		}
 		hubPtr := webHubURL.Load()
 		if hubPtr == nil || *hubPtr == "" {
+			maybeExpireStartupWindow()
 			continue
 		}
 
@@ -583,6 +633,7 @@ func reporterLoop(stopCh <-chan struct{}) {
 			Reporter:   svcID,
 			ServiceID:  svcID,
 			InstanceID: GetInstanceID(),
+			Seq:        outgoingSeq.Add(1),
 			Timestamp:  time.Now().UTC().Format(time.RFC3339),
 			Enabled:    enabled.Load(),
 			Edges:      currentEdges,
@@ -593,6 +644,7 @@ func reporterLoop(stopCh <-chan struct{}) {
 			reporterDroppedReports.Add(1)
 			reporterLastErrorMs.Store(time.Now().UnixMilli())
 			logReporterPushWarning(&lastWarn, err.Error())
+			maybeExpireStartupWindow()
 			continue
 		}
 
@@ -601,6 +653,7 @@ func reporterLoop(stopCh <-chan struct{}) {
 			reporterDroppedReports.Add(1)
 			reporterLastErrorMs.Store(time.Now().UnixMilli())
 			logReporterPushWarning(&lastWarn, err.Error())
+			maybeExpireStartupWindow()
 			continue
 		}
 		req.Header.Set("Content-Type", "application/json")
@@ -615,6 +668,7 @@ func reporterLoop(stopCh <-chan struct{}) {
 			reporterDroppedReports.Add(1)
 			reporterLastErrorMs.Store(time.Now().UnixMilli())
 			logReporterPushWarning(&lastWarn, err.Error())
+			maybeExpireStartupWindow()
 			continue
 		}
 		reporterLastLatencyMs.Store(time.Since(start).Milliseconds())
@@ -627,12 +681,16 @@ func reporterLoop(stopCh <-chan struct{}) {
 		}
 
 		var ingestResp IngestResponse
+		syncedFromHub := false
 		if err := json.NewDecoder(resp.Body).Decode(&ingestResp); err == nil && ingestResp.Status != "" {
-			if ingestResp.Enabled != enabled.Load() {
-				SetEnabled(ingestResp.Enabled)
-			}
+			syncedFromHub = true
+			SetEnabled(ingestResp.Enabled)
 		}
 		_ = resp.Body.Close()
+
+		if !syncedFromHub {
+			maybeExpireStartupWindow()
+		}
 	}
 }
 

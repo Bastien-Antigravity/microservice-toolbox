@@ -22,10 +22,10 @@ Ensures reference logic correctness for the core engine:
 - **Key Focus**: Config layering, deep merging, TCP connection management, and **MsgPack/JSON round-trips**.
 
 ### 2. Python Unit Testing
-Validates wrapper logic and pythonic type conversions using `pytest`:
-- **Framework**: `pytest`.
-- **Command**: `pip install -e "./python[all]" && cd python && PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest tests`
-- **Key Focus**: Type-hint validation, `input_args` decoupling, `ConfigMode`/`ConfigStatus`, `ExchangeContract` extractors, `WireTap`, `version` fail-fast checks, `SafeSocket_SendEx` write outcomes, cooperative lifecycle cancellation, and `specs/` golden vectors.
+Validates wrapper logic, 2-stage `.venv` bootstrap idempotency, drop-in logger non-ownership, and pythonic type conversions using `pytest` inside an isolated `.venv`:
+- **Framework**: `pytest` + `ruff`.
+- **Command**: `make setup && ./.venv/bin/ruff check --select F811,F821,F401,F841 python/ && PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 ./.venv/bin/python -m pytest -v python/tests`
+- **Key Focus**: Type-hint validation, `input_args` decoupling, `ConfigMode`/`ConfigStatus`, `ExchangeContract` extractors, `WireTap` (default-off + bounded startup discovery window + monotonic `seq`), `version` fail-fast checks, `SafeSocket_SendEx` write outcomes, cooperative lifecycle cancellation, and `specs/` golden vectors.
 
 ### 3. Rust Unit Testing
 Verifies memory-safe Cargo compilation and unit coverage across both default lean (`core` + `observability`) and full (`--features full`) feature sets:

@@ -11,6 +11,12 @@ from microservice_toolbox import wiretap
 
 def test_wiretap_basic_sampling_and_merge():
     wiretap.reset()
+    wiretap.set_enabled(False)
+    assert wiretap.is_enabled() is False
+    wiretap.record_event("py-svc", "nats-broker", "NATS", "raw", "events.disabled", bytes_count=64)
+    assert wiretap.snapshot() == []
+
+    wiretap.set_enabled(True)
     assert wiretap.is_enabled() is True
 
     wiretap.set_local_service("py-svc")
@@ -133,5 +139,131 @@ def test_wiretap_per_reporter_aggregation_restart_zero_conns_and_utf8_redaction(
     ch_names = {c["channel"] for c in snap[0]["channels"]}
     assert wiretap.OVERFLOW_CHANNEL_NAME in ch_names
     assert len(ch_names) <= wiretap.MAX_CHANNELS_PER_EDGE + 1
+    wiretap.set_enabled(False)
     wiretap.reset()
+
+
+def test_wiretap_startup_window_seq_ordering_and_json_redaction():
+    import time
+
+    wiretap.shutdown_reporter()
+    wiretap.reset()
+    try:
+        # 1. JSON quoted secret key redaction
+        redacted_json = wiretap.sanitize_payload_summary(
+            '{"password":"secret123","api_key":"sk_live_abc","user":"bob"}'
+        )
+        assert "secret123" not in redacted_json
+        assert "sk_live_abc" not in redacted_json
+        assert '"user":"bob"' in redacted_json
+
+        # 2. Out-of-order seq rejection in merge_remote_payload
+        wiretap.set_enabled(True)
+        wiretap.merge_remote_payload({
+            "reporter": "worker_ord",
+            "service_id": "worker_ord",
+            "instance_id": "worker_ord@host:1:aaa",
+            "seq": 10,
+            "timestamp": "2026-12-30T12:00:10Z",
+            "enabled": True,
+            "edges": [{
+                "source": "worker_ord",
+                "target": "db",
+                "protocol": "TCP",
+                "active_conns": 2,
+                "total_frames": 100,
+            }],
+        })
+        wiretap.merge_remote_payload({
+            "reporter": "worker_ord",
+            "service_id": "worker_ord",
+            "instance_id": "worker_ord@host:1:aaa",
+            "seq": 5,
+            "timestamp": "2026-12-30T12:00:05Z",
+            "enabled": True,
+            "edges": [{
+                "source": "worker_ord",
+                "target": "db",
+                "protocol": "TCP",
+                "active_conns": 99,
+                "total_frames": 1,
+            }],
+        })
+        snap = wiretap.snapshot()
+        assert len(snap) == 1
+        assert snap[0]["total_frames"] == 100
+        assert snap[0]["active_conns"] == 2
+
+        # 3. Bounded startup discovery window auto-closes when wiretap_enabled is false
+        class _DummyConfig:
+            common = {}
+            logger = None
+
+            def get_local(self, key):
+                if key == "wiretap_enabled":
+                    return "false"
+                if key == "wiretap_startup_window_ms":
+                    return "80"
+                return None
+
+            def get_listen_addr(self, _cap):
+                return ""
+
+        wiretap.set_web_hub_url("")
+        wiretap.configure_from_config("web_interface", _DummyConfig())
+        assert wiretap.is_enabled() is False
+
+        wiretap.configure_from_config("demo_svc", _DummyConfig())
+        assert wiretap.is_enabled() is True
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and wiretap.is_enabled():
+            time.sleep(0.015)
+        assert wiretap.is_enabled() is False
+
+        # 4. Non-finite ("inf"/"nan") and bool startup window values rejected with warning; malformed seq safely coerced
+        warnings = []
+
+        class _WarnLogger:
+            def warning(self, msg):
+                warnings.append(str(msg))
+
+        for bad_val in ("inf", "nan", True):
+            class _BadWinConfig:
+                common = {}
+                logger = _WarnLogger()
+
+                def get_local(self, key, _v=bad_val):
+                    if key == "wiretap_enabled":
+                        return "false"
+                    if key == "wiretap_startup_window_ms":
+                        return _v
+                    return None
+
+                def get_listen_addr(self, _cap):
+                    return ""
+
+            wiretap.shutdown_reporter()
+            wiretap.configure_from_config("demo_svc_bad", _BadWinConfig())
+            assert wiretap._startup_deadline_mono < float("inf")
+        assert len(warnings) == 3
+
+        wiretap.set_enabled(True)
+        wiretap.merge_remote_payload({
+            "reporter": "worker_bad_seq",
+            "service_id": "worker_bad_seq",
+            "instance_id": "worker_bad_seq@host:1:bbb",
+            "seq": "bad",
+            "edges": [],
+        })
+        wiretap.merge_remote_payload({
+            "reporter": "worker_bad_seq",
+            "service_id": "worker_bad_seq",
+            "instance_id": "worker_bad_seq@host:1:bbb",
+            "seq": -5,
+            "edges": [],
+        })
+    finally:
+        wiretap.shutdown_reporter()
+        wiretap.set_enabled(False)
+        wiretap.reset()
 

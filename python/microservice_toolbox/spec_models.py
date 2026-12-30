@@ -20,7 +20,7 @@ KEY PARAMETERS:
 from dataclasses import dataclass as dcDataclass, field as dcField
 from typing import Any as typeAny, Dict as typeDict, List as typeList, Optional as typeOptional
 
-from microservice_toolbox.contracts import ExchangeContract
+from .contracts import ExchangeContract
 
 
 # -----------------------------------------------------------------------------------------------

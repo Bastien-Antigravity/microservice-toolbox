@@ -28,13 +28,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 //-----------------------------------------------------------------------------------------------
-fn delay_with_jitter(delay: Duration) -> Duration {
+fn delay_with_jitter(delay: Duration, max_delay: Duration) -> Duration {
     let half_ms = (delay.as_millis() as u64) / 2;
     if half_ms == 0 {
-        return delay;
+        return std::cmp::min(delay, max_delay);
     }
     let jitter_ms = rand::thread_rng().gen_range(0..=half_ms);
-    delay + Duration::from_millis(jitter_ms)
+    std::cmp::min(delay + Duration::from_millis(jitter_ms), max_delay)
 }
 
 //-----------------------------------------------------------------------------------------------
@@ -147,7 +147,7 @@ pub async fn publish_service_spec_sync(
             }
         }
 
-        tokio::time::sleep(delay_with_jitter(delay)).await;
+        tokio::time::sleep(delay_with_jitter(delay, max_delay)).await;
         delay = std::cmp::min(delay * 2, max_delay);
     }
 }
@@ -220,7 +220,7 @@ fn publish_service_spec_internal(
                 }
                 delay = Duration::from_millis(500);
             } else {
-                tokio::time::sleep(delay_with_jitter(delay)).await;
+                tokio::time::sleep(delay_with_jitter(delay, max_delay)).await;
                 delay = std::cmp::min(delay * 2, max_delay);
             }
         }

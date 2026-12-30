@@ -279,22 +279,28 @@ impl NetworkManager {
                         );
                     }
 
+                    last_error = Some(e);
+                    if self.max_retries != -1 && (i + 1) >= self.max_retries {
+                        break;
+                    }
+
                     let sleep_duration = self.get_next_delay(i);
                     let now = std::time::Instant::now();
                     let should_warn = attempt == 1
                         || last_warn
                             .map(|prev| now.duration_since(prev) >= Duration::from_secs(30))
                             .unwrap_or(true);
+                    let err_ref = last_error.as_ref().unwrap();
                     if should_warn {
                         if suppressed_warns > 0 {
                             self.logger.warning(&format!(
                                 "ManagedConnection: Initial connection to {} failed: {}. Retrying in {:?}... (suppressed {} intermediate retries)",
-                                ep.address, e, sleep_duration, suppressed_warns
+                                ep.address, err_ref, sleep_duration, suppressed_warns
                             ));
                         } else {
                             self.logger.warning(&format!(
                                 "ManagedConnection: Initial connection to {} failed: {}. Retrying in {:?}...",
-                                ep.address, e, sleep_duration
+                                ep.address, err_ref, sleep_duration
                             ));
                         }
                         suppressed_warns = 0;
@@ -303,10 +309,9 @@ impl NetworkManager {
                         suppressed_warns += 1;
                         self.logger.debug(&format!(
                             "ManagedConnection: Initial connection to {} failed: {}. Retrying in {:?}...",
-                            ep.address, e, sleep_duration
+                            ep.address, err_ref, sleep_duration
                         ));
                     }
-                    last_error = Some(e);
                     sleep(sleep_duration).await;
                     i += 1;
                 }
@@ -340,22 +345,7 @@ impl NetworkManager {
 
     pub fn connect_non_blocking(self: Arc<Self>, ip: String, port: String) -> ManagedConnection {
         let mc = ManagedConnection::new(ip, port, self);
-        let mc_clone = mc.clone();
-
-        tokio::spawn(async move {
-            if let Err(e) = mc_clone.reconnect().await {
-                let (cur_ip, cur_port) = mc_clone.get_endpoint().await;
-                if let OptionalHandler(Some(ref handler)) = mc_clone.nm.on_error {
-                    handler(
-                        1,
-                        &e,
-                        "NetworkManager",
-                        &format!("Failed to connect to {}:{}", cur_ip, cur_port),
-                    );
-                }
-            }
-        });
-
+        mc.trigger_background_reconnect();
         mc
     }
 
@@ -440,10 +430,7 @@ impl NetworkManager {
 
         match mode {
             ConnectionMode::NonBlocking => {
-                let mc_clone = mc.clone();
-                tokio::spawn(async move {
-                    let _ = mc_clone.reconnect().await;
-                });
+                mc.trigger_background_reconnect();
                 Ok(mc)
             }
             _ => {

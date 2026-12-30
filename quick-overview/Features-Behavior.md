@@ -102,9 +102,9 @@ The `conn_manager` provides polyglot connection resilience (Go, Python, Rust, C+
 - **Automated Capability Resolution**: `ConnectCapability(capabilityName, mode)` resolves downstream target coordinates from `AppConfig` and binds dynamic self-healing directly to the connection. All 4 languages default to the authoritative `SafeSocket` framed TCP/mTLS transport (`libsafesocket` C ABI `SafeSocket_SendEx` in Python, Rust, and C++).
 
 #### Lock-Free Atomic Endpoint Pointer Architecture
-- **Immutable Precalculated `Endpoint`**: Target coordinates (`IP`, `Port`, `PublicIP`, `Profile`, and `Address`) are encapsulated into an immutable `Endpoint` pointer structure constructed once on the cold path.
-- **Zero Hot-Path Overhead & Paranoia**: Eliminates all defensive nil-checks (`if mc.publicIP != nil`), string formatting (`fmt.Sprintf`), and string trims on hot paths.
-- **Low-Contention Hot-Path Execution**: Active transmission loops (`Write()`, `send()`, coordinate reads) load endpoints and sockets via lock-free atomic pointers in Go (`atomic.Pointer[Endpoint]` and `atomic.Pointer[io.WriteCloser]`) and C++ (`std::atomic_load` on `std::shared_ptr<const Endpoint>`), GIL-atomic reference reads in Python, and shared reader locks (`Arc<RwLock<Endpoint>>`) in Rust.
+- **Immutable Precalculated `Endpoint`**: Target coordinates (`IP`, `Port`, `PublicIP`, `Profile`, `Address`, and precomputed `WireTapFraming`) are encapsulated into an immutable `Endpoint` pointer structure constructed once on the cold path.
+- **Zero Hot-Path Overhead & Paranoia**: Eliminates all defensive nil-checks (`if mc.publicIP != nil`), per-frame string formatting (`fmt.Sprintf`), and string trims on hot paths.
+- **Low-Contention Hot-Path Execution**: Active transmission loops (`Write()`, `Send()`, `Receive()`, coordinate/socket reads) load endpoints and sockets via lock-free atomic pointers in Go (`atomic.Pointer[Endpoint]`, `atomic.Pointer[io.WriteCloser]`, `bgDone`) and C++ (`std::atomic_load` on `std::shared_ptr<const Endpoint>` and `std::shared_ptr<ITransportSocket>`), GIL-atomic reference reads in Python, and shared reader locks (`Arc<RwLock<Arc<Endpoint>>>`) in Rust.
 
 #### Direct `AppConfig` Resolution on Reconnect
 - When an active connection drops or fails, `ManagedConnection` clears the severed socket via `CompareAndSwap` and initiates reconnection with exponential backoff and randomized jitter.

@@ -900,3 +900,56 @@ func TestAppConfig_StdlibFlagTypesShorthandsAndCollisionFailFast(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "conflicts with reserved toolbox flag")
 }
+
+func BenchmarkAppConfig_GetListenAddr(b *testing.B) {
+	yamlContent := "common:\n  name: bench-svc\ncapabilities:\n  bench_svc:\n    ip: \"127.0.0.1\"\n    port: \"19123\"\n"
+	yamlPath := filepath.Join(b.TempDir(), "standalone.yaml")
+	if err := os.WriteFile(yamlPath, []byte(yamlContent), 0600); err != nil {
+		b.Fatalf("write yaml: %v", err)
+	}
+	b.Setenv("CONFIG_PATH", yamlPath)
+	oldArgs := os.Args
+	os.Args = []string{"bench-svc"}
+	defer func() { os.Args = oldArgs }()
+
+	ac, err := LoadConfig("standalone", nil)
+	if err != nil {
+		b.Fatalf("LoadConfig: %v", err)
+	}
+	defer func() { _ = ac.Close() }()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		addr, aErr := ac.GetListenAddr("bench_svc")
+		if aErr != nil || addr == "" {
+			b.Fatalf("unexpected GetListenAddr failure: %q %v", addr, aErr)
+		}
+	}
+}
+
+func BenchmarkAppConfig_Status(b *testing.B) {
+	yamlContent := "common:\n  name: bench-svc\ncapabilities:\n  bench_svc:\n    ip: \"127.0.0.1\"\n    port: \"19124\"\n"
+	yamlPath := filepath.Join(b.TempDir(), "standalone.yaml")
+	if err := os.WriteFile(yamlPath, []byte(yamlContent), 0600); err != nil {
+		b.Fatalf("write yaml: %v", err)
+	}
+	b.Setenv("CONFIG_PATH", yamlPath)
+	oldArgs := os.Args
+	os.Args = []string{"bench-svc"}
+	defer func() { os.Args = oldArgs }()
+
+	ac, err := LoadConfig("standalone", nil)
+	if err != nil {
+		b.Fatalf("LoadConfig: %v", err)
+	}
+	defer func() { _ = ac.Close() }()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if !ac.Status().Ready {
+			b.Fatal("expected Ready status")
+		}
+	}
+}

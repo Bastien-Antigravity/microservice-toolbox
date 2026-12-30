@@ -123,6 +123,7 @@ def test_resolve_library_path_bastien_core_root(tmp_path, monkeypatch):
 
 
 def test_bootstrap_microservice_bastien_core_root(tmp_path, monkeypatch):
+    from microservice_toolbox.utils import bootstrap as bootstrap_mod
     from microservice_toolbox.utils.bootstrap import bootstrap_microservice
 
     ext = get_platform_extension()
@@ -142,6 +143,11 @@ def test_bootstrap_microservice_bastien_core_root(tmp_path, monkeypatch):
     entry_file = domain_service / "main.py"
     entry_file.write_text("# stub\n", encoding="utf-8")
 
+    venv_dir = domain_service / ".venv"
+    venv_py = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    venv_py.parent.mkdir(parents=True, exist_ok=True)
+    venv_py.write_text("#!/bin/sh\n", encoding="utf-8")
+
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("BASTIEN_CORE_ROOT", str(core_root))
     monkeypatch.delenv("LIBUNILOG_PATH", raising=False)
@@ -150,6 +156,7 @@ def test_bootstrap_microservice_bastien_core_root(tmp_path, monkeypatch):
     monkeypatch.delenv("GRPC_ENABLE_FORK_SUPPORT", raising=False)
     monkeypatch.delenv("OBJC_DISABLE_INITIALIZE_FORK_SAFETY", raising=False)
     monkeypatch.setattr(sys, "argv", [str(entry_file)])
+    monkeypatch.setattr(bootstrap_mod, "sysPrefix", str(venv_dir.resolve()))
 
     orig_sys_path = list(sys.path)
     try:

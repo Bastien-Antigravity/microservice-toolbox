@@ -30,16 +30,17 @@ make test
 GOWORK=off go vet ./go/...
 GOWORK=off go test -race -count=1 ./go/...
 
-# Reproducible hot-path benchmarks (serialization, conn_manager, wiretap)
-GOWORK=off go test -bench=. -benchmem -run=^$ ./go/pkg/serializers ./go/pkg/conn_manager ./go/pkg/wiretap
+# Reproducible hot-path benchmarks (config, serialization, conn_manager, wiretap)
+GOWORK=off go test -bench=. -benchmem -run=^$ ./go/pkg/config ./go/pkg/serializers ./go/pkg/conn_manager ./go/pkg/wiretap
 ```
 
-### Python (`pytest` + `ruff`)
+### Python (Isolated `.venv` — `pytest` + `ruff`)
 ```bash
-ruff check --select F401,F811,F821,F841 python/
-pytest -v python/tests
+make setup
+./.venv/bin/ruff check --select F401,F811,F821,F841 python/
+./.venv/bin/python -m pytest -v python/tests
 ```
-Covers config hierarchy & C ABI v1 `libdistconf` verification, `NoOpLogger` singleton & `UniLog` caller-frame parity (`sys._getframe(3)` without wrapper frames), `conn_manager` (`SafeSocket_SendEx` 3-state outcomes, `LOGON`/`LOGOUT`, 30s reconnect throttling), `teleremote` (local endpoint identity, mTLS + `x-tele-auth`, ephemeral port assignment), `wiretap` (default-off, ASCII fast-path redaction, multi-instance aggregation), `spec`/`contracts`, `lifecycle`, `version`, and `specs/test-vectors/*.json`.
+Covers 2-stage `.venv` bootstrap idempotency (`test_bootstrap_workspace.py`), config hierarchy & C ABI v1 `libdistconf` verification, `NoOpLogger` singleton, `UniLog` caller-frame parity (`sys._getframe(3)` without wrapper frames), and drop-in logger zero-mixed-concern isolation (`test_ensure_safe_logger.py`), `conn_manager` (`SafeSocket_SendEx` 3-state outcomes, `LOGON`/`LOGOUT`, 30s reconnect throttling), `teleremote` (local endpoint identity, mTLS + `x-tele-auth`, ephemeral port assignment), `wiretap` (default-off, bounded startup window, monotonic `seq`, ASCII fast-path redaction, multi-instance aggregation), `spec`/`contracts`, `lifecycle`, `version`, and `specs/test-vectors/*.json`.
 
 ### Rust (`cargo test --locked`)
 ```bash
@@ -98,8 +99,9 @@ go test -race -count=1 ./sandbox-testing/02-Scenarios/go -run "TestMicroserviceT
 ```
 `TestMicroserviceToolboxLoggerDropIn_*` proves:
 1. Compile-time bidirectional satisfaction across `flexible-logger`, `universal-logger`, `safe-socket`, `distributed-config`, and `microservice-toolbox` with zero adapters.
-2. Direct `flexible-logger` `*engine.LogEngine` injection across `AppConfig`, `conn_manager`, `lifecycle`, `notification`, `teleremote`, and `spec.PublishSync` records real caller `Filename`/`LineNumber`/`FunctionName` and survives teardown of every toolbox module.
+2. Direct `flexible-logger` `*engine.LogEngine` injection across `AppConfig`, `conn_manager`, `lifecycle`, `notification`, `wiretap`, `network.GRPCServer`, `teleremote`, and `spec.PublishSync` records real caller `Filename`/`LineNumber`/`FunctionName` (zero logger-shim frames), verifies throttled reconnects, and survives teardown of every toolbox module.
 3. Streaming Cap'n Proto logs over `conn_manager` / `safe-socket` while exchanging 100 application frames + 100 hot-path config reads produces zero deadlock and zero recursive log amplification (`< 40` total frames).
+4. Companion Zone-1 drop-in logger zero-mixed-concern tests enforce the same non-owning + caller-location invariants in Python (`test_ensure_safe_logger.py`), Rust (`test_specs_conformance.rs`), and C++17 (`test_modules.cpp`).
 
 ---
 

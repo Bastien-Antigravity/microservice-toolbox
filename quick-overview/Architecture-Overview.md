@@ -15,10 +15,10 @@ tags:
 ## Executive Summary
 The `microservice-toolbox` is a unified, polyglot infrastructure library designed to provide common operational patterns and shared abstractions for the Bastien-Antigravity microservices ecosystem. It ensures a standardized developer experience and consistent orchestration across five primary languages:
 
-- **Go**: The reference implementation and core execution engine.
-- **Python**: FFI/ctypes-based wrapper.
-- **Rust**: Native type-safe client with serde mapping.
-- **C++**: High-speed FFI wrapper utilizing `nlohmann/json`.
+- **Go**: The reference implementation and core execution engine (lock-free `atomic.Pointer[ConfigStatus]` & `bgDone`).
+- **Python**: FFI/ctypes-based wrapper with strict 2-stage `.venv` Separation of Concerns (`bootstrap_microservice` vs `init_microservice`).
+- **Rust**: Native type-safe client with serde mapping and `tokio::spawn` lifecycle panic isolation.
+- **C++**: Header-only C++17 SDK with pure runtime `dlopen`/`LoadLibraryA` loading of `libdistconf`/`libsafesocket`/`libnotif` (zero compile/link library dependency), lock-free `std::atomic_load` on endpoints/sockets, and pure C11 `contracts.h`.
 - **VBA**: COM-compatible integration for Excel/Access.
 
 ## Global System Architecture

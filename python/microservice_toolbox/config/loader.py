@@ -123,6 +123,8 @@ class AppConfig:
 
         self.profile = profile
         self.data: typeDict[str, typeAny] = {}
+        self._cli_override_target: str = ""
+        self._cli_cap_overrides: typeDict[str, str] = {}
         self.args = self.cli_args  # Expose as self.args for consistency with Go
         base_dir = get_base_dir()
         filename = f"{profile}.yaml"
@@ -183,14 +185,11 @@ class AppConfig:
                 raise RuntimeError(
                     f"{self.Name} : CONFIG_MODE=REMOTE_REQUIRED requires libdistconf and live config-server sync for profile '{profile}'"
                 )
-            allow_native_fallback = (
-                explicit_mode in (CONFIG_MODE_LOCAL_ONLY, CONFIG_MODE_REMOTE_OPTIONAL)
-                or (osGetenv("BASTIEN_ALLOW_NATIVE_CONFIG_FALLBACK") or "").strip().lower() == "true"
-            )
+            allow_native_fallback = explicit_mode in (CONFIG_MODE_LOCAL_ONLY, CONFIG_MODE_REMOTE_OPTIONAL)
             if profile in ("production", "staging") and not allow_native_fallback:
                 raise RuntimeError(
                     f"{self.Name} : libdistconf FFI bridge is mandatory for profile '{profile}' "
-                    "(set CONFIG_MODE=REMOTE_OPTIONAL or BASTIEN_ALLOW_NATIVE_CONFIG_FALLBACK=true only for explicit offline operation)"
+                    "(set CONFIG_MODE=REMOTE_OPTIONAL or CONFIG_MODE=LOCAL_ONLY for explicit offline operation)"
                 )
 
             found_path = None
@@ -262,8 +261,6 @@ class AppConfig:
             local_mode_raw = str(self.get_local("config_mode") or "").strip()
             if local_mode_raw:
                 resolved_mode = parse_config_mode(local_mode_raw)
-            elif (osGetenv("BASTIEN_ALLOW_NATIVE_CONFIG_FALLBACK") or "").strip().lower() == "true":
-                resolved_mode = CONFIG_MODE_REMOTE_OPTIONAL
             elif _is_local_only_profile(self.profile):
                 resolved_mode = CONFIG_MODE_LOCAL_ONLY
             else:
@@ -500,6 +497,21 @@ class AppConfig:
 
     # -----------------------------------------------------------------------------------------------
 
+    def _reapply_cli_mirror_overrides(self) -> None:
+        """Re-applies CLI --name and network flag overrides onto self.data after bridge syncs."""
+        if self.cli_args.name:
+            self.data["common"] = self.data.get("common", {})
+            self.data["common"]["name"] = self.cli_args.name
+        if self._cli_override_target and self._cli_cap_overrides:
+            self.data["capabilities"] = self.data.get("capabilities") or {}
+            cap = self.data["capabilities"].get(self._cli_override_target)
+            if not isinstance(cap, dict):
+                cap = {}
+            cap.update(self._cli_cap_overrides)
+            self.data["capabilities"][self._cli_override_target] = cap
+
+    # -----------------------------------------------------------------------------------------------
+
     def _apply_cli_overrides(self) -> None:
         if self.cli_args.name:
             self.data["common"] = self.data.get("common", {})
@@ -512,31 +524,38 @@ class AppConfig:
                 raise ValueError(
                     f"{self.Name} : cannot apply CLI --host/--port/--grpc_host/--grpc_port override without service name (common.name or --name)"
                 )
-            self.data["capabilities"] = self.data.get("capabilities", {})
-            cap = self.data["capabilities"].get(target, {})
-            distconf_lib = _get_distconf_lib()
-
+            updates: typeDict[str, str] = {}
             if self.cli_args.host:
-                cap["ip"] = self.cli_args.host
-                if self._handle and distconf_lib:
-                    distconf_lib.DistConf_Set(self._handle, b"capabilities", f"{target}.ip".encode('utf-8'), self.cli_args.host.encode('utf-8'))
+                updates["ip"] = self.cli_args.host
             if self.cli_args.port:
-                cap["port"] = str(self.cli_args.port)
-                if self._handle and distconf_lib:
-                    distconf_lib.DistConf_Set(self._handle, b"capabilities", f"{target}.port".encode('utf-8'), str(self.cli_args.port).encode('utf-8'))
+                updates["port"] = str(self.cli_args.port)
             if self.cli_args.grpc_host:
-                cap["grpc_ip"] = self.cli_args.grpc_host
-                if self._handle and distconf_lib:
-                    distconf_lib.DistConf_Set(self._handle, b"capabilities", f"{target}.grpc_ip".encode('utf-8'), self.cli_args.grpc_host.encode('utf-8'))
+                updates["grpc_ip"] = self.cli_args.grpc_host
             if self.cli_args.grpc_port:
-                cap["grpc_port"] = str(self.cli_args.grpc_port)
-                if self._handle and distconf_lib:
-                    distconf_lib.DistConf_Set(self._handle, b"capabilities", f"{target}.grpc_port".encode('utf-8'), str(self.cli_args.grpc_port).encode('utf-8'))
+                updates["grpc_port"] = str(self.cli_args.grpc_port)
 
-            self.data["capabilities"][target] = cap
-            # Ensure local mirror is up to date after bridge updates
+            self._cli_override_target = target
+            self._cli_cap_overrides = updates
+            self._reapply_cli_mirror_overrides()
+
+            distconf_lib = _get_distconf_lib()
             if self._handle and distconf_lib:
+                target_b = target.encode('utf-8')
+                for field, value in updates.items():
+                    val_b = value.encode('utf-8')
+                    distconf_lib.DistConf_Set(self._handle, b"capabilities", f"{target}.{field}".encode('utf-8'), val_b)
+                    distconf_lib.DistConf_Set(self._handle, target_b, field.encode('utf-8'), val_b)
+                # Refresh mirror while keeping CLI overrides highest priority even when offline
                 self._sync_from_bridge()
+
+    # -----------------------------------------------------------------------------------------------
+
+    def _resolve_cli_override_addr(self, capability: str, host_key: str, port_key: str) -> typeOptional[str]:
+        if not self._cli_override_target or capability != self._cli_override_target:
+            return None
+        if host_key not in self._cli_cap_overrides and port_key not in self._cli_cap_overrides:
+            return None
+        return self._get_addr(capability, host_key, port_key)
 
     # -----------------------------------------------------------------------------------------------
 
@@ -550,8 +569,12 @@ class AppConfig:
     def get_listen_addr(self, capability: str) -> str:
         """
         Resolves the listening address for a capability.
-        Prioritizes live bridge resolution (Service Discovery) over local snapshots.
+        Prioritizes CLI overrides, then live bridge resolution (Service Discovery) over local snapshots.
         """
+        cli_addr = self._resolve_cli_override_addr(capability, "ip", "port")
+        if cli_addr is not None:
+            return cli_addr
+
         distconf_lib = _get_distconf_lib()
         if self._handle and distconf_lib:
             try:
@@ -571,6 +594,10 @@ class AppConfig:
         Resolves the gRPC listening address for a capability.
         Requires explicit grpc_ip and grpc_port (matching Go GetGRPCAddress behavior).
         """
+        cli_addr = self._resolve_cli_override_addr(capability, "grpc_ip", "grpc_port")
+        if cli_addr is not None:
+            return cli_addr
+
         distconf_lib = _get_distconf_lib()
         if self._handle and distconf_lib:
             try:
@@ -690,6 +717,7 @@ class AppConfig:
                         self.deep_merge(merged_local, preserved_local)
                         next_data["local"] = merged_local
                     self.data = next_data
+                    self._reapply_cli_mirror_overrides()
         except Exception:
             err = distconf_lib.DistConf_GetLastError()
             if err:

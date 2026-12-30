@@ -157,7 +157,7 @@ def publish_sync(
                 logger.debug(f"spec.publish_sync: Waiting for web-interface at {reg_url} ({e}). Retrying in {delay:.1f}s...")
 
         jitter = rndUniform(0, delay * 0.5)
-        timeSleep(delay + jitter)
+        timeSleep(min(delay + jitter, max_delay))
         delay = min(delay * 2, max_delay)
 
 
@@ -245,7 +245,7 @@ def _background_publisher(
             interval = 30.0 + rndUniform(0, 3.0)
         else:
             jitter = rndUniform(0, delay * 0.5)
-            interval = delay + jitter
+            interval = min(delay + jitter, max_delay)
             delay = min(delay * 2, max_delay)
 
         if stop_event is not None:

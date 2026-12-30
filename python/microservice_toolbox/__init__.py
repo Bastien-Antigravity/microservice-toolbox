@@ -37,6 +37,10 @@ def __getattr__(name):
         from .utils.init import init_microservice
         globals()["init_microservice"] = init_microservice
         return init_microservice
+    if name == "bootstrap_microservice":
+        from .utils.bootstrap import bootstrap_microservice
+        globals()["bootstrap_microservice"] = bootstrap_microservice
+        return bootstrap_microservice
     if name in ["NatsConfig", "JetStreamConfig", "connect"]:
         try:
             from .messaging import JetStreamConfig, NatsConfig, connect
@@ -277,6 +281,7 @@ __all__ = [
     "Logger",
     "ensure_safe_logger",
     "init_microservice",
+    "bootstrap_microservice",
     "NotificationClient",
     "new_notification_client",
     "get_version",

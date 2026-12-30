@@ -509,6 +509,9 @@ func PublishWithLifecycle(appConfig *toolbox_config.AppConfig, logger toolbox_lo
 			} else {
 				jitter := time.Duration(rand.Int63n(int64(delay/2) + 1))
 				sleepDuration = delay + jitter
+				if sleepDuration > maxDelay {
+					sleepDuration = maxDelay
+				}
 				delay *= 2
 				if delay > maxDelay {
 					delay = maxDelay
@@ -605,9 +608,12 @@ func PublishSync(ctx context.Context, appConfig *toolbox_config.AppConfig, logge
 			}
 		}
 
-		// Exponential backoff with randomized jitter
-		jitter := time.Duration(rand.Int63n(int64(delay / 2)))
+		// Exponential backoff with randomized jitter (clamped to maxDelay)
+		jitter := time.Duration(rand.Int63n(int64(delay/2) + 1))
 		sleepDuration := delay + jitter
+		if sleepDuration > maxDelay {
+			sleepDuration = maxDelay
+		}
 
 		select {
 		case <-ctx.Done():

@@ -22,6 +22,7 @@
 #include <ctype.h>
 #include <stdarg.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -223,13 +224,42 @@ static inline const char* mt_display_address(const char* addr, char* out_buf, si
 static inline int mt_utc_timestamp_iso8601(char* out_buf, size_t out_size) {
     if (!out_buf || out_size < 21) return -1;
     time_t now = time(NULL);
-    struct tm utc_tm;
 #if defined(_WIN32)
+    struct tm utc_tm;
     if (gmtime_s(&utc_tm, &now) != 0) return -1;
-#else
-    if (gmtime_r(&now, &utc_tm) == NULL) return -1;
-#endif
     return (strftime(out_buf, out_size, "%Y-%m-%dT%H:%M:%SZ", &utc_tm) > 0) ? 0 : -1;
+#elif defined(__APPLE__) || defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE) || (defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200112L)
+    struct tm utc_tm;
+    if (gmtime_r(&now, &utc_tm) == NULL) return -1;
+    return (strftime(out_buf, out_size, "%Y-%m-%dT%H:%M:%SZ", &utc_tm) > 0) ? 0 : -1;
+#else
+    /* Strict ISO C11 thread-safe civil-date conversion (zero POSIX macro dependency). */
+    int64_t secs = (int64_t)now;
+    int64_t days = secs / 86400;
+    int64_t rem = secs % 86400;
+    if (rem < 0) {
+        rem += 86400;
+        days -= 1;
+    }
+    int64_t z = days + 719468;
+    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    unsigned doe = (unsigned)(z - era * 146097);
+    unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int64_t year = (int64_t)yoe + era * 400;
+    unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    unsigned mp = (5 * doy + 2) / 153;
+    unsigned day = doy - (153 * mp + 2) / 5 + 1;
+    unsigned month = mp < 10 ? mp + 3 : mp - 9;
+    year += (month <= 2) ? 1 : 0;
+    unsigned hour = (unsigned)(rem / 3600);
+    unsigned minute = (unsigned)((rem % 3600) / 60);
+    unsigned second = (unsigned)(rem % 60);
+    int written = snprintf(
+        out_buf, out_size, "%04lld-%02u-%02uT%02u:%02u:%02uZ",
+        (long long)year, month, day, hour, minute, second
+    );
+    return (written == 20) ? 0 : -1;
+#endif
 }
 
 // -----------------------------------------------------------------------------

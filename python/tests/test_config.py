@@ -527,13 +527,13 @@ def test_production_requires_ffi_bridge_without_explicit_fallback(tmp_path, monk
     cfg_file = tmp_path / "production.yaml"
     cfg_file.write_text("common:\n  name: prod-svc\n", encoding="utf-8")
     monkeypatch.setenv("CONFIG_PATH", str(cfg_file))
-    monkeypatch.delenv("BASTIEN_ALLOW_NATIVE_CONFIG_FALLBACK", raising=False)
+    monkeypatch.delenv("CONFIG_MODE", raising=False)
     monkeypatch.setattr(cfg_loader, "lib", None)
 
     with pytest.raises(RuntimeError, match="libdistconf FFI bridge is mandatory"):
         load_config("production", input_args=[])
 
-    monkeypatch.setenv("BASTIEN_ALLOW_NATIVE_CONFIG_FALLBACK", "true")
+    monkeypatch.setenv("CONFIG_MODE", "REMOTE_OPTIONAL")
     ac = load_config("production", input_args=[])
     assert ac.get_service_name() == "prod-svc"
 
