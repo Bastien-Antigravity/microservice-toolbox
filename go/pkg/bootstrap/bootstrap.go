@@ -7,7 +7,7 @@ package bootstrap
 // loads layered distributed configuration, and binds Universal Logger.
 //
 // DATA FLOW:
-// CLI / OS Environment -> LoadConfig() -> unilog.InitWithOptions() -> (AppConfig, Logger)
+// CLI / OS Environment -> LoadConfig() -> unilog.InitWithOptionsE() -> (AppConfig, Logger)
 //
 // KEY PARAMETERS:
 // - serviceName: Unique identifier for the microservice.
@@ -23,7 +23,6 @@ import (
 	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/trace"
 	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/wiretap"
 	unilog "github.com/Bastien-Antigravity/universal-logger/src/bootstrap"
-	unilog_config "github.com/Bastien-Antigravity/universal-logger/src/config"
 	unilog_interfaces "github.com/Bastien-Antigravity/universal-logger/src/interfaces"
 	unilog_utils "github.com/Bastien-Antigravity/universal-logger/src/utils"
 )
@@ -73,18 +72,23 @@ func BootstrapServiceSafe(serviceName string, specificFlags ...string) (*toolbox
 		logLevel = "INFO"
 	}
 
+	parsedLevel, err := unilog_utils.ParseLevelStrict(logLevel)
+	if err != nil || parsedLevel == unilog_interfaces.LevelNotSet {
+		return nil, nil, fmt.Errorf("invalid LOG_LEVEL %q for service %s: %w", logLevel, resolvedName, err)
+	}
+
 	useLocalNotif := resolvedName == "notif-server" || resolvedName == "notif_server"
 
-	_, appLogger := unilog.InitWithOptions(unilog.BootstrapOptions{
+	_, appLogger, err := unilog.InitWithOptionsE(unilog.BootstrapOptions{
 		Name:             resolvedName,
 		ConfigProfile:    appConfig.Profile,
 		LoggerProfile:    loggerProfile,
-		InitialLogLevel:  unilog_utils.GetLogLevel(logLevel),
+		InitialLogLevel:  parsedLevel,
 		UseLocalNotifier: useLocalNotif,
-		ExistingConfig:   &unilog_config.DistConfig{Config: appConfig.Config},
+		AppConfig:        appConfig,
 	})
-	if appLogger == nil {
-		return nil, nil, fmt.Errorf("logger initialization failed for service %s: cannot bootstrap without a valid logger", resolvedName)
+	if err != nil || appLogger == nil {
+		return nil, nil, fmt.Errorf("logger initialization failed for service %s: %w", resolvedName, err)
 	}
 
 	appConfig.SetLogger(appLogger)

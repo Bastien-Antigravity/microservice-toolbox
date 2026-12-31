@@ -693,3 +693,42 @@ async fn test_lifecycle_cleanup_done_guard_on_leader_cancel() {
     let follower = tokio::time::timeout(Duration::from_millis(200), lm.execute_cleanups()).await;
     assert!(follower.is_ok(), "subsequent execute_cleanups deadlocked after leader future drop");
 }
+
+#[cfg(feature = "unilog")]
+#[test]
+fn test_unilogger_live_init_and_injected_into_load_config() {
+    let _guard = ENV_AND_WIRETAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp_dir = std::env::temp_dir().join(format!("toolbox_unilog_cfg_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let cfg_path = tmp_dir.join("standalone.yaml");
+    std::fs::write(
+        &cfg_path,
+        "common:\n  name: rust-unilog-spec\ncapabilities:\n  rust_unilog_spec:\n    ip: '127.0.0.1'\n    port: '19914'\n",
+    )
+    .expect("write temp standalone.yaml");
+
+    unsafe {
+        std::env::set_var("CONFIG_PATH", cfg_path.to_str().unwrap());
+    }
+    let ul = unilog_rs::UniLog::new(
+        "rust-unilog-spec",
+        "standalone",
+        "minimal",
+        unilog_rs::LogLevel::Info,
+        false,
+        0,
+    )
+    .expect("initialize live UniLog via ABI v2");
+    let logger: std::sync::Arc<dyn microservice_toolbox::logger::Logger> =
+        std::sync::Arc::new(microservice_toolbox::logger::UniLogger::new(ul));
+    let ac = microservice_toolbox::config::loader::load_config_with_logger("standalone", Some(logger.clone()))
+        .expect("load_config_with_logger with injected UniLogger");
+    logger.debug("suppressed-debug-fast-exit");
+    logger.info("active-info-via-unilogger");
+    assert_eq!(ac.get_listen_addr("rust_unilog_spec").unwrap(), "127.0.0.1:19914");
+
+    unsafe {
+        std::env::remove_var("CONFIG_PATH");
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

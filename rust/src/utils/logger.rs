@@ -114,6 +114,23 @@ pub struct UniLogger {
 }
 
 #[cfg(feature = "unilog")]
+#[inline]
+fn format_line_stack(mut line: u32, buf: &mut [u8; 16]) -> &str {
+    let mut pos = buf.len();
+    if line == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while line > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (line % 10) as u8;
+            line /= 10;
+        }
+    }
+    std::str::from_utf8(&buf[pos..]).unwrap_or("0")
+}
+
+#[cfg(feature = "unilog")]
 impl UniLogger {
     pub fn new(inner: unilog_rs::UniLog) -> Self {
         Self { inner }
@@ -125,10 +142,14 @@ impl UniLogger {
 
     #[inline]
     fn log_at(&self, level: unilog_rs::LogLevel, func_name: &str, msg: &str, loc: &std::panic::Location<'_>) {
+        if !self.inner.should_log(level) {
+            return;
+        }
         let module = derive_rust_module_from_file(loc.file());
-        let line_str = loc.line().to_string();
+        let mut line_buf = [0u8; 16];
+        let line_str = format_line_stack(loc.line(), &mut line_buf);
         self.inner
-            .log_with_metadata(level, msg, loc.file(), &line_str, func_name, &module);
+            .log_with_metadata(level, msg, loc.file(), line_str, func_name, &module);
     }
 }
 
@@ -294,5 +315,15 @@ mod tests {
         assert_eq!(derive_rust_module_from_file("src/wiretap/mod.rs"), "wiretap");
         assert_eq!(derive_rust_module_from_file("main.rs"), "main");
         assert_eq!(derive_rust_module_from_file(""), "rust");
+    }
+
+    #[cfg(feature = "unilog")]
+    #[test]
+    fn test_format_line_stack_edges() {
+        let mut buf = [0u8; 16];
+        assert_eq!(format_line_stack(0, &mut buf), "0");
+        assert_eq!(format_line_stack(1, &mut buf), "1");
+        assert_eq!(format_line_stack(42, &mut buf), "42");
+        assert_eq!(format_line_stack(u32::MAX, &mut buf), "4294967295");
     }
 }

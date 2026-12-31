@@ -65,4 +65,9 @@ local:
 	addr, err := appConfig.GetListenAddr("bootstrap-test-svc")
 	require.NoError(t, err)
 	assert.Equal(t, "127.0.0.1:19110", addr)
+
+	// Fail-fast on non-canonical LOG_LEVEL alias via universal-logger ParseLevelStrict
+	t.Setenv("LOG_LEVEL", "WARN")
+	_, _, badErr := BootstrapServiceSafe("bootstrap-test-svc")
+	require.Error(t, badErr)
 }

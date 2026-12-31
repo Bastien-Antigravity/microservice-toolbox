@@ -67,6 +67,7 @@ def test_unilog_delegates_directly_and_captures_caller_frame(monkeypatch):
 
     inst = object.__new__(UniLog)
     inst._handle = 42
+    inst._level_ptr = None
     inst._min_level = 0
     inst.warning("direct caller frame check")
 

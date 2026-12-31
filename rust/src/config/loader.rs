@@ -21,12 +21,6 @@ use crate::utils::logger::{Logger, ensure_safe_logger};
 
 pub use crate::config::tls_and_ports::LocalTLSConfig;
 
-#[cfg(feature = "unilog")]
-use crate::utils::logger::UniLogger;
-
-#[cfg(feature = "unilog")]
-use unilog_rs::LogLevel;
-
 // Static callback registry — routes C callbacks to Rust closures.
 // One AppConfig per process is the standard microservice pattern.
 type CbBox = Box<dyn Fn(serde_json::Value) + Send + Sync>;
@@ -195,38 +189,7 @@ impl AppConfig {
             actual_profile = p.clone();
         }
         
-        let final_logger = match logger {
-            Some(l) => l,
-            None => {
-                #[cfg(feature = "unilog")]
-                {
-                    let app_name = cli_args.name.as_deref().unwrap_or("rust-app");
-                    let is_docker = std::env::var("DOCKER_ENV").as_deref() == Ok("true");
-                    let logger_profile = std::env::var("LOGGER_PROFILE")
-                        .ok()
-                        .filter(|v| !v.trim().is_empty())
-                        .unwrap_or_else(|| if is_docker { "cloud".to_string() } else { "standard".to_string() });
-                    let use_local_notif = matches!(app_name, "notif-server" | "notif_server");
-                    match unilog_rs::UniLog::new(
-                        app_name,
-                        &actual_profile,
-                        &logger_profile,
-                        LogLevel::Info,
-                        use_local_notif,
-                        0,
-                    ) {
-                        Ok(unilog) => Arc::new(UniLogger::new(unilog)),
-                        Err(e) => {
-                            return Err(format!("Failed to bootstrap UniLogger: {}", e).into());
-                        }
-                    }
-                }
-                #[cfg(not(feature = "unilog"))]
-                {
-                    ensure_safe_logger(None)
-                }
-            }
-        };
+        let final_logger = ensure_safe_logger(logger);
 
         let mut ac = AppConfig {
             profile: actual_profile.clone(),
